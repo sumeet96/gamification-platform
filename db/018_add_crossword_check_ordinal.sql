@@ -1,0 +1,104 @@
+-- Migration 018: a per-nonce ordinal + unique index for crossword's
+-- check_spent events, closing the MED 3 finding from two independent
+-- adversarial reviews of the per-letter-check diff (8 Aug 2026).
+--
+-- APPLIED 8 Aug 2026 to Neon project ancient-brook-62806105, via
+-- `node --env-file=.env.local` (builder agent, same session as the HIGH 1 /
+-- HIGH 2 fixes this migration ships alongside). Read-only preflight run
+-- first (queries below; confirmed column and index both genuinely new, 4
+-- pre-existing check_spent rows, none with a null question_id) then applied.
+-- Post-apply verification confirmed: column present (integer, nullable),
+-- index present and live, 0 check_spent rows carry a non-null check_ordinal
+-- yet (expected -- this migration landed before the route's own writer, in
+-- the same session). Server version at apply time: PostgreSQL 18.4.
+--
+-- WHY: app/api/crossword/submit/route.ts's `check` handler reads
+-- `checksUsedBefore` (a COUNT of already-committed check_spent rows), checks
+-- it against the budget, THEN inserts a new check_spent row -- a
+-- select-then-insert race, same shape as the still-open db/012 (Connections'
+-- mistake-budget race). Before this session, `check` only ever returned
+-- right/wrong, so racing past that gate only cost `checkBonus` (accepted,
+-- documented). Once `check` started returning full per-letter
+-- auto-correction (checkEntryCells, db/017), the SAME race started leaking
+-- the answer key itself: N concurrent 'check' POSTs for N different entries
+-- all read the same pre-increment count, all pass the gate, and all get
+-- `cells` back -- an unbounded oracle, not a minor budget overrun.
+--
+-- THE FIX: make the check_spent INSERT itself the lock, the same
+-- insert-is-the-lock shape db/007 (events_board_nonce_uidx) and db/008
+-- (events_answer_commit_uidx) already use in this repo, and what db/012's
+-- own notes describe for Connections. Repeat-checking one entry is a
+-- documented, deliberate simplification here (submit/route.ts's header), so
+-- there is no natural uniqueness column to key on the way db/008 keys on
+-- (round, content_item_id, ...) -- an explicit ordinal is minted instead:
+-- `check_ordinal` is "how many check_spent rows already exist for THIS
+-- token's own nonce" + 1, computed by the route immediately before the
+-- insert. Concurrent requests racing the same nonce read the same
+-- pre-increment count, compute the SAME ordinal, and only one INSERT wins;
+-- the rest hit the unique index below (23505), which
+-- app/api/crossword/submit/route.ts's insertBestEffort now treats as an
+-- ordinary insert failure -- and, per that same review's HIGH 1 fix, an
+-- insert failure never lets the response carry `cells`.
+--
+-- Scoping the lock to `question_id` (the current token's own nonce) rather
+-- than (student_id, board_id) is deliberate and load-bearing: a nonce is
+-- cryptographically random (lib/auth/board-token.ts's randomBytes(16)) and
+-- never reused, so (question_id, check_ordinal) can never collide across two
+-- genuinely different serves, however far apart in time -- unlike a
+-- (student_id, board_id, check_ordinal) key, which would collide the FIRST
+-- time a student legitimately replayed the same board_id in a later
+-- session (this project's one live board makes that the common case, not an
+-- edge case -- see package A1's 8-board lockout, the standing example of
+-- this exact class of bug). This is also why the lock does not need to
+-- reuse HIGH 2's TTL-window budget scope (lib/games/crossword-serve-anchor.ts):
+-- `isTokenCurrent` already rejects every nonce but the latest, so a
+-- concurrent burst can only ever be racing under ONE live nonce regardless.
+--
+-- Additive only: one nullable column (existing rows, all pre-dating this
+-- column, stay null and are mutually non-colliding under default Postgres
+-- NULL-distinct unique-index semantics -- no NULLS NOT DISTINCT needed here,
+-- unlike db/008, because `question_id` is never null for check_spent and a
+-- future check_spent row always writes a real `check_ordinal`), plus a
+-- partial unique index, `if not exists` throughout.
+--
+-- ---------------------------------------------------------------------------
+-- SUGGESTED PREFLIGHT (read-only, run before applying):
+--   select column_name from information_schema.columns
+--     where table_name = 'events' and column_name = 'check_ordinal';
+--     -- expect (empty) -- confirms the column is genuinely new.
+--   select indexname from pg_indexes
+--     where tablename = 'events' and indexname = 'events_crossword_check_ordinal_uidx';
+--     -- expect (empty) -- confirms the index is genuinely new.
+--   select count(*) from events where event_type = 'check_spent';
+--     -- context only; this migration adds no rows, only a column + index,
+--     -- and every existing check_spent row will read check_ordinal = null.
+--   select question_id, count(*) from events
+--     where event_type = 'check_spent' and question_id is null
+--     group by question_id;
+--     -- expect (empty) -- confirms no existing check_spent row would ever
+--     -- collide under (question_id, check_ordinal) once this column starts
+--     -- being populated (a null question_id would be the only way two
+--     -- pre-existing rows could tie on the index's leading column, and
+--     -- submit/route.ts has never written check_spent with a null
+--     -- question_id -- it is always tokenPayload.nonce, required upstream).
+-- ---------------------------------------------------------------------------
+
+alter table events
+  add column if not exists check_ordinal int;   -- check_spent only, crossword
+
+create unique index if not exists events_crossword_check_ordinal_uidx
+  on events (question_id, check_ordinal)
+  where event_type = 'check_spent';
+
+-- Verification, read-only, safe to run any time after applying:
+--   select column_name from information_schema.columns
+--     where table_name = 'events' and column_name = 'check_ordinal';
+--     -- expect 1 row
+--   select indexname from pg_indexes
+--     where tablename = 'events' and indexname = 'events_crossword_check_ordinal_uidx';
+--     -- expect 1 row
+--   select count(*) from events
+--     where event_type = 'check_spent' and check_ordinal is not null;
+--     -- expect 0 until this route ships and a check is actually spent
+--     -- (crossword itself stays enabled: false regardless, same posture as
+--     -- db/017)

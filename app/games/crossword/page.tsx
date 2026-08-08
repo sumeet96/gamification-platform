@@ -3,12 +3,15 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useRouter } from 'next/navigation'
 import {
-  ChevronLeft, Trophy, Sparkles, AlertTriangle, Grid3x3, CheckCircle2, XCircle, HelpCircle, Eye, Zap, ArrowRight, Clock,
+  ChevronLeft, Trophy, Sparkles, AlertTriangle, Grid3x3, CheckCircle2, XCircle, HelpCircle, Eye, Zap, ArrowRight, Clock, Lock,
 } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
 import { FIXED_DIFFICULTY, type GameConfig, type RoundSummary } from '@/lib/game/engine'
 import { getGame, type GridPoints } from '@/lib/games/registry'
-import { checkBudget, gridSucceeded, timeBonusFor, type EntryStatus } from '@/lib/games/crossword'
+import {
+  checkBudget, checkTierForOrdinal, gridSucceeded, timeBonusFor,
+  type EntryStatus, type CellCorrection, type CheckTier,
+} from '@/lib/games/crossword'
 
 // Package A6: Crossword. Structural template is app/games/connections/page.tsx
 // (setup -> loading -> playing -> boardResult -> roundResult, useGame()'s
@@ -62,6 +65,29 @@ interface BoardData {
   timeLimitSeconds: number // full-bonus window, server-resolved (board/route.ts) -- display only, see header
 }
 
+// HIGH 1 FIX (9 Aug 2026 adversarial review): board/route.ts's GET response
+// shape, now carrying the server's own authoritative check-budget state for
+// the serve it just issued (lib/games/crossword-serve-anchor.ts's
+// resolveCrosswordServeAnchor) alongside the pre-existing fields consumed
+// above. Kept as its own interface (not folded into BoardData) since it
+// describes the RAW fetch response, not the derived state this page keeps.
+interface BoardFetchResponse {
+  ok: boolean
+  boardId: string
+  width: number
+  height: number
+  entries: EntryData[]
+  boardToken: string
+  timeLimitSeconds: number
+  // The server's own count of checks remaining for the serve just issued --
+  // fresh after a genuine round boundary, carried over across a mid-cycle
+  // re-GET, and fail-safe to 0 (not the flat budget) on a server-side lookup
+  // failure. See board/route.ts's header. Never re-derived from the flat
+  // budget client-side; see fetchBoard below.
+  checksRemaining?: number
+  error?: string
+}
+
 // Cell-keyed fill state, "x,y" -- matches lib/games/crossword.ts's cellKey and
 // app/api/crossword/submit/route.ts's parseGrid (a plain object, never an
 // array, every value a one-character string). This is the SINGLE source of
@@ -73,9 +99,37 @@ interface CheckResponse {
   ok: boolean
   contentItemId?: string
   correct?: boolean
+  // Two-tier check mechanic (8 Aug 2026 rework): 'soft' for the first
+  // softCheckBudget checks (mask-only, no letters, no penalty), 'hard' for
+  // the ones after (full per-letter reveal, forces the entry wrong
+  // permanently). Server-derived only -- see submit/route.ts's `check`
+  // handler for where the tier is actually resolved.
+  tier?: CheckTier
   checksRemaining?: number
+  // Per-cell detail for the single entry just checked. `correctLetter` is
+  // present ONLY on a wrong cell of a HARD check -- a soft check's cells
+  // never carry a letter at all. See lib/games/crossword.ts's CellCorrection
+  // and this file's submitCheck for the ONLY place these letters are ever
+  // read.
+  cells?: CellCorrection[]
   error?: string
   budgetExhausted?: boolean
+}
+
+// Per-cell check state, keyed the same "x,y" way as GridState -- NOT keyed by
+// entry, unlike entryFeedback below (kept, unchanged, for the clue list's
+// whole-entry check/cross icon). The only answer letters this page ever holds
+// are the `correctLetter` values on a wrong HARD-checked cell here, and only
+// for cells belonging to the one entry most recently checked; nothing
+// aggregates them into a reconstructable answer key (constraint from the
+// build spec). `tier` records which kind of check produced this cell's
+// feedback -- a wrong cell only LOCKS (readOnly, retype-proof) when
+// tier === 'hard'; a wrong SOFT cell is shown red but stays fully editable,
+// per the two-tier check-mechanic rework (8 Aug 2026).
+interface CellFeedbackState {
+  correct: boolean
+  correctLetter?: string
+  tier: CheckTier
 }
 interface RevealEntry { contentItemId: string; answer: string; status: EntryStatus }
 interface CompleteResponse {
@@ -187,6 +241,11 @@ export default function CrosswordGame() {
   const [grid, setGrid] = useState<GridState>({})
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null)
   const [entryFeedback, setEntryFeedback] = useState<Record<string, 'correct' | 'wrong'>>({})
+  // Per-cell check detail, keyed "x,y" (cellKey) -- drives the grid's
+  // per-letter green/red rendering. A wrong cell here is always
+  // auto-corrected (server design call) and gets locked read-only below; see
+  // CellFeedbackState's declaration.
+  const [cellFeedback, setCellFeedback] = useState<Record<string, CellFeedbackState>>({})
   const [checksRemaining, setChecksRemaining] = useState(0)
   const [checking, setChecking] = useState(false)
   const [checkError, setCheckError] = useState<string | null>(null)
@@ -278,7 +337,7 @@ export default function CrosswordGame() {
     try {
       const params = new URLSearchParams({ session_id: sessionId })
       const res = await fetch(`/api/crossword/board?${params.toString()}`)
-      const data = await res.json()
+      const data = (await res.json()) as BoardFetchResponse
       if (!res.ok || !data?.ok) {
         setBoardError(
           data?.error === 'not enough boards'
@@ -297,7 +356,17 @@ export default function CrosswordGame() {
       setGrid({})
       setSelectedEntryId(entries[0]?.contentItemId ?? null)
       setEntryFeedback({})
-      setChecksRemaining(checkBudget(entries.length, CROSSWORD_POINTS))
+      setCellFeedback({})
+      // HIGH 1 FIX: seeded from the SERVER's own authoritative count for the
+      // serve just issued (board/route.ts), never the flat budget -- a round
+      // 2 that inherited round 1's spent checks (a mid-cycle re-GET, not a
+      // genuine round boundary) must not be told it has a full fresh budget
+      // it doesn't have. Missing/malformed `checksRemaining` fails toward 0
+      // (warn the student, no free checks promised) rather than toward the
+      // flat budget (which would promise a soft check the server might
+      // actually score as a permanent hard one) -- same fail-toward-warning
+      // posture as board/route.ts's own null-anchor fallback.
+      setChecksRemaining(typeof data.checksRemaining === 'number' ? data.checksRemaining : 0)
       setCheckError(null)
       setSolving(false)
       setReveal(null)
@@ -436,6 +505,43 @@ export default function CrosswordGame() {
       else delete next[key]
       return next
     })
+    // Editing a cell invalidates any feedback already painted on it --
+    // otherwise a cell an earlier check graded correct keeps rendering green
+    // after the student overwrites it with a different letter via a crossing
+    // entry (LOW finding, adversarial review 8 Aug 2026). Fires for a cell
+    // that was correct==true, wrong-but-SOFT (still editable), or never
+    // checked: a HARD-locked (correct==false && tier==='hard') cell is
+    // readOnly, so onChange never reaches here for it -- see keyDownCell for
+    // how the caret still moves past those.
+    setCellFeedback((f) => {
+      if (!(key in f)) return f
+      const next = { ...f }
+      delete next[key]
+      return next
+    })
+    // LOW 4 FIX (9 Aug 2026 adversarial review): entryFeedback (the clue
+    // list's whole-entry check/cross icon, keyed by contentItemId, distinct
+    // from cellFeedback above which is per-cell) used to survive an edit
+    // indefinitely -- a SOFT check that found an entry wrong paints its clue
+    // with a permanent-looking red X even after the student fixes the entry
+    // themselves and it re-grades correct, which is exactly backwards for the
+    // soft tier's whole point (no penalty, fix-it-yourself-and-still-score).
+    // Every entry COVERING the edited cell (there can be two, at a crossing)
+    // has its stale feedback cleared here, same "an edit invalidates
+    // in-flight feedback" reasoning as the cellFeedback clear just above.
+    const coveringEntries = entriesByCell.get(key) ?? []
+    if (coveringEntries.length > 0) {
+      setEntryFeedback((f) => {
+        let next: Record<string, 'correct' | 'wrong'> | null = null
+        for (const id of coveringEntries) {
+          if (id in f) {
+            if (!next) next = { ...f }
+            delete next[id]
+          }
+        }
+        return next ?? f
+      })
+    }
     // Reads selectedEntryRef, not the state -- see its declaration comment.
     // The very first keystroke right after selectEntry() can still land in
     // this function before selectedEntryId's state has re-rendered; the ref
@@ -451,15 +557,44 @@ export default function CrosswordGame() {
     }
   }
 
+  // Reads selectedEntryRef (not selectedEntryId state) for the same reason
+  // clickCell/changeCell do -- see selectedEntryRef's declaration comment.
+  // cellFeedback itself is read straight from state: unlike selectedEntryId,
+  // nothing sets it synchronously inside this same call stack, so the
+  // per-render closure is never stale here.
   function keyDownCell(key: string, e: KeyboardEvent<HTMLInputElement>) {
     const activeEntryId = selectedEntryRef.current
-    if (e.key === 'Backspace' && !grid[key] && activeEntryId) {
-      const entry = entriesById.get(activeEntryId)
-      if (entry) {
-        const keys = entryCellKeys(entry)
-        const idx = keys.indexOf(key)
+    if (!activeEntryId) return
+    const entry = entriesById.get(activeEntryId)
+    if (!entry) return
+    const keys = entryCellKeys(entry)
+    const idx = keys.indexOf(key)
+    // A HARD-locked (auto-corrected) cell is readOnly and never fires
+    // onChange (see changeCell), so this is the only place that can move the
+    // caret past one -- the value itself is never touched here. A wrong SOFT
+    // cell is NOT locked -- isLocked stays false for it, same as an
+    // untouched cell.
+    const cellState = cellFeedback[key]
+    const isLocked = cellState !== undefined && !cellState.correct && cellState.tier === 'hard'
+
+    if (e.key === 'Backspace') {
+      // A locked cell can't be cleared; step back over it instead of
+      // stalling (MED finding, adversarial review 8 Aug 2026: locked cells
+      // stranded the caret with no way to navigate off them).
+      if (isLocked) {
         if (idx > 0) focusCell(keys[idx - 1])
+        return
       }
+      if (!grid[key] && idx > 0) focusCell(keys[idx - 1])
+      return
+    }
+
+    // Typing a crossing entry through a locked cell must advance the caret
+    // exactly like changeCell does for a real edit, without writing
+    // anything -- the cell's value stays immutable.
+    if (isLocked && e.key.length === 1 && /[a-zA-Z]/.test(e.key)) {
+      e.preventDefault()
+      if (idx >= 0 && idx < keys.length - 1) focusCell(keys[idx + 1])
     }
   }
 
@@ -498,6 +633,52 @@ export default function CrosswordGame() {
       }
       if (data.contentItemId) {
         setEntryFeedback((f) => ({ ...f, [data.contentItemId!]: data.correct ? 'correct' : 'wrong' }))
+      }
+      // Per-cell feedback, ONLY for the cells the server just returned (the
+      // single entry named by contentItemId above). `cellFeedback` records
+      // correct/wrong/tier per cell for rendering. On a HARD check only,
+      // `grid` itself is also patched with the true letter on every wrong
+      // cell -- the ONLY answer letters this page ever sees, applied
+      // straight into the student's own grid state and never stored anywhere
+      // else, so nothing here can accumulate into a client-held answer key.
+      // A SOFT check's cells never carry a letter at all, so nothing is
+      // patched for those.
+      if (data.cells && data.cells.length > 0) {
+        const cells = data.cells
+        // Fail-closed default: a `tier` should always be present alongside
+        // `cells` (see CheckResponse) -- 'hard' is the MORE restrictive
+        // reading if it were ever somehow missing (locks the cell rather
+        // than leaving a wrong cell silently editable).
+        const tier: CheckTier = data.tier ?? 'hard'
+        setCellFeedback((f) => {
+          const next = { ...f }
+          for (const c of cells) {
+            const k = cellKey(c.x, c.y)
+            // A cell already HARD-locked (correct===false, tier==='hard',
+            // auto-corrected by an earlier check) stays locked for the rest
+            // of the board, even if a later crossing-entry check now reads it
+            // as correct -- letting it flip would unlock a readOnly cell and
+            // let the student retype over a revealed letter (LOW finding,
+            // adversarial review 8 Aug 2026). A wrong SOFT cell carries no
+            // such lock and is always safe to overwrite with fresher
+            // feedback. Scoring is unaffected either way: it's read off
+            // committed rows server-side, never this client state.
+            const existing = next[k]
+            if (existing && !existing.correct && existing.tier === 'hard') continue
+            next[k] = { correct: c.correct, correctLetter: c.correctLetter, tier }
+          }
+          return next
+        })
+        setGrid((g) => {
+          const next = { ...g }
+          for (const c of cells) {
+            // Only a HARD check's cells ever carry correctLetter (see
+            // CellCorrection's docstring) -- a soft check never substitutes a
+            // letter into the student's own grid.
+            if (!c.correct && c.correctLetter) next[cellKey(c.x, c.y)] = c.correctLetter
+          }
+          return next
+        })
       }
       // checksRemaining is ALWAYS taken from the server's response, never
       // decremented locally, so a retried/raced check can never drift from
@@ -673,11 +854,19 @@ export default function CrosswordGame() {
               </div>
               <div className="flex items-center gap-3">
                 <div className="rounded-full bg-sky-500/20 p-2 flex-shrink-0"><div className="w-2 h-2 bg-sky-400 rounded-full" /></div>
-                <p className="text-slate-300 text-sm font-semibold">Each unused check: <span className="text-sky-300">+{CROSSWORD_POINTS.perUnusedCheck}</span></p>
+                <p className="text-slate-300 text-sm font-semibold">Each unused free check: <span className="text-sky-300">+{CROSSWORD_POINTS.perUnusedCheck}</span> (max <span className="text-sky-300">+{CROSSWORD_POINTS.softCheckBudget * CROSSWORD_POINTS.perUnusedCheck}</span>)</p>
               </div>
               <div className="flex items-center gap-3">
                 <div className="rounded-full bg-amber-500/20 p-2 flex-shrink-0"><div className="w-2 h-2 bg-amber-400 rounded-full" /></div>
                 <p className="text-slate-300 text-sm font-semibold">Finish fast: up to <span className="text-amber-300">+{CROSSWORD_POINTS.maxTimeBonus}</span> time bonus, decaying the longer you take</p>
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="rounded-full bg-emerald-500/20 p-2 flex-shrink-0"><div className="w-2 h-2 bg-emerald-400 rounded-full" /></div>
+                <p className="text-slate-300 text-sm font-semibold">Your first {CROSSWORD_POINTS.softCheckBudget} checks per board are free: right/wrong per letter, no letters shown, no penalty -- fix it yourself and still score full credit</p>
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="rounded-full bg-red-500/20 p-2 flex-shrink-0"><div className="w-2 h-2 bg-red-400 rounded-full" /></div>
+                <p className="text-slate-300 text-sm font-semibold">Your next {CROSSWORD_POINTS.hardCheckBudget} checks reveal the correct letters -- but lock that entry in as wrong, permanently</p>
               </div>
             </div>
           </div>
@@ -789,6 +978,22 @@ export default function CrosswordGame() {
   const liveTimeBonus = timeBonusFor(elapsedMs, windowMs, CROSSWORD_POINTS.maxTimeBonus)
   const decaying = windowMs > 0 && elapsedMs > windowMs
 
+  // Two-tier check-budget breakdown (soft = free feedback, hard = reveals
+  // letters + permanently locks the entry wrong) -- derived from the
+  // server-truth `checksRemaining` plus the flat budgets in CROSSWORD_POINTS.
+  // `nextCheckTier` reuses `checkTierForOrdinal`, the SAME pure function
+  // submit/route.ts uses to decide a check's actual tier, so "what tier is
+  // the next check" shown here can never disagree with what the server will
+  // apply -- the whole point of point 3 in the build spec (make the boundary
+  // legible before it's crossed, not just after).
+  const totalCheckBudget = checkBudget(board.entries.length, CROSSWORD_POINTS)
+  const checksUsedTotal = totalCheckBudget - checksRemaining
+  const softRemaining = Math.max(0, CROSSWORD_POINTS.softCheckBudget - checksUsedTotal)
+  const hardUsed = Math.max(0, checksUsedTotal - CROSSWORD_POINTS.softCheckBudget)
+  const hardRemaining = Math.max(0, CROSSWORD_POINTS.hardCheckBudget - hardUsed)
+  const nextCheckTier: CheckTier | null =
+    checksRemaining > 0 ? checkTierForOrdinal(checksUsedTotal + 1, CROSSWORD_POINTS) : null
+
   return (
     <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
       <div className="mx-auto max-w-3xl">
@@ -812,9 +1017,15 @@ export default function CrosswordGame() {
                 </div>
               </div>
             )}
-            <div className="text-center">
-              <p className="text-slate-400 text-xs uppercase font-semibold">Checks Left</p>
-              <p className="text-2xl font-black text-violet-300">{checksRemaining}</p>
+            <div className="flex items-center gap-4">
+              <div className="text-center">
+                <p className="text-slate-400 text-[10px] uppercase font-semibold tracking-wide">Free Checks</p>
+                <p className="text-xl font-black text-emerald-300">{softRemaining}</p>
+              </div>
+              <div className="text-center">
+                <p className="text-slate-400 text-[10px] uppercase font-semibold tracking-wide">Hard Checks</p>
+                <p className="text-xl font-black text-red-300">{hardRemaining}</p>
+              </div>
             </div>
           </div>
         </div>
@@ -843,14 +1054,23 @@ export default function CrosswordGame() {
                     const isActive = selectedEntryId ? covering.includes(selectedEntryId) : false
                     const label = startCellLabel.get(key)
                     const revealStatus = covering.map((id) => reveal?.get(id)?.status).find(Boolean)
-                    const checkStatus = covering.map((id) => entryFeedback[id]).find(Boolean)
-                    const status = revealStatus ?? checkStatus
+                    // Per-CELL, not per-entry -- see cellFeedback's
+                    // declaration. A wrong cell only locks (readOnly,
+                    // retype-proof) when it was HARD-checked -- a wrong SOFT
+                    // cell renders red but stays fully editable, per the
+                    // two-tier check-mechanic rework.
+                    const cellState = cellFeedback[key]
+                    const isCorrected = cellState !== undefined && !cellState.correct && cellState.tier === 'hard'
+                    const status = revealStatus ?? (cellState ? (cellState.correct ? 'correct' : 'wrong') : undefined)
                     return (
                       <div key={key} className="relative w-8 h-8 sm:w-9 sm:h-9">
                         {label !== undefined && (
                           <span className="absolute top-0 left-0.5 text-[8px] leading-none text-slate-500 font-bold pointer-events-none z-10">
                             {label}
                           </span>
+                        )}
+                        {isCorrected && (
+                          <Lock className="absolute top-0 right-0.5 w-2.5 h-2.5 text-red-300/90 pointer-events-none z-10" />
                         )}
                         <input
                           ref={(el) => {
@@ -863,11 +1083,19 @@ export default function CrosswordGame() {
                           onFocus={() => clickCell(key)}
                           maxLength={2}
                           disabled={locked}
+                          // Locked, not just styled -- a corrected cell holds
+                          // the true letter and is shared grid geometry, so
+                          // letting the student overwrite it here would
+                          // corrupt a crossing entry for no benefit (build
+                          // spec's point 3).
+                          readOnly={isCorrected}
                           className={`w-full h-full text-center text-sm sm:text-base font-black uppercase rounded-sm border outline-none transition-colors ${
                             status === 'correct'
                               ? 'bg-emerald-600/30 border-emerald-500/60 text-emerald-100'
                               : status === 'wrong' || status === 'not_attempted'
-                                ? 'bg-red-600/30 border-red-500/60 text-red-100'
+                                ? isCorrected
+                                  ? 'bg-red-600/20 border-red-500/70 border-dashed text-red-200 cursor-not-allowed'
+                                  : 'bg-red-600/30 border-red-500/60 text-red-100'
                                 : isActive
                                   ? 'bg-violet-600/20 border-violet-400/60 text-white'
                                   : 'bg-slate-800/60 border-slate-700/50 text-slate-100'
@@ -890,15 +1118,35 @@ export default function CrosswordGame() {
               entryFeedback={entryFeedback} reveal={reveal} locked={locked} onSelect={selectEntry}
             />
 
-            {/* Check / Solve */}
+            {/* Check / Solve -- the tier boundary must be legible BEFORE it's
+                crossed (build spec point 3): this banner + the button's own
+                label/color both key off nextCheckTier, computed above from
+                the same checkTierForOrdinal the server uses, so a student can
+                never spend a hard check believing it was free. */}
+            {nextCheckTier === 'hard' && (
+              <div className="mb-3 flex items-center justify-center gap-2 rounded-lg bg-red-600/15 border border-red-500/40 px-3 py-2">
+                <AlertTriangle className="w-4 h-4 text-red-300 flex-shrink-0" />
+                <p className="text-red-200 text-xs font-bold text-center">
+                  Next check is HARD: it will reveal this entry&apos;s correct letters and lock it in as wrong, permanently.
+                </p>
+              </div>
+            )}
             <div className="flex gap-3 mt-2">
               <button
                 onClick={submitCheck}
                 disabled={!selectedEntryId || checking || checksRemaining <= 0}
-                className="flex-1 flex items-center justify-center gap-2 rounded-xl bg-slate-800/50 border border-slate-700/50 px-4 py-3 text-slate-200 font-semibold hover:bg-slate-700/50 transition-colors disabled:opacity-40"
+                className={`flex-1 flex items-center justify-center gap-2 rounded-xl border px-4 py-3 font-semibold transition-colors disabled:opacity-40 ${
+                  nextCheckTier === 'hard'
+                    ? 'bg-red-600/15 border-red-500/40 text-red-100 hover:bg-red-600/25'
+                    : 'bg-slate-800/50 border-slate-700/50 text-slate-200 hover:bg-slate-700/50'
+                }`}
               >
                 <HelpCircle className="w-4 h-4" />
-                {checking ? 'Checking…' : `Check (${checksRemaining} left)`}
+                {checking
+                  ? 'Checking…'
+                  : nextCheckTier === 'hard'
+                    ? `Hard Check (${hardRemaining} left)`
+                    : `Check (${softRemaining} free left)`}
               </button>
               <button
                 onClick={solveBoard}
@@ -911,6 +1159,11 @@ export default function CrosswordGame() {
                 </div>
               </button>
             </div>
+            <p className="text-slate-500 text-xs text-center mt-2">
+              {nextCheckTier === 'hard'
+                ? 'Hard checks reveal every wrong letter in the entry, but lock it in as wrong for scoring -- even after the fix.'
+                : 'Free checks just mark each letter right or wrong, with no letters shown -- fix it yourself and it can still score full credit.'}
+            </p>
           </>
         )}
 

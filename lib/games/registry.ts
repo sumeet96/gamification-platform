@@ -137,14 +137,33 @@ export interface PartitionBoardPoints {
  * unattempted entries never qualifies even with nothing wrong submitted; the
  * bonus is for a FULLY solved board, not merely a mistake-free partial one.
  *
- * The check budget (`checkBudgetDivisor`) is a consumable per-board hint
- * allowance of `floor(entryCount / checkBudgetDivisor)` — e.g. 3 on a
- * 10-entry board at the decided divisor of 3. Spending a check reveals
- * whether one entry's current fill is correct; it costs nothing directly and
- * does not lock the entry from further edits. The only cost is forgone
- * `perUnusedCheck` reward on whatever was spent, linear per unused check
- * (using 1 of 3 still pays for the other 2) — see lib/games/crossword.ts's
- * `checkBudget`/`scoreBoard`.
+ * The check budget is now FLAT, not derived from entry count (reworked 8 Aug
+ * 2026, two-tier check-mechanic session — supersedes the earlier
+ * `floor(entryCount / checkBudgetDivisor)` shape): `softCheckBudget` checks
+ * first (1st-3rd), then `hardCheckBudget` checks (4th-6th), then exhausted.
+ * A SOFT check highlights right/wrong per cell and substitutes nothing — no
+ * `correctLetter` is ever returned — and carries NO penalty: the entry is not
+ * flagged, so the student can still fix it themselves and score full credit.
+ * This is the point of the soft tier — it restores the learn-it-yourself path
+ * the old always-auto-correct behaviour removed. A HARD check behaves like
+ * the old always-auto-correct implementation: marks the entry correct if
+ * fully correct, otherwise flags it wrong PERMANENTLY (see
+ * lib/games/crossword.ts's `applyCheckedWrongOverride`, which now keys off
+ * hard checks only — a soft check must never force an entry wrong) and
+ * returns `correctLetter` for every wrong cell. See
+ * lib/games/crossword.ts's `checkTierForOrdinal`/`checkEntryCells`/
+ * `totalCheckBudget`/`scoreBoard` for the implementation, and
+ * app/api/crossword/submit/route.ts's `check` handler for where the tier is
+ * actually derived (server-side, off the TTL-scoped committed check count,
+ * never client-supplied).
+ *
+ * The unused-check bonus (`perUnusedCheck`, raised from 2 to 5 in this same
+ * rework) counts UNUSED SOFT CHECKS ONLY, max `softCheckBudget *
+ * perUnusedCheck` (= 15 at the live board's 3/5) — a hard check already pays
+ * for itself via the permanent wrong-flag, so it does not also cost bonus.
+ * Spending a check costs nothing directly either way; the only cost is
+ * forgone `perUnusedCheck` reward on whatever soft checks were spent, linear
+ * per unused soft check (using 1 of 3 still pays for the other 2).
  *
  * `maxTimeBonus` (added 8 Aug 2026, crossword's time-lever slice): full
  * payout while the board is completed within the server-resolved time-lever
@@ -161,8 +180,9 @@ export interface GridPoints {
   perEntry: number
   perWrong: number // zero or negative — a positive value here would reward a wrong answer
   perfectBonus: number
-  checkBudgetDivisor: number // budget = floor(entryCount / this)
-  perUnusedCheck: number
+  softCheckBudget: number // flat allowance of soft (mask-only, no-penalty) checks, spent first
+  hardCheckBudget: number // flat allowance of hard (auto-correcting, forces wrong) checks, spent after soft is exhausted
+  perUnusedCheck: number // paid per unused SOFT check only — see docstring above
   maxTimeBonus: number // full time-bonus payout inside the resolved window — see docstring above
 }
 
@@ -311,22 +331,28 @@ export const GAME_REGISTRY: readonly GameEntry[] = [
     // Numbers are the file's usual PLACEHOLDER-pending-sign-off (see the file
     // header) — but the SHAPE is decided: +10 per correct entry, -5 per wrong
     // (fully-filled-but-incorrect) entry, +25 clean-board bonus (zero wrong
-    // AND zero not-attempted), a 3-entry check budget with +2 per unused
-    // check (7 Aug 2026 design session), plus (8 Aug 2026, this slice) up to
-    // +20 for finishing inside the resolved time window, decaying linearly
-    // to 0 over a further window's worth of time. +20 is sized against the
-    // live 22-entry board's ~220-point full-grid accrual (22 x perEntry) —
-    // comparable to perfectBonus (25) and to the max checkBonus
-    // (floor(22/3) x 2 = 14), not dominant over either. See GridPoints'
-    // docstring above and lib/games/crossword.ts for the grading/scoring
-    // implementation.
+    // AND zero not-attempted), plus (8 Aug 2026, this slice) up to +20 for
+    // finishing inside the resolved time window, decaying linearly to 0 over
+    // a further window's worth of time. +20 is sized against the live
+    // 22-entry board's ~220-point full-grid accrual (22 x perEntry) —
+    // comparable to perfectBonus (25), not dominant over it.
+    //
+    // Check budget REWORKED 8 Aug 2026 (two-tier check-mechanic session,
+    // superseding the 7 Aug design's `checkBudgetDivisor: 3` /
+    // `perUnusedCheck: 2` shape): flat 3 soft + 3 hard checks (6 total, no
+    // longer scaled by entry count), and perUnusedCheck raised 2 -> 5 since it
+    // now only ever pays out on the 3-check soft budget (max +15) rather than
+    // whatever floor(entryCount/3) worked out to on a given board. See
+    // GridPoints' docstring above and lib/games/crossword.ts for the
+    // grading/scoring implementation.
     points: {
       kind: 'grid',
       perEntry: 10,
       perWrong: -5,
       perfectBonus: 25,
-      checkBudgetDivisor: 3,
-      perUnusedCheck: 2,
+      softCheckBudget: 3,
+      hardCheckBudget: 3,
+      perUnusedCheck: 5,
       maxTimeBonus: 20,
     },
     // Enabled 8 Aug 2026. The crossing-density objection that killed

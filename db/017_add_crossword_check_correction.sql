@@ -1,0 +1,67 @@
+-- Migration 017: per-cell auto-correction detail for crossword's check_spent
+-- event. Ships alongside the check-mechanic slice that turns `check` from
+-- entry-level (right/wrong only) into per-letter feedback with full
+-- auto-correction: every wrong cell's correct letter is now returned to the
+-- client (app/api/crossword/submit/route.ts's `check` handler,
+-- lib/games/crossword.ts's checkEntryCells).
+--
+-- APPLIED 8 Aug 2026 to Neon project ancient-brook-62806105, via
+-- `node --env-file=.env.local` (db-engineer subagent, same session as
+-- db/015/016). Read-only preflight run first (see below) confirmed neither
+-- column pre-existed and nothing else collided; then applied. Post-apply
+-- verification confirmed both columns present, nullable, correct types
+-- (integer, jsonb), and 0 check_spent rows carry a non-null
+-- corrected_cell_count yet (expected -- crossword itself stays
+-- enabled: false regardless, per this file's own note below).
+--
+-- SUGGESTED PREFLIGHT (read-only, run before applying):
+--   select column_name from information_schema.columns
+--     where table_name = 'events'
+--       and column_name in ('corrected_cell_count', 'corrected_cells');
+--     -- expect (empty) -- confirms both are genuinely new, no collision.
+--   select count(*) from events where event_type = 'check_spent';
+--     -- sanity: matches whatever the live count already is; this migration
+--     -- adds no rows, only columns.
+--
+-- ---------------------------------------------------------------------------
+-- WHY: check_spent (db/014) already logs `content_item_id` (which entry) and
+-- `is_correct` (was it correct at check time), but nothing about auto-
+-- correction itself. That matters specifically because corrected letters sit
+-- in cells that may be SHARED with a crossing entry -- a crossing entry
+-- inherits a corrected letter for free and can grade 'correct' at completion
+-- having never actually been filled in by the student. The user accepted this
+-- knowingly (full auto-correction was the explicit design call), but the
+-- event log must make it DETECTABLE at analysis time, not silently overstate
+-- how much a student actually recalled. These two columns are what make that
+-- detectable: how many cells were corrected, and exactly which positions, so
+-- an analyst can later join those positions against every OTHER entry's own
+-- cell set on the same board and flag any crossing entry that inherited one.
+-- ---------------------------------------------------------------------------
+alter table events
+  -- How many cells of the checked entry were server-corrected (i.e. graded
+  -- wrong and had their correct letter returned) by THIS check. 0 on a
+  -- correct check. board_complete rows never write this column -- it is
+  -- check_spent-only, same grain restriction as is_correct's own use here.
+  add column if not exists corrected_cell_count int,
+
+  -- Which cell positions were corrected, as a jsonb array of {"x":.,"y":.}
+  -- objects -- the same x,y coordinate convention crossword_entries and
+  -- GridState (lib/games/crossword.ts) already use, so no translation is
+  -- needed to cross-reference against another entry's own cell footprint.
+  -- Empty array (not null) on a correct check, matching corrected_cell_count
+  -- = 0. Never carries the corrected LETTER, only the position -- the
+  -- letter itself is already recoverable from crossword_entries.fragment for
+  -- any research query that needs it, and keeping this column position-only
+  -- keeps it minimal to the two things this migration's build spec actually
+  -- asked for ("how many cells... and which cell positions").
+  add column if not exists corrected_cells jsonb;
+
+-- Verification, read-only, safe to run any time after applying:
+--   select column_name from information_schema.columns
+--     where table_name = 'events'
+--       and column_name in ('corrected_cell_count', 'corrected_cells');
+--     -- expect 2 rows
+--   select count(*) from events
+--     where event_type = 'check_spent' and corrected_cell_count is not null;
+--     -- expect 0 until this slice's route is deployed and a check is
+--     -- actually spent (crossword itself stays enabled: false regardless)

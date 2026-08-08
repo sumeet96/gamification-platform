@@ -95,7 +95,8 @@ test('every wrong/miss/floor payout is zero or negative', () => {
         assert.ok(g.points.perEntry > 0, `${g.id} must reward a correct entry`)
         assert.ok(g.points.perWrong <= 0, `${g.id} wrong-entry penalty must be <= 0`)
         assert.ok(g.points.perfectBonus >= 0, `${g.id} clean-grid bonus must not be a punishment`)
-        assert.ok(g.points.checkBudgetDivisor > 0, `${g.id} check budget divisor must be positive`)
+        assert.ok(g.points.softCheckBudget > 0, `${g.id} soft check budget must be positive`)
+        assert.ok(g.points.hardCheckBudget > 0, `${g.id} hard check budget must be positive`)
         assert.ok(g.points.perUnusedCheck >= 0, `${g.id} unused-check reward must not be a punishment`)
         assert.ok(g.points.maxTimeBonus >= 0, `${g.id} time bonus must not be a punishment`)
         // Unlike match/Connections, no separate floor is needed: perWrong < 0 and

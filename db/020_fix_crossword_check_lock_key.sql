@@ -1,0 +1,101 @@
+-- Migration 020: SUPERSEDES db/018's lock key. Closes a HIGH answer-key leak
+-- found by a second-opinion review of the two-tier check diff (9 Aug 2026).
+--
+-- APPLIED 9 Aug 2026 to Neon project ancient-brook-62806105, via
+-- `node --env-file=.env.local` (same pattern as db/015-db/019). Read-only
+-- preflight run first (queries below; confirmed both the column and the
+-- index were genuinely new, and 20 pre-existing check_spent rows, all of
+-- which read check_anchor_nonce = null post-apply as expected -- no backfill,
+-- no risk of collision per the NULL-distinct note below). Applied and
+-- verified: column present (text, nullable), index present and live, 0
+-- check_spent rows carry a non-null check_anchor_nonce yet (expected -- this
+-- migration landed before the route's own writer in the same session).
+-- Server version at apply time: PostgreSQL 18.4.
+--
+-- WHAT WAS WRONG WITH db/018: that migration's `check_ordinal` column and its
+-- `(question_id, check_ordinal)` unique index made the check_spent INSERT
+-- itself the concurrency lock, keyed to `question_id` -- the REQUESTING
+-- call's own board-token nonce. The accompanying reasoning ("a nonce is
+-- cryptographically random and never reused, so a concurrent burst can only
+-- ever race under ONE live nonce") was wrong: `isTokenCurrent`
+-- (lib/auth/board-token.ts) only rejects STALE nonces, never
+-- concurrently-ISSUED ones. A client can mint N fresh nonces at will, cheaply
+-- and repeatedly, by re-hitting GET /api/crossword/board before any check
+-- commits -- each GET writes its own new `board_token_issued`/`board_served`
+-- pair without touching the still-open serve cycle's check budget (that
+-- budget is deliberately scoped to the whole cycle across nonces, see
+-- lib/games/crossword-serve-anchor.ts -- a mid-cycle re-GET must not reset
+-- it). The exploit: drive `checksUsedBefore` to the hard-tier threshold,
+-- pre-mint N nonces, then fire N concurrent hard-check POSTs, one per nonce.
+-- Every request read its OWN nonce's zero pre-increment check_spent count,
+-- passed the budget gate, and computed `check_ordinal = 1` under its own
+-- distinct nonce -- db/018's index never collided, so every request won and
+-- returned real `correctLetter` values, an oracle bounded only by how many
+-- connections the attacker opened.
+--
+-- THE FIX: key the lock to the SERVE CYCLE's own anchor, not the current
+-- request's token. `resolveCrosswordServeAnchor` (lib/games/crossword-
+-- serve-anchor.ts) already resolves this anchor for the budget gate itself
+-- (the oldest un-completed `board_served` row for this student+board, within
+-- the token TTL) -- every concurrently-minted nonce in one cycle resolves to
+-- the SAME anchor, however many fresh nonces were minted along the way, so
+-- keying the lock on the anchor's own nonce (`check_anchor_nonce` below)
+-- makes a burst of concurrent requests compute the SAME ordinal and race for
+-- ONE slot in this migration's unique index, closing the gap db/018 left
+-- open. A genuine new round still gets a fresh lock key for the same reason
+-- the budget gate already resets at a real `board_complete`: the anchor
+-- itself moves to a fresh, small-elapsed `board_served` row, so the new
+-- cycle's `check_anchor_nonce` differs from the old one and ordinals start
+-- over at 1 -- no lockout, same property package A1's 8-board lockout is the
+-- standing cautionary example against breaking.
+--
+-- db/018's `check_ordinal` column and `events_crossword_check_ordinal_uidx`
+-- index are NOT dropped or altered (migrations here are additive-only) --
+-- they stay in place, harmless: `question_id` on check_spent rows still
+-- carries the requesting call's own token nonce (an audit trail of which
+-- token redeemed a given check, unchanged), and since a nonce is never
+-- reused that index can never spuriously reject a legitimate insert. It just
+-- no longer PREVENTS the exploit above, which is why the NEW column and
+-- index below are what app/api/crossword/submit/route.ts's `check` handler
+-- now actually locks against (lib/games/crossword-serve-anchor.ts's
+-- resolveCheckSpentOrdinal).
+--
+-- ---------------------------------------------------------------------------
+-- SUGGESTED PREFLIGHT (read-only, run before applying):
+--   select column_name from information_schema.columns
+--     where table_name = 'events' and column_name = 'check_anchor_nonce';
+--     -- expect (empty) -- confirms the column is genuinely new.
+--   select indexname from pg_indexes
+--     where tablename = 'events' and indexname = 'events_crossword_check_anchor_ordinal_uidx';
+--     -- expect (empty) -- confirms the index is genuinely new.
+--   select count(*) from events where event_type = 'check_spent';
+--     -- context only; this migration adds no rows, only a column + index,
+--     -- and every existing check_spent row will read check_anchor_nonce =
+--     -- null (additive, no backfill -- crossword stays enabled: false
+--     -- regardless, same posture as db/017/db/018/db/019). No pre-existing
+--     -- row can ever collide on the new index once the column exists: NULL
+--     -- is distinct-by-default in a Postgres unique index (unlike db/008's
+--     -- NULLS NOT DISTINCT case), so every existing check_spent row's null
+--     -- check_anchor_nonce is trivially non-colliding with every other one,
+--     -- and a future check_spent row always writes a real, non-null value.
+-- ---------------------------------------------------------------------------
+
+alter table events
+  add column if not exists check_anchor_nonce text;   -- check_spent only, crossword
+
+create unique index if not exists events_crossword_check_anchor_ordinal_uidx
+  on events (check_anchor_nonce, check_ordinal)
+  where event_type = 'check_spent';
+
+-- Verification, read-only, safe to run any time after applying:
+--   select column_name from information_schema.columns
+--     where table_name = 'events' and column_name = 'check_anchor_nonce';
+--     -- expect 1 row
+--   select indexname from pg_indexes
+--     where tablename = 'events' and indexname = 'events_crossword_check_anchor_ordinal_uidx';
+--     -- expect 1 row
+--   select count(*) from events
+--     where event_type = 'check_spent' and check_anchor_nonce is not null;
+--     -- expect 0 until this route ships and a check is actually spent
+--     -- (crossword itself stays enabled: false regardless, same posture as
+--     -- db/017/db/018/db/019)

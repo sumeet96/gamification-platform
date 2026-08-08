@@ -159,6 +159,41 @@ migrations applied live to Neon this session: `db/015_add_crossword_time_lever.s
 `events.server_time_taken_ms`) and `db/016_add_events_question_id_index.sql` (adds
 `events_question_id_idx`). Crossword's `GAME_REGISTRY` entry is now `enabled: true`.
 
+**Crossword's `check` is two-tier, 9 Aug 2026.** Checks **1-3 are soft**: a per-cell correct/wrong
+mask with **no letters revealed at all**, and **no penalty** — the entry is not flagged, so the
+student fixes it themselves and can still score full credit. Checks **4-6 are hard**: the correct
+letter is revealed for every wrong cell and the entry is **permanently forced to grade wrong**. The
+7th check is rejected. The budget is now **flat (3 + 3)**, replacing the derived
+`floor(entryCount / 3)`. `perUnusedCheck` rose from 2 to **5**, paid only on unused **soft** checks
+(max +15), because a hard check already pays for itself via the wrong-flag.
+
+What was tried and rejected on the way, so nobody reopens it: **always auto-correcting every wrong
+letter** was built end to end, then rejected — the user judged it too harsh (a one-letter slip and
+total gibberish both scored −5), and two independent review passes found **three separate
+answer-key extraction paths**, because a check that returns letters is an answer-key oracle bounded
+only by budget accounting. Never committed. **Near-miss-only auto-correction** (correct only if most
+letters were already right) was considered, not chosen. **Unlimited hard checks** were rejected:
+revealed letters land in shared cells, so crossing entries would complete for free. **Poisoning
+crossing entries** that inherit a revealed letter was considered, made unnecessary by capping hard
+checks at 3.
+
+**The scoping trade is deliberate: check budget and forced-wrong flags are scoped to the current
+board serve, not the token TTL.** TTL-wide scoping was introduced earlier to seal a
+complete-and-reserve exploit, but it broke the "keep going → next round" loop two ways: round 2's
+first check was labelled free by the UI while the server spent a hard one, and an entry
+hard-checked in round 1 stayed force-flagged wrong in round 2, costing a flawless round its accrual
+and perfect bonus. Under two tiers a reset cycle now yields at most **3 entries** and costs a
+completed round of negative points, so per-serve is the right trade. **The residual — that repeated
+cycles could eventually extract the board — is bounded by there being only ONE authored board, an
+existing content blocker, not a scoring hole.** Stated plainly so a future session doesn't mistake it
+for an oversight.
+
+Hardening built alongside this, all still in force: `round`/`time_taken_ms` validated as safe int32s;
+answer letters emitted **only** after the `check_spent` insert is confirmed committed (fail closed);
+a per-nonce `(question_id, check_ordinal)` unique index making the INSERT itself the lock. Migrations
+applied live to Neon, all additive: `db/017` (corrected-cell logging), `db/018` (check ordinal +
+unique index), `db/019` (`check_tier`).
+
 **Wordle, Strands and the NYT Mini are dead, not deferred.** The corpus has a measured 9-cell floor
 in canonical form (136 domain strings, none ≤8 cells) and short terms cannot be prompted into
 existence. Independently corroborated by the supervisor on 4 Aug from domain knowledge.

@@ -100,6 +100,104 @@ export interface BoardGrading {
   statuses: ReadonlyMap<string, EntryStatus> // keyed by contentItemId
 }
 
+/** Per-cell detail for ONE entry, comparing the student's current grid fill
+ *  against the answer letter-for-letter. `correctLetter` is present ONLY on a
+ *  wrong cell AND only when the caller asked to reveal letters (the HARD
+ *  tier -- see checkEntryCells below); a SOFT check never carries
+ *  `correctLetter` at all, even on a wrong cell -- it is a right/wrong mask,
+ *  nothing more (two-tier check-mechanic rework, 8 Aug 2026, explicit user
+ *  design call restoring the learn-it-yourself path). A correct cell never
+ *  carries a redundant answer letter alongside it either way. Grid geometry
+ *  guarantees a checked entry's grid has exactly entry.answer.length cells
+ *  (entryCells' own length), so this positional comparison is always
+ *  well-defined -- never a diff/alignment problem. */
+export interface CellCorrection {
+  x: number
+  y: number
+  correct: boolean
+  correctLetter?: string
+}
+
+/**
+ * Per-cell check result for one entry -- app/api/crossword/submit/route.ts's
+ * `check` handler powers its per-letter feedback response off this. Pure and
+ * scope-free BY ITSELF: it says nothing about budget, completion state, tier,
+ * or which entry is allowed to be checked -- the caller is responsible for
+ * calling this ONLY for the single entry named in a check request, and ONLY
+ * after that request has already passed every existing guard (not-attempted,
+ * budget-exhausted, already-completed) and actually spent a budget unit. Do
+ * not call this from anywhere that has not already enforced that scoping.
+ *
+ * `revealLetters` is the tier switch (two-tier check-mechanic rework, 8 Aug
+ * 2026): `false` for a SOFT check (1st-3rd) -- every cell comes back as a
+ * bare correct/incorrect mask, `correctLetter` omitted even when wrong.
+ * `true` for a HARD check (4th-6th) -- the old always-auto-correct shape,
+ * full per-letter reveal on every wrong cell. The caller (submit/route.ts)
+ * derives which one applies from `checkTierForOrdinal`, server-side, off the
+ * TTL-scoped committed check count -- never from anything client-supplied.
+ */
+export function checkEntryCells(entry: CrosswordEntry, grid: GridState, revealLetters: boolean): CellCorrection[] {
+  return entryCells(entry).map(({ x, y }, i) => {
+    const studentLetter = (grid.get(cellKey(x, y)) ?? '').toUpperCase()
+    const correctLetter = entry.answer[i]!.toUpperCase()
+    if (studentLetter === correctLetter) return { x, y, correct: true }
+    return revealLetters ? { x, y, correct: false, correctLetter } : { x, y, correct: false }
+  })
+}
+
+/**
+ * Force any entry that was checked-and-found-wrong BY A HARD CHECK (a
+ * committed check_spent row with is_correct = false AND check_tier = 'hard',
+ * within the token TTL window -- see
+ * lib/games/crossword-serve-anchor.ts's checkedWrongEntriesWithinTtl) to
+ * grade 'wrong' at completion, permanently -- even though a hard check's full
+ * auto-correction means that entry's cells now hold the right letters and
+ * gradeBoard would otherwise call it 'correct'. Without this override a
+ * student could hard-check an entry, receive the auto-corrected letters, and
+ * legitimately score an answer they were handed rather than recalled.
+ *
+ * A SOFT check's wrong result must NEVER reach this function's input set --
+ * that is the entire point of the soft tier (two-tier check-mechanic rework,
+ * 8 Aug 2026, explicit user design call): it carries no penalty, so the
+ * student can fix a soft-checked-wrong entry themselves and still score full
+ * credit. checkedWrongEntriesWithinTtl enforces the tier filter; this
+ * function only ever sees the ids it was handed, so it stays correct by
+ * construction as long as callers keep passing a hard-only set.
+ *
+ * Only entries currently 'correct' or 'not_attempted' are flipped -- an
+ * entry already 'wrong' is left alone (no double-count in the wrong tally).
+ * 'not_attempted' should be structurally unreachable for a checked entry in
+ * practice (the check handler rejects not_attempted before ever spending a
+ * budget unit, so a checked-wrong entry is always fully filled at check
+ * time), but handled anyway rather than assumed, same defence-in-depth
+ * posture as this file's other guards.
+ *
+ * Pure: takes an already-computed BoardGrading and a set of contentItemIds,
+ * returns a new BoardGrading with `correct`/`wrong`/`notAttempted` and
+ * `statuses` all kept mutually consistent. Callers (submit/route.ts, both the
+ * fresh-completion path and the idempotent-replay/conflict path) must run
+ * this over gradeBoard's raw output before feeding it to scoreBoard or
+ * exposing per-entry `status` in `reveal` -- otherwise scoring and the
+ * displayed grade can disagree with what was actually logged.
+ */
+export function applyCheckedWrongOverride(
+  grading: BoardGrading,
+  checkedWrongEntryIds: ReadonlySet<string>
+): BoardGrading {
+  if (checkedWrongEntryIds.size === 0) return grading
+  const statuses = new Map(grading.statuses)
+  let { correct, wrong, notAttempted } = grading
+  for (const id of checkedWrongEntryIds) {
+    const current = statuses.get(id)
+    if (current === undefined || current === 'wrong') continue
+    statuses.set(id, 'wrong')
+    wrong++
+    if (current === 'correct') correct--
+    else notAttempted--
+  }
+  return { correct, wrong, notAttempted, statuses }
+}
+
 /** Grade every entry on a board against the current grid state. Pure --
  *  reads nothing but its arguments. */
 export function gradeBoard(board: CrosswordBoard, grid: GridState): BoardGrading {
@@ -117,15 +215,46 @@ export function gradeBoard(board: CrosswordBoard, grid: GridState): BoardGrading
   return { correct, wrong, notAttempted, statuses }
 }
 
+/** Which tier a check spends: 'soft' for the SOFT | 'hard' band. */
+export type CheckTier = 'soft' | 'hard'
+
 /**
- * The check budget for a board: floor(entryCount / points.checkBudgetDivisor)
- * -- e.g. 3 on a 10-entry board at the decided divisor of 3. Pulled out as
- * its own function so the route and the client's local "N checks left"
+ * The TOTAL check budget for a board: `softCheckBudget + hardCheckBudget`,
+ * now FLAT (two-tier check-mechanic rework, 8 Aug 2026 -- supersedes the
+ * earlier `floor(entryCount / checkBudgetDivisor)` shape, which scaled with
+ * board size). `entryCount` is accepted but unused -- kept as a parameter
+ * purely so existing call sites (app/games/crossword/page.tsx's initial
+ * "checks left" display, out of scope for this server-side rework) keep
+ * compiling unchanged; the budget itself no longer depends on it. Pulled out
+ * as its own function so the route and the client's local "N checks left"
  * display can never drift (same reasoning as isMistakeBudgetExhausted in
  * lib/games/connections.ts).
  */
 export function checkBudget(entryCount: number, points: GridPoints): number {
-  return Math.floor(entryCount / points.checkBudgetDivisor)
+  void entryCount
+  return points.softCheckBudget + points.hardCheckBudget
+}
+
+/**
+ * Which tier the Nth check (1-indexed, `ordinal`) of a board falls into --
+ * the 1st through `softCheckBudget`-th are 'soft', the next `hardCheckBudget`
+ * are 'hard', and anything past the combined total is exhausted (`null`).
+ * `ordinal` must be the check's position within the TTL-scoped budget window
+ * (i.e. `checksUsedBefore + 1`, lib/games/crossword-serve-anchor.ts's
+ * `checksUsed`), NOT the per-nonce `check_ordinal` (db/018) used purely as a
+ * concurrency lock -- those are two different counters for two different
+ * purposes; see app/api/crossword/submit/route.ts's `check` handler for both.
+ * Pure and budget-gate-free: the caller is responsible for having already
+ * rejected `ordinal > checkBudget(entryCount, points)` (the total) as
+ * budget-exhausted before ever calling this for real (a null return here
+ * should be structurally unreachable past that gate, handled anyway as
+ * defence in depth).
+ */
+export function checkTierForOrdinal(ordinal: number, points: GridPoints): CheckTier | null {
+  if (ordinal < 1) return null
+  if (ordinal <= points.softCheckBudget) return 'soft'
+  if (ordinal <= points.softCheckBudget + points.hardCheckBudget) return 'hard'
+  return null
 }
 
 /** Did this GRID count as a success for the time lever? Mirrors
@@ -189,9 +318,9 @@ export interface ScoredCrosswordBoard {
 
 /**
  * Score a board given its grading and how many checks were spent.
- * `entryCount` is the board's total entry count (needed to compute the check
- * budget) -- pass board.entries.length; kept as a separate argument so this
- * function only needs the grading result, not the full board.
+ * `entryCount` is the board's total entry count -- pass board.entries.length;
+ * kept as a separate argument so this function only needs the grading
+ * result, not the full board (also still used for `fractionCorrect` below).
  *
  * `perfect` (the clean bonus) requires zero wrong AND zero not-attempted --
  * a board with unattempted entries never qualifies even with nothing wrong
@@ -200,7 +329,21 @@ export interface ScoredCrosswordBoard {
  *
  * Spending a check costs nothing directly -- it does not touch `accrual` or
  * any entry's own grade. The entire cost of using checks is the forgone
- * `checkBonus` on whatever was spent, computed here from `checksUsed` alone.
+ * `checkBonus` on whatever was spent.
+ *
+ * `checksUsed` is the TOTAL check count (soft + hard combined, same value
+ * logged into events.checks_used and returned to the client) -- two-tier
+ * check-mechanic rework, 8 Aug 2026: `checkBonus` below now counts only
+ * UNUSED SOFT checks, derived from this total by capping it at
+ * `points.softCheckBudget` (`softChecksUsed = min(checksUsed,
+ * softCheckBudget)`) rather than needing a second, separately-counted
+ * parameter -- correct because tier is purely a function of a check's
+ * ordinal position (checkTierForOrdinal above): the 1st through
+ * softCheckBudget-th checks spent on a board are ALWAYS the soft ones,
+ * whichever specific entries they happened to check, so the total alone is
+ * enough to recover how many of those were used. A hard check already pays
+ * for itself via the permanent wrong-flag (applyCheckedWrongOverride), so it
+ * never also costs checkBonus.
  *
  * `timeBonus` (added 8 Aug 2026, time-lever slice) is the ONE component this
  * function does not compute itself -- it is handed in already-resolved
@@ -241,7 +384,8 @@ export function scoreBoard(
   const perfect = grading.wrong === 0 && grading.notAttempted === 0
   const accrual = grading.correct * points.perEntry + grading.wrong * points.perWrong
   const bonus = perfect ? points.perfectBonus : 0
-  const unused = Math.max(0, checkBudget(entryCount, points) - checksUsed)
+  const softChecksUsed = Math.min(checksUsed, points.softCheckBudget)
+  const unused = Math.max(0, points.softCheckBudget - softChecksUsed)
   const fractionCorrect = entryCount > 0 ? grading.correct / entryCount : 0
   const checkBonus = Math.round(unused * points.perUnusedCheck * fractionCorrect)
   const safeTimeBonus = Math.round(Math.max(0, timeBonus) * fractionCorrect)

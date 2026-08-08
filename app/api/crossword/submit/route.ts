@@ -6,11 +6,13 @@ import {
 } from '@/lib/auth/board-token'
 import { getGame } from '@/lib/games/registry'
 import { attributeStudent, insertAnswerAtomic } from '@/lib/game/answer-commit'
+import { parseSafeInt32 } from '@/lib/game/safe-int32'
 import {
-  gradeEntry, gradeBoard, checkBudget, scoreBoard, timeBonusFor,
+  gradeEntry, gradeBoard, checkBudget, checkTierForOrdinal, scoreBoard, timeBonusFor, checkEntryCells,
+  applyCheckedWrongOverride,
   type CrosswordBoard, type Direction, type GridState, type BoardGrading,
 } from '@/lib/games/crossword'
-import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
+import { resolveCrosswordServeAnchor, claimCrosswordCheckSlot } from '@/lib/games/crossword-serve-anchor'
 
 // POST /api/crossword/submit -- scores crossword play (package A6).
 // Mirrors app/api/connections/submit/route.ts's security shape (board-token
@@ -51,19 +53,21 @@ import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
 //     (never via this app server's own clock, so app-server/DB clock skew
 //     cannot leak in) and logged into `server_time_taken_ms`
 //     (db/015_add_crossword_time_lever.sql).
-//   - HIGH 2 FIX: that elapsed time, and the check budget, are no longer
-//     scoped to THIS request's own token nonce. A GET mints a fresh
-//     `board_served` row (and nonce) every time it is called; with one live
-//     board, re-GETing after solving offline used to reset both the clock
-//     and the check budget to zero, because the old code measured elapsed
-//     off the CURRENT nonce's own `board_served` row and counted checks by
-//     `question_id = nonce`. `lib/games/crossword-serve-anchor.ts`'s
-//     `resolveCrosswordServeAnchor` now anchors both to the OLDEST
+//   - HIGH 2 FIX (original pass): that elapsed time, and the check budget,
+//     are no longer scoped to THIS request's own token nonce. A GET mints a
+//     fresh `board_served` row (and nonce) every time it is called; with one
+//     live board, re-GETing after solving offline used to reset both the
+//     clock and the check budget to zero, because the old code measured
+//     elapsed off the CURRENT nonce's own `board_served` row and counted
+//     checks by `question_id = nonce`. `lib/games/crossword-serve-anchor.ts`'s
+//     `resolveCrosswordServeAnchor` anchors the elapsed clock to the OLDEST
 //     un-completed `board_served` row for this (student, board) within the
-//     board token's own TTL -- a re-GET can no longer farm a fresh clock or
-//     budget, and a genuine break longer than the TTL still starts a fresh
-//     cycle rather than locking the student out of their own board (see
-//     that module's docstring for the full exploit/innocent-reload trace).
+//     board token's own TTL -- a re-GET can no longer farm a fresh clock --
+//     and a genuine break longer than the TTL still starts a fresh cycle
+//     rather than locking the student out of their own board (see that
+//     module's docstring for the full exploit/innocent-reload trace). See
+//     the SECOND PASS note below for why the check-budget half of this fix
+//     needed revisiting.
 //   - MED 3 FIX: the full-bonus WINDOW itself (seconds) is no longer
 //     independently re-resolved here. board/route.ts now SNAPSHOTS the
 //     window it showed the student onto that GET's own board_token_issued
@@ -73,6 +77,162 @@ import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
 //     of calling resolveCrosswordTimeWindowSeconds a second time -- so the
 //     window a student is scored against can never drift from the one they
 //     were shown, even if another crossword board completes in between.
+//
+// PER-LETTER CHECK (added 8 Aug 2026, same day: `check` started returning
+// checkEntryCells' full auto-correction -- every wrong cell's correct
+// letter, not just right/wrong -- lib/games/crossword.ts). HARDENED the SAME
+// day after TWO MORE independent adversarial reviews of THAT diff, which
+// found the check budget had become an answer-key oracle bounded only by how
+// many times the budget could be under-counted. Three fixes, findings
+// renumbered fresh for this review (do not confuse with the TIME LEVER
+// block's own HIGH 2 / MED 3 above, a different, earlier review):
+//   - HIGH 1: an insert failure (e.g. a client-triggerable int4 overflow on
+//     `round`/`time_taken_ms`, see parseSafeInt32 below) used to still let
+//     the response carry `cells` and never counted against the budget --
+//     unlimited free checks. Fixed two ways: `round`/`time_taken_ms` are now
+//     validated as safe int32s and rejected at the door, and `cells` is now
+//     emitted ONLY once the check_spent insert is CONFIRMED committed (see
+//     insertBestEffort's docstring and the 'check' handler's fail-closed
+//     rewrite below).
+//   - HIGH 2 SECOND PASS: `checksUsed`/`checkedWrongEntries` were still
+//     scoped to `resolveServeAnchor`'s own anchor (the oldest UN-COMPLETED
+//     `board_served` row) -- so `complete`ing a board (even with an empty
+//     grid, net 0 cost) and re-GETing dropped the just-completed anchor out
+//     of eligibility and reset both to zero. `checksSpentWithinTtl`/
+//     `checkedWrongEntriesWithinTtl` (lib/games/crossword-serve-anchor.ts)
+//     replaced the anchor-relative cutoff with a plain token-TTL window,
+//     irrespective of completion -- see that module's "SECOND FIX" header.
+//     SUPERSEDED 9 Aug 2026 (four-finding adversarial review of the two-tier
+//     diff, THIRD FIX): the TTL-wide window over-corrected -- it also
+//     survived a GENUINE round boundary, so "keep going -> next round" on the
+//     same board carried round 1's exhausted budget and hard-checked-wrong
+//     flags into round 2. `checksSpentSinceAnchor`/
+//     `checkedWrongEntriesSinceAnchor` (same file) restore the anchor-relative
+//     cutoff -- now tier-aware -- which resets cleanly at a real
+//     `board_complete` while still surviving a mid-cycle re-GET. See that
+//     module's "THIRD FIX" header for why the two-tier mechanic makes this the
+//     right trade now (a reset cycle is capped at 3 hard-checked entries and
+//     costs a logged, negative-net completed round).
+//   - MED 3: the pre-existing checksUsedBefore-then-insert race (documented
+//     below, in the 'check' handler, as an accepted budget-count limitation
+//     mirroring db/012) stopped being merely a budget nuisance once `check`
+//     started returning letters -- N concurrent requests now leaked N
+//     entries regardless of budget. `check_ordinal` (db/018) makes the
+//     check_spent INSERT itself the lock, so a losing request gets a plain
+//     insert failure (and, via the HIGH 1 fix, no `cells`) instead of a free
+//     answer.
+//     SUPERSEDED 9 Aug 2026 (SECOND-OPINION REVIEW FIX, HIGH finding on the
+//     two-tier check diff): db/018's lock was keyed to `question_id =
+//     tokenPayload.nonce` -- the REQUESTING call's own token nonce -- on the
+//     stated reasoning that a nonce is "cryptographically random and never
+//     reused" so a concurrent burst could only ever race under one live
+//     nonce. That reasoning missed that `isTokenCurrent` only rejects STALE
+//     nonces, not concurrently-ISSUED ones: a client can mint N fresh nonces
+//     at will (N cheap, repeated board GETs) before any check commits, drive
+//     `checksUsedBefore` to the hard-tier threshold, then fire N concurrent
+//     hard-check POSTs, one per nonce. Every request read its OWN nonce's
+//     zero pre-increment check_spent count, passed the budget gate, and
+//     computed `check_ordinal = 1` under its own distinct nonce -- db/018's
+//     index never collided, so every request won and returned real
+//     `correctLetter` values, an oracle bounded only by how many connections
+//     the attacker opened. Fixed by keying both the count and the lock to the
+//     SERVE CYCLE's own anchor nonce (`resolveCrosswordServeAnchor`'s
+//     `ServeAnchor.nonce` -- the same anchor the budget gate below already
+//     reads) instead of the current request's token nonce: every concurrently
+//     -minted nonce in one cycle still resolves to the SAME anchor, so a
+//     burst now collides on ONE ordinal via db/020's `(check_anchor_nonce,
+//     check_ordinal)` unique index. db/018's column/index are NOT dropped
+//     (additive-only) but are no longer the operative lock -- see
+//     lib/games/crossword-serve-anchor.ts's own header note for the full
+//     writeup and `resolveCheckSpentOrdinal`'s docstring for the replacement.
+//     SUPERSEDED 9 Aug 2026, same day (ESCALATED review, below): the
+//     read-then-compare gate this whole block still relied on (checksUsedBefore
+//     read, then compared, then an insert locked separately) turned out to be
+//     the real hole -- see the FOURTH FIX block.
+//
+// FOURTH FIX (9 Aug 2026, ESCALATED review of the two-tier check diff, HIGH
+// finding): every fix above made the check_spent INSERT a stronger and
+// stronger lock, but never touched the GATE in front of it -- `checksUsedBefore`
+// (read below) was still a bare SELECT, then compared to `budget`, then
+// (several lines later) an insert happened. A unique index only rejects two
+// requests computing the IDENTICAL ordinal, which needs near-simultaneous
+// reads; the NORMAL case is a STAGGERED concurrent burst, where each request
+// reads a slightly higher live count than the last (earlier requests in the
+// burst have already committed) and each computes its OWN distinct ordinal --
+// none collide, all commit, past whatever budget was stated. Worse, `tier`
+// (derived a few lines below from `checksUsedBefore + 1`) was ALSO read off
+// that same stale snapshot: a burst arriving right after the 3 soft checks
+// were spent could have every request in the burst independently read
+// `checksUsedBefore = 3` and compute `tier = 'hard'` for a different named
+// entry each -- arbitrary answer-key extraction in one burst, uncapped by the
+// stated 3-hard-check budget. THE FIX: `claimCrosswordCheckSlot`
+// (lib/games/crossword-serve-anchor.ts) replaces the read-then-compare gate
+// with ONE atomic UPDATE against the anchor's own `board_served` row
+// (db/021's `checks_claimed` column), row-locked by Postgres for the
+// statement's lifetime -- both `ordinal` and `tier` are now derived
+// EXCLUSIVELY from what that single statement returns, never from a prior
+// SELECT. See that function's own docstring for the full mechanism and why it
+// is genuinely airtight, not another patch on the same read-then-write shape.
+//
+// FIFTH FIX, SAME REVIEW (HIGH finding #2): `board_complete` (the 'complete'
+// branch below) used to be inserted keyed to `tokenPayload.nonce` -- THIS
+// request's own current token -- while the budget/tier machinery above has,
+// since the THIRD FIX, anchored a cycle to the OLDEST un-completed
+// `board_served` row. An ordinary mid-board page refresh mints a fresh
+// `board_served` row and nonce; `isTokenCurrent` then requires the eventual
+// completion to be submitted under THAT fresher token -- so the completion
+// wrote a board_complete row matching the REFRESHED nonce, never the
+// anchor's own. The true anchor row stayed "oldest un-completed" forever and
+// got re-selected as the NEXT round's anchor, carrying round 1's exhausted
+// budget and permanent hard-wrong flags into round 2 -- no attacker required,
+// just a reload. Fixed by keying `board_complete`'s `question_id` (both the
+// fresh-completion insert and its idempotent-replay/conflict lookup) to
+// `anchor.nonce` instead of `tokenPayload.nonce` -- consistent with how the
+// check lock above was already re-keyed away from the request's own token,
+// see the SECOND-OPINION REVIEW FIX block above. The 'check' handler's own
+// already-completed guard is re-keyed the same way, for the same reason: it
+// must ask "has THIS CYCLE completed", not "has THIS TOKEN completed".
+//
+// TWO-TIER CHECK MECHANIC (reworked 8 Aug 2026, same session, explicit user
+// design call): the PER-LETTER CHECK block above shipped `check` as ALWAYS
+// full-auto-correct -- every check, from the 1st, revealed every wrong
+// letter and permanently flagged the entry wrong. That removed the
+// learn-it-yourself path entirely: a student could never confirm an entry
+// was wrong without the server fixing it for them and locking in the
+// penalty. This rework splits the SAME flat total budget (now
+// `points.softCheckBudget + points.hardCheckBudget`, no longer
+// `floor(entryCount / checkBudgetDivisor)` -- see GridPoints' docstring,
+// lib/games/registry.ts) into two ordinal-ordered tiers:
+//   - SOFT (checks 1 through `softCheckBudget`): a bare per-cell
+//     correct/incorrect mask, `correctLetter` never present even on a wrong
+//     cell (`checkEntryCells(entry, grid, false)`), and NO penalty --
+//     `applyCheckedWrongOverride` never sees a soft-checked-wrong entry (see
+//     `checkedWrongEntriesWithinTtl`'s tier filter,
+//     lib/games/crossword-serve-anchor.ts), so the student can fix it
+//     themselves and still score full credit.
+//   - HARD (checks `softCheckBudget + 1` through the total): the old
+//     always-auto-correct shape, unchanged -- full per-letter reveal on every
+//     wrong cell (`checkEntryCells(entry, grid, true)`) and a permanent
+//     wrong-flag at completion.
+// The tier is derived HERE, server-side, via `checkTierForOrdinal`, from the
+// ordinal `claimCrosswordCheckSlot` (lib/games/crossword-serve-anchor.ts)
+// actually claimed -- SUPERSEDED 9 Aug 2026 (FOURTH FIX, escalated review):
+// this paragraph originally described deriving the tier from
+// `checksUsedBefore + 1`, a plain read of the same TTL/anchor-scoped counter
+// the budget gate compared against, and called the accompanying
+// select-then-insert race "a budget-count nuisance only" -- that framing was
+// wrong once tier depended on the same stale read: a staggered concurrent
+// burst could make every request in it compute `tier = 'hard'` off its own
+// distinct, uncollided ordinal, which is an answer-key leak, not a nuisance.
+// The ordinal now comes from one atomic claim, never a separate read, so the
+// tier boundary can no longer disagree with the budget that gate enforces --
+// see the FOURTH FIX header block above and claimCrosswordCheckSlot's own
+// docstring. `check_tier` ('soft' | 'hard', db/019) is
+// persisted on the check_spent row as an EXPLICIT column, not re-derived
+// later from whether `corrected_cells` is empty -- a soft check of an
+// already-correct entry and a hard check of an already-correct entry both
+// have zero corrected cells, so emptiness alone cannot recover which tier
+// produced a given row.
 //
 // JUDGMENT CALL, stated explicitly per the build plan: repeat-checking the
 // SAME entry twice within one board serve still consumes 2 units of the
@@ -95,13 +255,46 @@ import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
  *  that file's header on why lib/game/answer-commit.ts's insertAnswerAtomic
  *  isn't reused here): a best-effort insert with one retry under a null
  *  student_id on an FK violation (a stale session cookie pointing at a
- *  students row that's gone). Used only for check_spent below, which has NO
- *  unique index to dedupe against (repeat checks of the same entry are
- *  deliberately allowed to double-spend, per the header above), so it never
- *  needs insertAnswerAtomic's ON CONFLICT ... RETURNING contract. A failed
- *  insert here only risks UNDER-counting checksUsed on the next lookup (one
- *  free check), never over-counting -- the same acceptable-risk shape
- *  connections/submit's group_solved insert already accepts. */
+ *  students row that's gone). Used only for check_spent below.
+ *
+ *  UPDATED (8 Aug 2026, HIGH 1 + MED 3, two independent adversarial reviews
+ *  of the per-letter-check diff): the docstring here used to reason that a
+ *  failed insert "only risks UNDER-counting checksUsed on the next lookup
+ *  (one free check), never over-counting" -- that was true when `check`'s
+ *  full auto-correction still just returned right/wrong, but it stopped
+ *  being true the moment `check` started returning every wrong cell's
+ *  correct letter (checkEntryCells): a failed insert that still let the
+ *  response carry `cells` was not "one free check", it was an unbounded
+ *  ANSWER-KEY ORACLE bounded only by the check budget, because the failure
+ *  never counted against that budget. `round`/`time_taken_ms` int4-overflow
+ *  (a client-triggerable 22003 from Postgres) was one concrete way to force
+ *  that failure on demand. The caller now discards `cells` unless this
+ *  function returns `true` -- i.e. unless the insert is CONFIRMED committed
+ *  -- so a failed insert now correctly costs the student the whole check
+ *  (no letters, no budget spent), never the reverse.
+ *
+ *  check_spent still has no ON CONFLICT dedupe target for the SAME reason as
+ *  before -- repeat checks of one entry are deliberately allowed to
+ *  double-spend (see the file header) -- except for this same review's
+ *  MED 3 (the per-letter-check diff's MED 3, not the pre-existing time-lever
+ *  MED 3 higher up this file): `check_ordinal` below, keyed to
+ *  `check_anchor_nonce` (SECOND-OPINION REVIEW FIX, 9 Aug 2026 -- see this
+ *  file header's block by that name, and
+ *  lib/games/crossword-serve-anchor.ts's own header note, for why the lock is
+ *  no longer keyed to the request's own token nonce), whose unique index
+ *  (db/020, superseding db/018's wrong-keyed one) exists purely to make
+ *  concurrent duplicate inserts within one serve cycle collide; a 23505 from
+ *  that index lands here as an ordinary insert failure (logged, then
+ *  `false`), never a special-cased success. SUPERSEDED-BUT-KEPT 9 Aug 2026
+ *  (FOURTH FIX, escalated review): both `check_ordinal` and
+ *  `check_anchor_nonce` are now written from `claimCrosswordCheckSlot`'s
+ *  atomic result (lib/games/crossword-serve-anchor.ts) rather than a
+ *  separately-counted value, so one anchor row can structurally never hand
+ *  out the same ordinal twice -- this 23505 branch should be unreachable in
+ *  normal operation now. Left in place as defence in depth (db/020's index
+ *  still exists, additive-only, and a bug elsewhere should fail closed here
+ *  rather than crash), not because the race it once guarded against is still
+ *  live. */
 async function insertBestEffort(
   insert: (studentId: string | null) => Promise<unknown>,
   studentId: string | null,
@@ -123,6 +316,21 @@ async function insertBestEffort(
         console.error(`crossword/submit: retry insert with null student_id also failed (${label})`, retryErr)
         return false
       }
+    }
+    if (err instanceof NeonDbError && err.code === '23505') {
+      // Lost a concurrency race against db/020's (check_anchor_nonce,
+      // check_ordinal) unique index (this review's MED 3, the per-letter-
+      // check diff, hardened again 9 Aug 2026 by the SECOND-OPINION REVIEW
+      // FIX -- see the docstring above) -- another request racing the SAME
+      // serve cycle (whatever token nonce it happened to carry) already
+      // claimed this ordinal. Expected, not a real error; logged distinctly
+      // so it isn't confused with a genuine failure at analysis time. Still
+      // returns `false`: the caller must treat this exactly like any other
+      // failed insert (no cells).
+      console.error(`crossword/submit: ${label} lost a concurrency race on check_ordinal (expected under contention)`, {
+        student_id: studentId,
+      })
+      return false
     }
     console.error(`crossword/submit: ${label} insert failed`, err)
     return false
@@ -183,8 +391,10 @@ function parseGrid(raw: unknown): GridState | null {
 
 // checksUsed used to be counted per-nonce (`question_id = nonce`) here --
 // replaced by lib/games/crossword-serve-anchor.ts's resolveCrosswordServeAnchor
-// (HIGH 2 fix), which counts checks across the whole anchored serve cycle so
-// a re-GET cannot reset the budget. See that module's header for why.
+// (HIGH 2 fix), which scopes it to the anchored "keep going -> next round"
+// cycle (THIRD FIX, restored 9 Aug 2026 after a TTL-wide detour -- see that
+// module's header): a re-GET before completing never resets the budget, but a
+// genuine `board_complete` does.
 
 const TERMINAL_REASONS = ['solved', 'abandoned'] as const
 
@@ -264,7 +474,19 @@ export async function POST(req: Request) {
     return Response.json({ ok: false, error: 'board token superseded', duplicate: true }, { status: 409 })
   }
 
-  const round = typeof body.round === 'number' ? body.round : null
+  // HIGH 1 FIX (see parseSafeInt32's own header comment): reject an
+  // out-of-int4-range or non-integer `round`/`time_taken_ms` at the door,
+  // rather than let it reach the `int` columns those values are eventually
+  // written into and throw a 22003 the route used to ignore. `time_taken_ms`
+  // is hoisted here (both the 'check' and 'complete' branches below used to
+  // re-parse it locally, unvalidated) so both share this one validated value.
+  const roundParsed = parseSafeInt32(body.round)
+  if (!roundParsed.ok) return Response.json({ ok: false, error: 'invalid round' }, { status: 400 })
+  const round = roundParsed.value
+  const timeTakenMsParsed = parseSafeInt32(body.time_taken_ms)
+  if (!timeTakenMsParsed.ok) return Response.json({ ok: false, error: 'invalid time_taken_ms' }, { status: 400 })
+  const timeTakenMs = timeTakenMsParsed.value
+
   const clientStudentId = typeof body.client_student_id === 'string' ? body.client_student_id : null
   // MED 4 FIX (8 Aug 2026 adversarial review): a client/cookie mismatch used
   // to fall through to attributeStudent, which downgrades studentIdForInsert
@@ -341,19 +563,37 @@ export async function POST(req: Request) {
     const entry = board.entries.find((e) => e.contentItemId === contentItemId)
     if (!entry) return Response.json({ ok: false, error: 'unknown content_item_id for this board' }, { status: 400 })
 
-    // CAUGHT IN REVIEW: a check_spent request racing after (or arriving
-    // late relative to) this nonce's board_complete row used to be accepted
-    // unconditionally -- corrupting checks_used's documented correspondence
-    // to real events (db/014) and letting a stray check spend budget against
-    // a board whose answers were already revealed. The token stays "current"
-    // after completion (completing a board does not supersede its own
-    // token), so this must be checked explicitly, not inferred from
-    // isTokenCurrent above.
+    // Resolved FIRST now (FOURTH/FIFTH FIX, escalated review) -- both the
+    // already-completed guard just below and the atomic budget claim further
+    // down need the CYCLE's own anchor, not this request's own token, so
+    // there is no longer a reason to defer this past either of them.
+    const anchor = await resolveCrosswordServeAnchor(sql, student.id, tokenPayload.boardId, BOARD_TOKEN_TTL_SECONDS)
+    if (!anchor) {
+      console.error('crossword/submit: no eligible board_served anchor for this serve', {
+        nonce: tokenPayload.nonce,
+        board_id: tokenPayload.boardId,
+      })
+      return Response.json({ ok: false, error: 'failed to compute check budget' }, { status: 500 })
+    }
+
+    // CAUGHT IN REVIEW, RE-KEYED 9 Aug 2026 (FIFTH FIX): a check_spent
+    // request racing after (or arriving late relative to) a board_complete
+    // row used to be accepted unconditionally -- corrupting checks_used's
+    // documented correspondence to real events (db/014) and letting a stray
+    // check spend budget against a board whose answers were already
+    // revealed. The token stays "current" after completion (completing a
+    // board does not supersede its own token), so this must be checked
+    // explicitly, not inferred from isTokenCurrent above. Originally keyed to
+    // `tokenPayload.nonce` (this request's own token) -- now keyed to
+    // `anchor.nonce`, the same identity 'complete' below actually writes
+    // board_complete under (see the FIFTH FIX header block): the question is
+    // "has THIS CYCLE completed", which a request carrying a post-refresh
+    // token must still answer correctly.
     let alreadyCompleted: boolean
     try {
       const done = (await sql`
         select 1 from events
-        where question_id = ${tokenPayload.nonce} and event_type = 'board_complete'
+        where question_id = ${anchor.nonce} and event_type = 'board_complete'
         limit 1
       `) as unknown[]
       alreadyCompleted = done.length > 0
@@ -365,47 +605,6 @@ export async function POST(req: Request) {
       return Response.json({ ok: false, error: 'board already completed' }, { status: 409 })
     }
 
-    // CAUGHT IN REVIEW, NOT FIXED HERE -- FLAGGED EXPLICITLY, same posture as
-    // db/012 (still unwritten): this checksUsedBefore-then-insert sequence is
-    // a select-then-insert race, identical in shape to the mistake-budget
-    // race db/012 exists to fix for Connections, and NOT fixed by this
-    // migration/route pair either. A burst of concurrent 'check' requests
-    // (one per entry, fired together) can each read the same
-    // pre-increment count and each pass this gate, spending more than
-    // `budget` checks. Unlike Connections' mistake budget, this does NOT
-    // inflate score -- scoreBoard's `unused = Math.max(0, budget -
-    // checksUsed)` floors at zero, so over-spending checks costs the
-    // checkBonus and nothing else -- but it does defeat the budget as a
-    // scarce resource and can push `checks_used` in the research log above
-    // the intended cap. Accepted as a known, documented limitation for this
-    // pass, same as db/012's own status; fixing it properly needs the same
-    // per-serve-ordinal-plus-unique-index redesign db/012's own notes
-    // describe, which this task did not scope.
-    //
-    // checksUsedBefore is now counted across the whole ANCHORED serve cycle
-    // (HIGH 2 fix), not just this nonce -- otherwise a student could re-GET
-    // the board mid-play to reset the budget back to full. See
-    // lib/games/crossword-serve-anchor.ts's header for the exploit this
-    // closes; a null anchor here is the same "should not happen" case that
-    // module's docstring describes, so it fails closed (500) rather than
-    // guess a budget.
-    const anchor = await resolveCrosswordServeAnchor(sql, student.id, tokenPayload.boardId, BOARD_TOKEN_TTL_SECONDS)
-    if (!anchor) {
-      console.error('crossword/submit: no eligible board_served anchor for this serve', {
-        nonce: tokenPayload.nonce,
-        board_id: tokenPayload.boardId,
-      })
-      return Response.json({ ok: false, error: 'failed to compute check budget' }, { status: 500 })
-    }
-    const checksUsedBefore = anchor.checksUsed
-    const budget = checkBudget(entryCount, points)
-    if (checksUsedBefore >= budget) {
-      return Response.json(
-        { ok: false, error: 'check budget exhausted', duplicate: false, budgetExhausted: true },
-        { status: 409 }
-      )
-    }
-
     const status = gradeEntry(entry, grid)
     // CAUGHT IN REVIEW: refuse to spend a check on an entry with no attempt
     // to check at all -- a not_attempted entry always reads as `correct:
@@ -413,12 +612,73 @@ export async function POST(req: Request) {
     // both wastes a budget unit on a result that carries no information
     // (the student already knows an empty entry isn't right) and writes a
     // check_spent row indistinguishable from a genuine wrong-guess check,
-    // corrupting is_correct's usefulness as a behavioural signal.
+    // corrupting is_correct's usefulness as a behavioural signal. Checked
+    // BEFORE the atomic claim below (not after, the old ordering) so an
+    // invalid check request never burns a budget slot it will never use.
     if (status === 'not_attempted') {
       return Response.json({ ok: false, error: 'entry not filled in -- nothing to check' }, { status: 400 })
     }
     const correct = status === 'correct'
-    const timeTakenMs = typeof body.time_taken_ms === 'number' ? body.time_taken_ms : null
+
+    // FOURTH FIX (escalated review, HIGH finding): the budget gate and the
+    // tier boundary are no longer two separate reads (`checksUsedBefore`
+    // compared to `budget`, then `checksUsedBefore + 1` fed to
+    // checkTierForOrdinal) -- see this file's "FOURTH FIX" header block for
+    // why a staggered concurrent burst could walk straight through that
+    // shape regardless of how tightly the eventual INSERT was locked.
+    // `claimCrosswordCheckSlot` (lib/games/crossword-serve-anchor.ts) does
+    // both in ONE atomic statement against the anchor's own board_served row
+    // (db/021's `checks_claimed`): Postgres's row lock on that single UPDATE
+    // means the increment and the `< budget` cap-check can never be split
+    // apart by a race, so `ordinal` below is guaranteed unique per anchor and
+    // guaranteed within `[1, budget]` -- both the budget gate AND the tier
+    // boundary are now the SAME claim, not two things that could drift apart
+    // under contention.
+    const budget = checkBudget(entryCount, points)
+    const claim = await claimCrosswordCheckSlot(sql, anchor.id, budget)
+    if (claim.outcome === 'error') {
+      return Response.json({ ok: false, error: 'failed to claim check budget' }, { status: 500 })
+    }
+    if (claim.outcome === 'exhausted') {
+      return Response.json(
+        { ok: false, error: 'check budget exhausted', duplicate: false, budgetExhausted: true },
+        { status: 409 }
+      )
+    }
+    const checkOrdinal = claim.ordinal
+
+    // `tier` is derived EXCLUSIVELY from the ordinal the atomic claim just
+    // returned, never from a separate read. Structurally non-null here:
+    // claimCrosswordCheckSlot's own `checks_claimed < budget` guard already
+    // confirmed `checkOrdinal` falls within `[1, budget]`, and
+    // checkTierForOrdinal only returns null outside that range. Handled
+    // anyway, fail-closed, as defence in depth rather than assumed.
+    const tier = checkTierForOrdinal(checkOrdinal, points)
+    if (!tier) {
+      console.error('crossword/submit: claimed check ordinal resolved to no tier despite passing the budget claim', {
+        nonce: tokenPayload.nonce,
+        checkOrdinal,
+        budget,
+      })
+      return Response.json({ ok: false, error: 'failed to resolve check tier' }, { status: 500 })
+    }
+
+    // Per-cell detail, tier-gated (two-tier check-mechanic rework -- see this
+    // file's header). Computed ONLY here, for ONLY the single entry named by
+    // `contentItemId` above -- never for any other entry or the board at
+    // large -- and only after every guard above (not-attempted, budget-
+    // exhausted, already-completed, tier-resolved) has already passed.
+    // `revealLetters` is `true` only for a HARD check -- a SOFT check's
+    // `cells` never carry a `correctLetter`, even on a wrong cell.
+    const cells = checkEntryCells(entry, grid, tier === 'hard')
+    // `correctedCells` (positions only, no letters) is check_spent's own
+    // research-dataset record of what was actually SERVER-CORRECTED -- a soft
+    // check corrects nothing (no letters are ever substituted), so this is
+    // always empty on a soft check regardless of how many cells were wrong,
+    // matching corrected_cell_count/corrected_cells' (db/017) documented
+    // "server-corrected" semantics. A hard check keeps the pre-existing
+    // behaviour: every wrong cell's position.
+    const correctedCells = tier === 'hard' ? cells.filter((c) => !c.correct).map((c) => ({ x: c.x, y: c.y })) : []
 
     // lever is written 'none' here, not the registry's declared 'time' --
     // this row records what actually happened for THIS event: spending a
@@ -426,22 +686,60 @@ export async function POST(req: Request) {
     // math (see this file's 'complete' branch below, the ONE place the time
     // lever is actually resolved and applied), so 'none' stays accurate for
     // check_spent even though board_complete now genuinely writes 'time'.
+    //
+    // `corrected_cell_count`/`corrected_cells` (db/017) record how much and
+    // where a HARD check's auto-correction actually revealed (always 0/[] on
+    // a soft check, see correctedCells above). This matters for the research
+    // dataset specifically because corrected letters sit in SHARED cells --
+    // a crossing entry inherits them and can grade 'correct' for free, a hole
+    // the user accepted knowingly but that must stay detectable at analysis
+    // time rather than silently overstating recall. `check_tier` (db/019) is
+    // the explicit tier marker this session's rework adds -- see this file's
+    // header for why it is a persisted column, not re-derived later.
+    //
+    // `question_id` still carries THIS request's own token nonce, unchanged
+    // -- an audit trail of which specific token redeemed this check.
+    // `check_ordinal`/`check_anchor_nonce` (db/018/db/020) now carry the
+    // atomic claim's own ordinal and the anchor's own nonce -- kept as an
+    // audit trail and as defence-in-depth against their unique index, even
+    // though `checks_claimed` (db/021) is what actually enforced uniqueness
+    // for this ordinal (see the FOURTH FIX header block).
     const insertCheckSpent = (studentId: string | null) =>
       sql`
         insert into events
           (session_id, student_id, event_type, game_type, mode, lever, round,
-           question_id, board_id, content_item_id, is_correct, adapt_granularity, time_taken_ms)
+           question_id, board_id, content_item_id, is_correct, adapt_granularity, time_taken_ms,
+           corrected_cell_count, corrected_cells, check_ordinal, check_tier, check_anchor_nonce)
         values
           (${sessionId}, ${studentId}, 'check_spent', 'crossword', ${null}, 'none', ${round},
-           ${tokenPayload.nonce}, ${tokenPayload.boardId}, ${contentItemId}, ${correct}, 'board', ${timeTakenMs})
+           ${tokenPayload.nonce}, ${tokenPayload.boardId}, ${contentItemId}, ${correct}, 'board', ${timeTakenMs},
+           ${correctedCells.length}, ${JSON.stringify(correctedCells)}::jsonb, ${checkOrdinal}, ${tier},
+           ${anchor.nonce})
       `
-    await insertBestEffort(insertCheckSpent, studentIdForInsert, 'check_spent')
+    // HIGH 1 FIX (per-letter-check diff, unchanged by this pass): `cells`
+    // (the per-letter answer key for this entry, on a HARD check) is emitted
+    // ONLY once the insert above is CONFIRMED committed. A failure here --
+    // for any reason -- costs the student the whole check: no letters (soft
+    // or hard). NOTE (FOURTH FIX): unlike before, the budget slot itself was
+    // already atomically claimed above, BEFORE this insert -- so a failed
+    // insert after a successful claim now costs that one budget unit without
+    // recording anything, an accepted trade for making the claim genuinely
+    // atomic (see claimCrosswordCheckSlot's own docstring). It is still never
+    // a lockout: the total budget is a small flat constant, and a genuine
+    // round boundary resets it regardless of how many claims a prior cycle
+    // lost to transient insert failures.
+    const committed = await insertBestEffort(insertCheckSpent, studentIdForInsert, 'check_spent')
+    if (!committed) {
+      return Response.json({ ok: false, error: 'failed to record check' }, { status: 500 })
+    }
 
     return Response.json({
       ok: true,
       contentItemId,
       correct,
-      checksRemaining: Math.max(0, budget - (checksUsedBefore + 1)),
+      tier,
+      checksRemaining: Math.max(0, budget - checkOrdinal),
+      cells,
     })
   }
 
@@ -455,17 +753,24 @@ export async function POST(req: Request) {
   const terminalReason = terminalReasonClaimed as (typeof TERMINAL_REASONS)[number]
 
   // Never trust a client-supplied grading: the FULL board is graded fresh,
-  // server-side, against the answers reconstructed above.
-  const grading = gradeBoard(board, grid)
+  // server-side, against the answers reconstructed above. `rawGrading` is
+  // overridden below (once `anchor.checkedWrongEntries` is available) to
+  // force any checked-and-found-wrong entry to 'wrong' permanently -- see
+  // lib/games/crossword.ts's applyCheckedWrongOverride for why gradeBoard
+  // alone is no longer trustworthy here: full auto-correction on `check`
+  // means a checked-wrong entry's cells now hold the CORRECT letters, so
+  // gradeBoard would otherwise score it 'correct'.
+  const rawGrading = gradeBoard(board, grid)
 
   // Never trust a client-supplied checks-used count OR elapsed time: both are
   // recomputed fresh, together, from the ANCHORED serve cycle for this
-  // (student, board) pair (HIGH 2 fix) -- see
+  // (student, board) pair (HIGH 2 fix, THIRD FIX) -- see
   // lib/games/crossword-serve-anchor.ts's header for why this replaced the
-  // old per-nonce lookups (a re-GET could otherwise reset both to zero) and
-  // for the "computed entirely inside Postgres" clock-skew guarantee, which
-  // this keeps. A null anchor is the same "should not happen" case the check
-  // path above fails closed on -- 500, never a guessed budget or elapsed.
+  // old per-nonce lookups (a re-GET could otherwise reset both to zero, but a
+  // genuine round boundary correctly still does) and for the "computed
+  // entirely inside Postgres" clock-skew guarantee, which this keeps. A null
+  // anchor is the same "should not happen" case the check path above fails
+  // closed on -- 500, never a guessed budget or elapsed.
   const anchor = await resolveCrosswordServeAnchor(sql, student.id, tokenPayload.boardId, BOARD_TOKEN_TTL_SECONDS)
   if (!anchor) {
     console.error('crossword/submit: no eligible board_served anchor for this serve', {
@@ -477,7 +782,15 @@ export async function POST(req: Request) {
   const checksUsed = anchor.checksUsed
   const serverElapsedMs: number | null = anchor.elapsedMs
 
-  const timeTakenMs = typeof body.time_taken_ms === 'number' ? body.time_taken_ms : null
+  // FORCED-WRONG GRADING: any entry with a committed, HARD-tier check_spent
+  // row whose is_correct = false, within the ANCHORED cycle (HIGH 2 fix,
+  // THIRD FIX), grades 'wrong' here regardless of what gradeBoard just said
+  // above -- derived entirely from committed DB rows
+  // (lib/games/crossword-serve-anchor.ts's checkedWrongEntriesSinceAnchor),
+  // never from anything the client claims. Scoped to the SAME cycle
+  // `checksUsed` above is scoped to, so a round-1 hard check never bleeds
+  // into round 2's grading.
+  const grading = applyCheckedWrongOverride(rawGrading, anchor.checkedWrongEntries)
 
   // The full-bonus window (seconds) -- read back from the SNAPSHOT
   // board/route.ts wrote onto this token's own board_token_issued row at
@@ -510,6 +823,22 @@ export async function POST(req: Request) {
   // window (seconds); `server_time_taken_ms` (db/015) carries the
   // server-authoritative elapsed this board was actually scored against;
   // `time_taken_ms` keeps carrying the client's own clock, unmodified.
+  //
+  // FIFTH FIX (9 Aug 2026, escalated review, HIGH finding): `question_id`
+  // below is `anchor.nonce`, NOT `tokenPayload.nonce` -- this used to key
+  // completion to THIS request's own current token, which a mid-board page
+  // refresh (a fresh `board_served` row/nonce, `isTokenCurrent` then forcing
+  // the completion to redeem under it) could leave disagreeing with the
+  // anchor `resolveCrosswordServeAnchor` actually scored against. The true
+  // anchor row never got a matching board_complete, stayed "oldest
+  // un-completed" forever, and was re-selected as the NEXT round's anchor --
+  // carrying round 1's exhausted budget and permanent hard-wrong flags into
+  // round 2, with no attacker required. Keying to `anchor.nonce` makes this
+  // insert retire the SAME row `checksUsed`/`checkedWrongEntries` above were
+  // just computed against, so `resolveServeAnchor`'s "oldest un-completed"
+  // rule genuinely drops it from round 2's eligible set. See this file's
+  // "FIFTH FIX" header block and lib/games/crossword-serve-anchor.ts's own
+  // header note for the full trace.
   const insertBoardComplete = (studentId: string | null) =>
     sql`
       insert into events
@@ -518,7 +847,7 @@ export async function POST(req: Request) {
          entries_not_attempted, time_limit, time_taken_ms, server_time_taken_ms, terminal_reason,
          is_correct, points_delta, negative_applied, net_after)
       values
-        (${sessionId}, ${studentId}, 'board_complete', 'crossword', ${null}, 'time', ${round}, ${tokenPayload.nonce},
+        (${sessionId}, ${studentId}, 'board_complete', 'crossword', ${null}, 'time', ${round}, ${anchor.nonce},
          ${tokenPayload.boardId}, 'board', ${checksUsed}, ${grading.correct}, ${grading.wrong},
          ${grading.notAttempted}, ${timeLimitSeconds}, ${timeTakenMs}, ${serverElapsedMs}, ${terminalReason},
          ${scored.perfect}, ${scored.net}, ${grading.wrong > 0}, ${netAfter})
@@ -553,11 +882,15 @@ export async function POST(req: Request) {
     // 'complete' request is in flight to make this practically unreachable
     // even though the route itself does not guarantee it.
     try {
+      // Keyed to `anchor.nonce`, matching the insert above (FIFTH FIX) --
+      // this is a read-back of whatever attempt actually won the conflict,
+      // and the winning row's `question_id` is always the anchor's nonce
+      // now, never necessarily this request's own token.
       const stored = (await sql`
         select checks_used, entries_correct, entries_wrong, entries_not_attempted, terminal_reason,
                points_delta, time_limit, server_time_taken_ms
         from events
-        where question_id = ${tokenPayload.nonce} and event_type = 'board_complete'
+        where question_id = ${anchor.nonce} and event_type = 'board_complete'
         limit 1
       `) as Array<{
         checks_used: number | null
@@ -570,7 +903,11 @@ export async function POST(req: Request) {
         server_time_taken_ms: number | null
       }>
       if (stored.length > 0 && stored[0].terminal_reason) {
-        const freshGrading = gradeBoard(board, grid)
+        // Same forced-wrong override applied to the ORIGINAL completion above
+        // -- reused here so a replayed `reveal.status` cannot disagree with
+        // what points_delta (read back from the stored row below) already
+        // reflects for a checked-and-wrong entry.
+        const freshGrading = applyCheckedWrongOverride(gradeBoard(board, grid), anchor.checkedWrongEntries)
         const storedGrading: BoardGrading = {
           correct: stored[0].entries_correct ?? 0,
           wrong: stored[0].entries_wrong ?? 0,

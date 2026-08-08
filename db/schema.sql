@@ -676,3 +676,154 @@ alter table events
 -- that: an unindexed, unbounded scan of a growing partition on every board
 -- serve and completion at pilot scale (120 students x 20 sessions).
 create index if not exists events_question_id_idx on events (question_id);
+
+-- db/017_add_crossword_check_correction.sql: APPLIED 8 Aug 2026 to Neon
+-- project ancient-brook-62806105. Read-only preflight confirmed neither
+-- column pre-existed and no collision; applied and verified present,
+-- nullable, no rows backfilled (additive-only, 0 rows affected as expected).
+-- check_spent-only. Per-cell auto-correction detail for the check mechanic's
+-- move from entry-level to per-letter feedback with full auto-correction
+-- (app/api/crossword/submit/route.ts's `check` handler,
+-- lib/games/crossword.ts's checkEntryCells): how many cells were server-
+-- corrected, and exactly which positions, so a crossing entry that inherits
+-- a corrected shared letter for free stays detectable at analysis time
+-- rather than silently overstating recall.
+alter table events
+  add column if not exists corrected_cell_count int,   -- check_spent only, crossword
+  add column if not exists corrected_cells jsonb;       -- check_spent only, crossword: [{"x":.,"y":.}, ...]
+
+-- db/018_add_crossword_check_ordinal.sql: APPLIED 8 Aug 2026 to Neon project
+-- ancient-brook-62806105. Read-only preflight confirmed neither the column
+-- nor the index pre-existed and no existing check_spent row has a null
+-- question_id (the only way two pre-existing rows could ever collide on this
+-- index); applied and verified present (column nullable integer, index
+-- live), 0 check_spent rows carry a non-null check_ordinal yet (expected --
+-- crossword's `check` route had not shipped this column's writer at
+-- preflight time). MED 3 (two independent adversarial reviews of the
+-- per-letter-check diff): makes the check_spent INSERT itself the lock
+-- against a select-then-insert race that had turned into an answer-key leak,
+-- not just a budget overrun, once `check` started returning per-letter
+-- auto-correction (db/017). `check_ordinal` is a per-nonce ordinal (how many
+-- check_spent rows already exist for this token's own nonce, +1); the
+-- partial unique index rejects a concurrent duplicate outright rather than
+-- let two racing requests both win. See that migration file and
+-- app/api/crossword/submit/route.ts's 'check' handler for the full reasoning
+-- on why `question_id` (nonce), not (student_id, board_id), is the correct
+-- scope for this specific lock.
+--
+-- SUPERSEDED 9 Aug 2026 (db/020, second-opinion review, HIGH finding): keying
+-- this lock to `question_id` (the REQUESTING call's own token nonce) let a
+-- client defeat it by cheaply minting fresh nonces (repeated board GETs)
+-- before any check committed -- each concurrent request then raced under its
+-- own distinct, uncontested nonce and never collided. This column and index
+-- are NOT dropped (additive-only) and stay harmless (question_id still
+-- records which token redeemed a given check), but db/020's
+-- `check_anchor_nonce`/`events_crossword_check_anchor_ordinal_uidx` below are
+-- what the route actually locks against now.
+alter table events
+  add column if not exists check_ordinal int;   -- check_spent only, crossword
+
+create unique index if not exists events_crossword_check_ordinal_uidx
+  on events (question_id, check_ordinal)
+  where event_type = 'check_spent';
+
+-- db/019_add_crossword_check_tier.sql: APPLIED 8 Aug 2026 to Neon project
+-- ancient-brook-62806105. Read-only preflight confirmed neither the column
+-- nor the constraint pre-existed and found 8 pre-existing check_spent rows
+-- (pre-pilot dev/live-verification data, not real research data); applied
+-- and verified present (column nullable text, constraint live), all 8
+-- existing check_spent rows read check_tier = null as expected (additive, no
+-- backfill). Ships with the two-tier check-mechanic rework: 3 SOFT checks
+-- (mask only, no correctLetter, no forced-wrong penalty) then 3 HARD checks
+-- (full auto-correction, forces the entry wrong permanently), then exhausted
+-- -- app/api/crossword/submit/route.ts's `check` handler,
+-- lib/games/crossword.ts's checkTierForOrdinal. An explicit column rather
+-- than inferring the tier from `corrected_cells` (db/017): a soft check of a
+-- fully-correct entry and a hard check of a fully-correct entry both have
+-- zero corrected cells, so emptiness alone cannot distinguish tier from
+-- correctness. Also load-bearing for scoring: checkedWrongEntriesSinceAnchor
+-- (lib/games/crossword-serve-anchor.ts) now filters to check_tier = 'hard'
+-- before permanently flagging an entry wrong at completion -- a soft check
+-- must never do that.
+alter table events
+  add column if not exists check_tier text;   -- check_spent only, crossword: 'soft' | 'hard'
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'events_check_tier_check'
+      and conrelid = 'events'::regclass
+  ) then
+    alter table events
+      add constraint events_check_tier_check
+      check (check_tier is null or check_tier in ('soft', 'hard'));
+  end if;
+end $$;
+
+-- db/020_fix_crossword_check_lock_key.sql: APPLIED 9 Aug 2026 to Neon
+-- project ancient-brook-62806105. Read-only preflight confirmed neither the
+-- column nor the index pre-existed and found 20 pre-existing check_spent
+-- rows; applied and verified present (column nullable text, index live), 0
+-- check_spent rows carry a non-null check_anchor_nonce yet (expected --
+-- crossword's `check` route had not shipped this column's writer at
+-- preflight time). SUPERSEDES db/018's `(question_id, check_ordinal)` lock
+-- (second-opinion review, HIGH finding): that lock was keyed to the
+-- REQUESTING call's own board-token nonce, on the mistaken assumption that a
+-- concurrent burst could only ever race under one live nonce -- a client can
+-- in fact mint many fresh, distinct nonces cheaply (repeated board GETs)
+-- before any check commits, and each one raced db/018's index
+-- uncontested. `check_anchor_nonce` is keyed to the serve CYCLE's own anchor
+-- nonce instead (lib/games/crossword-serve-anchor.ts's
+-- resolveCrosswordServeAnchor -- the SAME anchor the check budget gate
+-- already reads), which every concurrently-minted nonce in one cycle
+-- resolves to identically, so a burst now collides on one ordinal via this
+-- index rather than each winning independently. db/018's own column/index
+-- are NOT dropped (additive-only) and stay harmless but inert for locking
+-- purposes -- see that block's own superseded note above and
+-- app/api/crossword/submit/route.ts's 'check' handler for the full
+-- reasoning.
+alter table events
+  add column if not exists check_anchor_nonce text;   -- check_spent only, crossword
+
+create unique index if not exists events_crossword_check_anchor_ordinal_uidx
+  on events (check_anchor_nonce, check_ordinal)
+  where event_type = 'check_spent';
+
+-- db/021_add_crossword_check_claim.sql: APPLIED 9 Aug 2026 to Neon project
+-- ancient-brook-62806105. Read-only preflight confirmed the column did not
+-- pre-exist (40 pre-existing board_served rows); applied and verified
+-- present (integer, not null, default 0), 0 board_served rows carry a
+-- non-zero value yet (expected -- the route's own writer had not shipped at
+-- apply time). SUPERSEDES db/018/db/020 as the OPERATIVE check-budget gate
+-- (escalated review, HIGH finding): those two made the check_spent INSERT
+-- itself a lock against same-ordinal collisions, but the GATE deciding
+-- whether a request reaches that insert -- "read checksUsedBefore, compare
+-- to budget, derive tier from checksUsedBefore + 1"
+-- (app/api/crossword/submit/route.ts) -- was still a bare, unlocked SELECT.
+-- A unique index only rejects requests that compute the IDENTICAL ordinal,
+-- which requires simultaneous reads; a normal STAGGERED burst has each
+-- request read a slightly higher live count than the last and each compute
+-- its OWN distinct ordinal, so none collide and all commit past budget --
+-- and since `tier` was derived from that same stale snapshot, a burst
+-- arriving after the 3 soft checks were spent could have every request
+-- independently compute `tier = 'hard'` for a different entry, an
+-- answer-key oracle bounded only by burst size, not the stated 3-hard-check
+-- budget.
+--
+-- `checks_claimed` lives on the serve cycle's own anchor `board_served` row
+-- (the same row lib/games/crossword-serve-anchor.ts's
+-- resolveCrosswordServeAnchor already resolves for the pre-existing budget/
+-- tier logic) and is claimed with ONE statement -- `update events set
+-- checks_claimed = checks_claimed + 1 where id = <anchor row id> and
+-- checks_claimed < <budget> returning checks_claimed` -- so Postgres's own
+-- row lock on that single UPDATE closes the read-then-write gap entirely:
+-- both the ordinal and the tier are derived from what THIS statement
+-- returns, never from a prior SELECT. db/018's `check_ordinal` and db/020's
+-- `check_anchor_nonce` are NOT dropped (additive-only) and are still written
+-- on every check_spent row for audit-trail purposes, but `checks_claimed` is
+-- the column that now actually gates the budget. See
+-- app/api/crossword/submit/route.ts's "FOURTH FIX" header and this
+-- migration's own file for the full writeup.
+alter table events
+  add column if not exists checks_claimed int not null default 0;   -- board_served only, crossword: atomic check-budget claim counter

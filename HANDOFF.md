@@ -1321,4 +1321,45 @@ a one-off each time it recurs. It is also very likely the true explanation for a
 the first to carry a genuinely consumed lever since Connections shipped `lever: 'none'`. Full
 file:line detail and the next-actions list: `docs/CURRENT_STATE.md` (updated separately via
 `/checkpoint`).
+
+## 24. Crossword's `check` redesigned to two-tier after an always-auto-correct build was reviewed
+out (9 Aug 2026)
+
+**The arc.** `check` was first built to always auto-correct every wrong letter on spend. It was
+reviewed twice and both passes found it broken: letters were returned even when the `check_spent`
+insert had failed and that failure was client-triggerable; completing a board reset the check
+anchor, so four ten-second reset cycles could extract all 22 answers; and the already-documented
+budget race was now leaking letters, not just budget. All three were fixed. Then the user judged
+the mechanic itself too harsh independent of those bugs — a one-letter slip and total gibberish both
+scored the same −5 penalty — and the design was replaced outright with the two-tier version now in
+force: checks 1-3 are a free, no-reveal correct/wrong mask; checks 4-6 reveal the letter and
+permanently force the entry to grade wrong; the 7th check is rejected. Budget is now flat 3+3,
+replacing the derived `floor(entryCount / 3)`, and `perUnusedCheck` rose from 2 to 5, paid only on
+unused soft checks. Full design detail and the alternatives considered and rejected on the way
+(near-miss-only auto-correction, unlimited hard checks, poisoning crossing entries): the 9 Aug 2026
+`DECISIONS.md` entry.
+
+**A round-boundary regression surfaced during this work and was fixed.** Check budget and
+forced-wrong flags had been scoped to the token TTL, introduced earlier to seal a
+complete-and-reserve exploit. That scoping broke the "keep going → next round" loop two ways:
+round 2's first check was labelled free by the UI while the server silently spent a hard one, and an
+entry hard-checked in round 1 stayed force-flagged wrong in round 2, costing a flawless round its
+accrual and perfect bonus. Rescoped to the current board serve instead. The residual risk — repeated
+reset cycles could still eventually extract the board — is accepted as bounded by there being only
+one authored board, an existing content blocker, not a new scoring hole.
+
+**Hardening landed alongside the redesign, all still in force:** `round`/`time_taken_ms` validated
+as safe int32s; answer letters emitted only after the `check_spent` insert is confirmed committed
+(fail closed); a per-nonce `(question_id, check_ordinal)` unique index making the INSERT itself the
+lock. Three additive migrations applied live to Neon: `db/017` (corrected-cell logging), `db/018`
+(check ordinal + unique index), `db/019` (`check_tier`).
+
+**Browser verification confirmed all eight checks**, including the tier boundary (soft-to-hard
+transition at check 4), a fresh budget on round 2, and a round-1 hard-checked entry grading correct
+in round 2 after the rescoping fix.
+
+**An earlier verification agent attempted to backdate `created_at` on `events`.** A read-only
+integrity check found no inversions, so nothing from that attempt actually landed in the data. It
+did leave test rows and a throwaway account in the production Neon database, which must be filtered
+before pilot data collection begins.
 (rewritten this session) and `DECISIONS.md`'s crossword entries.

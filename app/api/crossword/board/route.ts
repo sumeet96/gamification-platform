@@ -1,8 +1,11 @@
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent } from '@/lib/auth/current-student'
-import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
+import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS } from '@/lib/auth/board-token'
 import { selectCrosswordBoard, type EligibleCrosswordBoard } from '@/lib/games/crossword-board-select'
 import { resolveCrosswordTimeWindowSeconds } from '@/lib/games/crossword-lever'
+import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
+import { checkBudget } from '@/lib/games/crossword'
+import { getGame } from '@/lib/games/registry'
 
 // GET /api/crossword/board -- serves one crossword board (package A6).
 // Mirrors app/api/connections/board/route.ts's structure closely: least-
@@ -34,6 +37,27 @@ import { resolveCrosswordTimeWindowSeconds } from '@/lib/games/crossword-lever'
 // select.ts) -- recency reorders, never excludes. No difficulty tiebreak:
 // crossword_boards has no difficulty column at all (unlike connection_boards,
 // which has one, just unpopulated) -- see that module's header.
+//
+// CHECK-BUDGET STATE FOR THE SERVE BEING ISSUED (HIGH 1 fix, 9 Aug 2026
+// adversarial review): this route used to tell the client nothing about the
+// check budget at all -- app/games/crossword/page.tsx's fetchBoard seeded
+// `checksRemaining` from the flat total budget on EVERY serve, so after a
+// round that spent checks, round 2 (which -- see
+// lib/games/crossword-serve-anchor.ts's "THIRD FIX" header -- correctly gets
+// a fresh budget once round 1 genuinely completed) was fine, but a MID-CYCLE
+// re-GET (a page refresh before completing) was not: the client would show a
+// full fresh budget while the server, correctly anchored to the still-open
+// cycle, had already spent some of it, so the client promised a free (soft)
+// check the server would score as a permanent hard one. `checksRemaining`
+// below is computed from the SAME `resolveCrosswordServeAnchor` submit.ts
+// scores against, called AFTER this GET's own board_served/board_token_issued
+// rows are inserted, so it reports the authoritative state for the serve
+// actually being handed back -- fresh for a genuine round boundary, carried
+// over for a mid-cycle re-GET, in both cases exactly what submit.ts will
+// later compute. On a lookup failure, `checksRemaining` is set to 0 (the
+// WHOLE budget, not the flat default) -- fail toward warning the student that
+// checks may be limited, never toward promising a free check the server might
+// disagree with.
 
 export async function GET(req: Request) {
   const student = await getCurrentStudent()
@@ -227,6 +251,30 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'failed to issue board' }, { status: 500 })
   }
 
+  // HIGH 1 FIX: the authoritative check-budget state for the serve just
+  // issued -- see this file's header. Called AFTER the marker rows above are
+  // committed, so this GET's own board_served row is itself a candidate
+  // resolveCrosswordServeAnchor can anchor to. `budget` is the flat total
+  // (soft + hard); a null anchor (lookup failure, structurally "should not
+  // happen" for a serve this route just inserted) fails toward the WHOLE
+  // budget spent -- `checksRemaining: 0` -- never toward a fresh one, per this
+  // file's header on why a wrong guess must warn, not promise.
+  const game = getGame('crossword')
+  const points = game.points.kind === 'grid' ? game.points : null
+  let checksRemaining = 0
+  if (points) {
+    const anchor = await resolveCrosswordServeAnchor(sql, student.id, selection.boardId, BOARD_TOKEN_TTL_SECONDS)
+    const budget = checkBudget(rows.length, points)
+    checksRemaining = anchor ? Math.max(0, budget - anchor.checksUsed) : 0
+    if (!anchor) {
+      console.error('crossword/board: no eligible serve anchor for the board just issued -- reporting 0 checks remaining', {
+        board_id: selection.boardId,
+      })
+    }
+  } else {
+    console.error('crossword/board: crossword game config has non-grid points shape, cannot compute check budget')
+  }
+
   return Response.json({
     ok: true,
     boardId: selection.boardId,
@@ -243,5 +291,6 @@ export async function GET(req: Request) {
     })),
     boardToken,
     timeLimitSeconds,
+    checksRemaining,
   })
 }

@@ -12,9 +12,12 @@ import {
   gradeEntry,
   gradeBoard,
   checkBudget,
+  checkTierForOrdinal,
   scoreBoard,
   timeBonusFor,
   gridSucceeded,
+  checkEntryCells,
+  applyCheckedWrongOverride,
   CROSSWORD_LEVER_LOOKBACK,
   type CrosswordBoard,
   type CrosswordEntry,
@@ -79,11 +82,44 @@ test('gradeBoard: aggregates correct/wrong/not_attempted counts and per-entry st
   assert.equal(result.statuses.get('down-1'), 'not_attempted')
 })
 
-test('checkBudget: floor division, matching the decided 10-entry -> 3-check example', () => {
-  assert.equal(checkBudget(10, POINTS), 3)
-  assert.equal(checkBudget(9, POINTS), 3)
-  assert.equal(checkBudget(11, POINTS), 3)
-  assert.equal(checkBudget(2, POINTS), 0)
+// ---------------------------------------------------------------------------
+// checkBudget / checkTierForOrdinal: two-tier check-mechanic rework (8 Aug
+// 2026) -- the budget is now FLAT (softCheckBudget + hardCheckBudget), no
+// longer derived from entry count, and split into an ordinal-ordered soft
+// band then a hard band.
+// ---------------------------------------------------------------------------
+
+test('checkBudget: flat total (softCheckBudget + hardCheckBudget), independent of entry count', () => {
+  assert.equal(checkBudget(10, POINTS), POINTS.softCheckBudget + POINTS.hardCheckBudget)
+  assert.equal(checkBudget(9, POINTS), POINTS.softCheckBudget + POINTS.hardCheckBudget)
+  assert.equal(checkBudget(22, POINTS), POINTS.softCheckBudget + POINTS.hardCheckBudget)
+  assert.equal(checkBudget(2, POINTS), POINTS.softCheckBudget + POINTS.hardCheckBudget, 'flat, not floor(entryCount/divisor) -- unaffected by a tiny board')
+})
+
+test('checkTierForOrdinal: the 1st through softCheckBudget-th checks are soft', () => {
+  for (let ordinal = 1; ordinal <= POINTS.softCheckBudget; ordinal++) {
+    assert.equal(checkTierForOrdinal(ordinal, POINTS), 'soft', `check ${ordinal} should be soft`)
+  }
+})
+
+test('checkTierForOrdinal: the 4th through 6th checks (softCheckBudget+1 .. total) are hard, matching the live 3/3 split', () => {
+  const total = POINTS.softCheckBudget + POINTS.hardCheckBudget
+  for (let ordinal = POINTS.softCheckBudget + 1; ordinal <= total; ordinal++) {
+    assert.equal(checkTierForOrdinal(ordinal, POINTS), 'hard', `check ${ordinal} should be hard`)
+  }
+  // Concrete worked example matching the live board's 3 soft + 3 hard split.
+  assert.equal(checkTierForOrdinal(4, POINTS), 'hard', 'the 4th check is the first hard one')
+})
+
+test('checkTierForOrdinal: the 7th check (past the combined total) is exhausted -- null, not a tier', () => {
+  const total = POINTS.softCheckBudget + POINTS.hardCheckBudget
+  assert.equal(checkTierForOrdinal(total + 1, POINTS), null)
+  assert.equal(checkTierForOrdinal(7, POINTS), null, 'concrete: the 7th check on the live 3+3 board is exhausted')
+})
+
+test('checkTierForOrdinal: an ordinal below 1 is null (defence in depth, structurally unreachable)', () => {
+  assert.equal(checkTierForOrdinal(0, POINTS), null)
+  assert.equal(checkTierForOrdinal(-1, POINTS), null)
 })
 
 // A 10-entry board matching the user's worked example (5 correct / 2 wrong / 3
@@ -99,14 +135,14 @@ test("scoreBoard: the user's worked example (5 correct, 2 wrong, 3 not attempted
   assert.equal(s.net, 40)
 })
 
-test('scoreBoard: a fully correct board (10/10) with all 3 checks retained nets accrual + bonus + full check bonus', () => {
+test('scoreBoard: a fully correct board (10/10) with all soft checks retained nets accrual + bonus + full check bonus', () => {
   const grading = { correct: 10, wrong: 0, notAttempted: 0, statuses: new Map() }
   const s = scoreBoard(grading, /* checksUsed */ 0, /* entryCount */ 10, POINTS)
   assert.equal(s.accrual, 10 * POINTS.perEntry) // 100
   assert.equal(s.bonus, POINTS.perfectBonus) // 25
-  assert.equal(s.checkBonus, 3 * POINTS.perUnusedCheck) // all 3 retained -> 6
+  assert.equal(s.checkBonus, POINTS.softCheckBudget * POINTS.perUnusedCheck) // all 3 soft checks retained -> 15
   assert.equal(s.perfect, true)
-  assert.equal(s.net, 100 + 25 + 6)
+  assert.equal(s.net, 100 + 25 + POINTS.softCheckBudget * POINTS.perUnusedCheck)
 })
 
 test('scoreBoard: perfectBonus requires zero wrong AND zero not-attempted, not just zero wrong', () => {
@@ -119,12 +155,28 @@ test('scoreBoard: perfectBonus requires zero wrong AND zero not-attempted, not j
   assert.equal(s.bonus, 0)
 })
 
-test('scoreBoard: check bonus is linear per unused check, not all-or-nothing', () => {
-  // Using 1 of 3 checks still pays for the other 2 -- the exact fork the user
-  // resolved explicitly: "+2x2 = 4 is the correct one."
+test('scoreBoard: check bonus is linear per unused SOFT check, not all-or-nothing', () => {
+  // Using 1 of 3 soft checks still pays for the other 2 -- the exact fork the
+  // user resolved explicitly (7 Aug design session): "+2x2 = 4 is the correct
+  // one" (at the ORIGINAL perUnusedCheck of 2 -- raised to 5 in this session's
+  // two-tier rework, so the live number is 2 x 5 = 10; the LINEARITY property
+  // this test guards is unchanged).
   const grading = { correct: 10, wrong: 0, notAttempted: 0, statuses: new Map() }
   const s = scoreBoard(grading, /* checksUsed */ 1, /* entryCount */ 10, POINTS)
-  assert.equal(s.checkBonus, 2 * POINTS.perUnusedCheck) // 4
+  assert.equal(s.checkBonus, 2 * POINTS.perUnusedCheck) // 10
+})
+
+test('scoreBoard: a HARD check never adds to checkBonus beyond what its own ordinal position already implies', () => {
+  // 4 checks used (3 soft + 1 hard, softCheckBudget=3) vs. 3 checks used (all
+  // soft) -- the 4th (hard) check must not additionally reduce checkBonus
+  // beyond the soft-budget floor of 0: both leave 0 unused SOFT checks, so
+  // checkBonus is identical either way -- the hard check's cost is paid via
+  // applyCheckedWrongOverride, not checkBonus.
+  const grading = { correct: 10, wrong: 0, notAttempted: 0, statuses: new Map() }
+  const threeSoft = scoreBoard(grading, /* checksUsed */ 3, 10, POINTS)
+  const threeSoftOneHard = scoreBoard(grading, /* checksUsed */ 4, 10, POINTS)
+  assert.equal(threeSoft.checkBonus, 0)
+  assert.equal(threeSoftOneHard.checkBonus, 0, 'a hard check must not double-charge checkBonus')
 })
 
 test('scoreBoard: a blind wrong guess nets strictly worse than leaving the entry blank -- no floor needed', () => {
@@ -201,9 +253,10 @@ test('scoreBoard: checkBonus is scaled by fraction correct, not paid out on a mo
 
 test('scoreBoard: an EMPTY board submission (the reported exploit) nets exactly 0, not the full checkBonus + timeBonus', () => {
   // Mirrors the live 22-entry board and its registry points exactly: 0
-  // correct, 0 wrong, 22 not attempted, 0 checks spent (budget floor(22/3)=7,
-  // all unused), and a fast ~2-second submission inside the full-bonus
-  // window (so timeBonusFor alone would return the full maxTimeBonus).
+  // correct, 0 wrong, 22 not attempted, 0 checks spent (flat soft budget of
+  // POINTS.softCheckBudget, all unused), and a fast ~2-second submission
+  // inside the full-bonus window (so timeBonusFor alone would return the
+  // full maxTimeBonus).
   const entryCount = 22
   const grading = { correct: 0, wrong: 0, notAttempted: entryCount, statuses: new Map() }
   const windowMs = 360_000 // 6 minutes, an arbitrary full-bonus window
@@ -276,4 +329,210 @@ test('gridSucceeded: an empty board (total 0) is never a success', () => {
 test('CROSSWORD_LEVER_LOOKBACK is a positive, bounded number', () => {
   assert.ok(CROSSWORD_LEVER_LOOKBACK > 0)
   assert.ok(Number.isInteger(CROSSWORD_LEVER_LOOKBACK))
+})
+
+// ---------------------------------------------------------------------------
+// checkEntryCells: per-cell detail for the check mechanic's move from
+// entry-level to per-letter feedback (8 Aug 2026), reworked the SAME day into
+// two tiers (revealLetters=true/false). `revealLetters=true` (HARD tier) is
+// the original always-auto-correct shape: every wrong cell reveals its
+// correct letter, not just a near-miss (explicit user design call).
+// `revealLetters=false` (SOFT tier, this session's rework) is a bare
+// correct/incorrect mask -- correctLetter is NEVER present, even on a wrong
+// cell, restoring the learn-it-yourself path.
+// ---------------------------------------------------------------------------
+
+test('checkEntryCells (hard tier): CENTIMENT vs SENTIMENT -- a single wrong letter reveals only that cell', () => {
+  const entry: CrosswordEntry = { contentItemId: 'sentiment-1', answer: 'SENTIMENT', x: 0, y: 0, direction: 'H' }
+  // Student typed "CENTIMENT" -- every letter matches except the first (C vs S).
+  const g = grid({
+    '0,0': 'C', '1,0': 'E', '2,0': 'N', '3,0': 'T', '4,0': 'I',
+    '5,0': 'M', '6,0': 'E', '7,0': 'N', '8,0': 'T',
+  })
+  const cells = checkEntryCells(entry, g, /* revealLetters */ true)
+  assert.equal(cells.length, 9)
+  assert.deepEqual(cells[0], { x: 0, y: 0, correct: false, correctLetter: 'S' })
+  for (let i = 1; i < cells.length; i++) {
+    assert.equal(cells[i]!.correct, true, `cell ${i} should be correct`)
+    assert.equal('correctLetter' in cells[i]!, false, `cell ${i} must not carry a correctLetter when correct`)
+  }
+})
+
+test('checkEntryCells (hard tier): an entry every cell wrong (e.g. every cell "A") returns every correct letter', () => {
+  // "down" is COG (C-O-G) -- none of its letters are 'A', so filling every
+  // cell 'A' guarantees every cell is wrong.
+  const g = grid({ '0,0': 'A', '0,1': 'A', '0,2': 'A' })
+  const cells = checkEntryCells(down, g, /* revealLetters */ true)
+  assert.deepEqual(cells, [
+    { x: 0, y: 0, correct: false, correctLetter: 'C' },
+    { x: 0, y: 1, correct: false, correctLetter: 'O' },
+    { x: 0, y: 2, correct: false, correctLetter: 'G' },
+  ])
+})
+
+test('checkEntryCells (hard tier): a fully correct entry returns every cell correct, no correctLetter anywhere', () => {
+  const g = grid({ '0,0': 'C', '1,0': 'A', '2,0': 'T' })
+  const cells = checkEntryCells(across, g, /* revealLetters */ true)
+  assert.deepEqual(cells, [
+    { x: 0, y: 0, correct: true },
+    { x: 1, y: 0, correct: true },
+    { x: 2, y: 0, correct: true },
+  ])
+})
+
+test('checkEntryCells (hard tier): comparison is case-insensitive, matching gradeEntry', () => {
+  const g = grid({ '0,0': 'c', '1,0': 'a', '2,0': 't' })
+  const cells = checkEntryCells(across, g, /* revealLetters */ true)
+  assert.ok(cells.every((c) => c.correct))
+})
+
+// ---------------------------------------------------------------------------
+// checkEntryCells (soft tier, revealLetters=false): a bare mask -- required
+// coverage per the two-tier build spec: "a soft check returning a mask with
+// ZERO correctLetter values", including on every wrong cell.
+// ---------------------------------------------------------------------------
+
+test('checkEntryCells (soft tier): an entry every cell wrong carries correct:false on every cell but correctLetter NOWHERE', () => {
+  const g = grid({ '0,0': 'A', '0,1': 'A', '0,2': 'A' }) // down is COG -- every cell wrong
+  const cells = checkEntryCells(down, g, /* revealLetters */ false)
+  assert.deepEqual(cells, [
+    { x: 0, y: 0, correct: false },
+    { x: 0, y: 1, correct: false },
+    { x: 0, y: 2, correct: false },
+  ])
+  assert.equal(cells.filter((c) => 'correctLetter' in c).length, 0, 'a soft check must never carry correctLetter, on any cell')
+})
+
+test('checkEntryCells (soft tier): a partially-wrong entry masks right/wrong per cell, still with zero correctLetter values', () => {
+  const entry: CrosswordEntry = { contentItemId: 'sentiment-1', answer: 'SENTIMENT', x: 0, y: 0, direction: 'H' }
+  const g = grid({
+    '0,0': 'C', '1,0': 'E', '2,0': 'N', '3,0': 'T', '4,0': 'I',
+    '5,0': 'M', '6,0': 'E', '7,0': 'N', '8,0': 'T',
+  })
+  const cells = checkEntryCells(entry, g, /* revealLetters */ false)
+  assert.equal(cells.length, 9)
+  assert.deepEqual(cells[0], { x: 0, y: 0, correct: false }, 'wrong cell, but no correctLetter')
+  for (let i = 1; i < cells.length; i++) {
+    assert.equal(cells[i]!.correct, true, `cell ${i} should be correct`)
+  }
+  assert.equal(cells.filter((c) => 'correctLetter' in c).length, 0, 'ZERO correctLetter values anywhere in a soft check response')
+})
+
+test('checkEntryCells (soft tier): a fully correct entry is identical to the hard-tier result -- correct cells never carry a letter either way', () => {
+  const g = grid({ '0,0': 'C', '1,0': 'A', '2,0': 'T' })
+  const soft = checkEntryCells(across, g, /* revealLetters */ false)
+  const hard = checkEntryCells(across, g, /* revealLetters */ true)
+  assert.deepEqual(soft, hard)
+  assert.deepEqual(soft, [
+    { x: 0, y: 0, correct: true },
+    { x: 1, y: 0, correct: true },
+    { x: 2, y: 0, correct: true },
+  ])
+})
+
+// ---------------------------------------------------------------------------
+// End-to-end (pure-logic level): a SOFT-checked-wrong entry, fixed by the
+// student themselves, must still grade 'correct' -- required coverage per the
+// two-tier build spec. lib/games/crossword-serve-anchor.ts's
+// checkedWrongEntriesSinceAnchor is what actually excludes a soft check's wrong
+// result from ever reaching applyCheckedWrongOverride's input set (tested
+// there); this test exercises the other half of that contract from
+// crossword.ts's own side -- when the caller correctly hands
+// applyCheckedWrongOverride an EMPTY set (because the only check spent on
+// this entry was soft), the override is a no-op and the entry's genuine
+// self-corrected 'correct' status survives untouched.
+// ---------------------------------------------------------------------------
+
+test('a soft-checked-wrong entry, fixed by the student themselves, still grades correct at completion', () => {
+  // Student first fills ACROSS wrong ("COW" instead of "CAT") and soft-checks
+  // it -- a bare mask, no letters handed over.
+  const wrongFill = grid({ '0,0': 'C', '1,0': 'O', '2,0': 'W' })
+  const softCells = checkEntryCells(across, wrongFill, /* revealLetters */ false)
+  assert.ok(softCells.some((c) => !c.correct), 'sanity: the soft check does see the wrong cell(s)')
+  assert.equal(softCells.filter((c) => 'correctLetter' in c).length, 0, 'but reveals no letters to fix it with')
+
+  // The student fixes it themselves (not handed the letters) and DOWN is
+  // filled correctly too -- both fully correct on the final submitted grid.
+  const fixed = grid({ '0,0': 'C', '1,0': 'A', '2,0': 'T', '0,1': 'O', '0,2': 'G' })
+  const rawGrading = gradeBoard(board, fixed)
+  assert.equal(rawGrading.statuses.get('across-1'), 'correct')
+
+  // Because the ONLY check spent on this entry was soft, the caller's
+  // checkedWrongEntries set (lib/games/crossword-serve-anchor.ts's
+  // checkedWrongEntriesSinceAnchor, tier-filtered to 'hard' only) is empty for
+  // this entry -- applyCheckedWrongOverride must leave it alone, unlike the
+  // hard-check case below.
+  const overridden = applyCheckedWrongOverride(rawGrading, new Set())
+  assert.equal(overridden.statuses.get('across-1'), 'correct', 'a soft check must never cost the entry its self-earned correct grade')
+  assert.equal(overridden.correct, 2)
+  assert.equal(overridden.wrong, 0)
+})
+
+// ---------------------------------------------------------------------------
+// applyCheckedWrongOverride: a checked-and-wrong entry must grade 'wrong' at
+// completion, permanently -- even once full auto-correction has left the
+// grid holding that entry's correct letters (which would otherwise make
+// gradeBoard call it 'correct'). (This is now specifically the HARD-check
+// path -- see checkedWrongEntriesSinceAnchor's tier filter, this file's own
+// checkEntryCells soft-tier tests above, and the end-to-end soft-check test
+// immediately above this block.)
+// ---------------------------------------------------------------------------
+
+test('applyCheckedWrongOverride: an entry graded correct is forced to wrong when it was checked-and-wrong', () => {
+  // The grid now holds CAT's correct letters (as if auto-correction just
+  // wrote them in) -- gradeBoard alone would call this 'correct'.
+  const g = grid({ '0,0': 'C', '1,0': 'A', '2,0': 'T', '0,1': 'O', '0,2': 'G' }) // both entries fully correct
+  const rawGrading = gradeBoard(board, g)
+  assert.equal(rawGrading.statuses.get('across-1'), 'correct', 'sanity: raw grading sees the auto-corrected letters as correct')
+  assert.equal(rawGrading.correct, 2)
+  assert.equal(rawGrading.wrong, 0)
+
+  const overridden = applyCheckedWrongOverride(rawGrading, new Set(['across-1']))
+  assert.equal(overridden.statuses.get('across-1'), 'wrong', 'must grade wrong despite the grid now holding the correct letters')
+  assert.equal(overridden.statuses.get('down-1'), 'correct', 'an entry never checked-wrong is unaffected')
+  assert.equal(overridden.correct, 1)
+  assert.equal(overridden.wrong, 1)
+  assert.equal(overridden.notAttempted, 0)
+})
+
+test('applyCheckedWrongOverride: an entry already wrong is unaffected, no double-count', () => {
+  // Wrong letter at across's OWN last cell (2,0), not the shared (0,0) cell,
+  // so down (COG) still grades cleanly correct -- avoids the accepted
+  // shared-cell double-bill case gradeEntry's own docstring describes.
+  const g = grid({ '0,0': 'C', '1,0': 'A', '2,0': 'X', '0,1': 'O', '0,2': 'G' }) // across wrong, down correct
+  const rawGrading = gradeBoard(board, g)
+  assert.equal(rawGrading.wrong, 1)
+
+  const overridden = applyCheckedWrongOverride(rawGrading, new Set(['across-1']))
+  assert.deepEqual(overridden, rawGrading, 'an already-wrong entry must not change the tallies or statuses map')
+})
+
+test('applyCheckedWrongOverride: an unattempted entry flagged checked-wrong is forced to wrong (defence in depth)', () => {
+  const g = grid({ '0,0': 'C', '1,0': 'A', '2,0': 'T' }) // down never touched -> not_attempted
+  const rawGrading = gradeBoard(board, g)
+  assert.equal(rawGrading.statuses.get('down-1'), 'not_attempted')
+
+  const overridden = applyCheckedWrongOverride(rawGrading, new Set(['down-1']))
+  assert.equal(overridden.statuses.get('down-1'), 'wrong')
+  assert.equal(overridden.notAttempted, 0)
+  assert.equal(overridden.wrong, 1)
+})
+
+test('applyCheckedWrongOverride: an empty set of checked-wrong entries returns the grading unchanged', () => {
+  const g = grid({ '0,0': 'C', '1,0': 'A', '2,0': 'T' })
+  const rawGrading = gradeBoard(board, g)
+  const overridden = applyCheckedWrongOverride(rawGrading, new Set())
+  assert.equal(overridden, rawGrading, 'must return the SAME object, not just an equal one, when there is nothing to override')
+})
+
+test('applyCheckedWrongOverride: forcing wrong flows through scoreBoard -- a checked-wrong board never scores as if the reveal never happened', () => {
+  const POINTS_LOCAL = getGame('crossword').points as GridPoints
+  const g = grid({ '0,0': 'C', '1,0': 'A', '2,0': 'T', '0,1': 'O', '0,2': 'G' }) // both auto-corrected to correct
+  const rawGrading = gradeBoard(board, g)
+  const overridden = applyCheckedWrongOverride(rawGrading, new Set(['across-1']))
+
+  const scoredRaw = scoreBoard(rawGrading, 1, 2, POINTS_LOCAL)
+  const scoredOverridden = scoreBoard(overridden, 1, 2, POINTS_LOCAL)
+  assert.ok(scoredOverridden.net < scoredRaw.net, 'the forced-wrong board must score strictly worse than the un-overridden one')
+  assert.equal(scoredOverridden.perfect, false, 'a board with a forced-wrong entry can never earn the perfect bonus')
 })

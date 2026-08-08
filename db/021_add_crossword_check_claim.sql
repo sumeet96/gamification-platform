@@ -1,0 +1,84 @@
+-- Migration 021: an atomic per-serve check-claim counter, closing a HIGH
+-- finding from an ESCALATED review of the two-tier check diff (9 Aug 2026) --
+-- the fifth review pass on this same mechanic, and the fourth to find a real
+-- extraction path. See app/api/crossword/submit/route.ts's header ("FOURTH
+-- FIX") and this migration's own preflight/verification block below.
+--
+-- WHAT WAS STILL WRONG, EVEN AFTER db/018/db/020: those two migrations made
+-- the check_spent INSERT itself a concurrency LOCK (closing a same-ordinal
+-- collision), but the GATE that decides whether a request is even allowed to
+-- reach that insert -- "read checksUsedBefore, compare to budget, derive
+-- tier from checksUsedBefore + 1" (app/api/crossword/submit/route.ts) -- was
+-- still a bare SELECT with no lock at all. A unique index only rejects two
+-- requests that compute the IDENTICAL ordinal, which requires the exact same
+-- pre-increment count -- true for perfectly simultaneous reads, false for
+-- the normal case of STAGGERED concurrent requests: each one reads a
+-- slightly higher live count than the last (because earlier ones in the
+-- burst have already committed), so each gets its OWN distinct ordinal and
+-- ALL of them commit, no collision, no rejection. Worse, `tier` was derived
+-- from that same stale snapshot -- so a burst arriving right after the 3
+-- soft checks were spent could see EVERY request independently compute
+-- `checksUsedBefore = 3` (or higher, per request, staggered) and `tier =
+-- 'hard'`, each naming a different board entry: an answer-key oracle bounded
+-- only by burst size, not by the stated 3-hard-check budget.
+--
+-- THE FIX: stop reading-then-deciding. `checks_claimed` (below) lives on the
+-- serve cycle's own anchor `board_served` row (the same row
+-- `resolveCrosswordServeAnchor`, lib/games/crossword-serve-anchor.ts, already
+-- resolves for the pre-existing budget/tier logic) and is claimed with ONE
+-- statement:
+--   update events set checks_claimed = checks_claimed + 1
+--     where id = <anchor row id> and checks_claimed < <total budget>
+--     returning checks_claimed
+-- Postgres row-locks the target row for the lifetime of this single UPDATE,
+-- so two concurrent claims against the SAME row cannot interleave: the
+-- second waits for the first's lock, then re-reads the just-committed value
+-- before applying its own increment. There is no read-then-write gap for a
+-- staggered burst to exploit, and the returned `checks_claimed` value is
+-- BOTH the check's ordinal AND (via checkTierForOrdinal) its tier -- neither
+-- is ever derived from a prior, separate SELECT again. The WHERE clause's
+-- `checks_claimed < budget` guard means a claim past the budget returns zero
+-- rows (rejected as exhausted) rather than an over-count; the column can
+-- never be incremented past `budget` for one anchor row, so at most
+-- `softCheckBudget + hardCheckBudget` claims -- and therefore at most
+-- `hardCheckBudget` letter-bearing hard responses -- can ever succeed for
+-- one serve cycle, however large the concurrent burst.
+--
+-- `check_ordinal`/`check_anchor_nonce` (db/018/db/020) are still written on
+-- every check_spent row for continuity/audit-trail purposes (which token
+-- redeemed a check, which cycle it belongs to) and their unique index still
+-- stands as defence in depth, but neither is the operative gate anymore --
+-- `checks_claimed` is. Scoped to `board_served` rows only (one column,
+-- default 0, so a legitimate claim's `< budget` comparison is always
+-- well-defined from the very first check of a cycle); harmless and unused on
+-- every other event_type.
+--
+-- APPLIED 9 Aug 2026 to Neon project ancient-brook-62806105, via
+-- `node --env-file=.env.local` (builder agent). Read-only preflight run
+-- first (queries below); see the verification block at the bottom of this
+-- file for what was actually observed.
+--
+-- ---------------------------------------------------------------------------
+-- SUGGESTED PREFLIGHT (read-only, run before applying):
+--   select column_name from information_schema.columns
+--     where table_name = 'events' and column_name = 'checks_claimed';
+--     -- expect (empty) -- confirms the column is genuinely new.
+--   select count(*) from events where event_type = 'board_served';
+--     -- context only: how many existing rows the additive DEFAULT applies
+--     -- to. A constant-default ADD COLUMN is a metadata-only operation on
+--     -- Postgres 11+ (this server is 18.4, per db/018-db/020's own notes) --
+--     -- no per-row rewrite, no lock storm -- but the count is still worth
+--     -- recording for the record.
+-- ---------------------------------------------------------------------------
+
+alter table events
+  add column if not exists checks_claimed int not null default 0;   -- board_served only, crossword: atomic check-budget claim counter
+
+-- Verification, read-only, safe to run any time after applying:
+--   select column_name, is_nullable, column_default from information_schema.columns
+--     where table_name = 'events' and column_name = 'checks_claimed';
+--     -- expect 1 row: integer, not nullable, default 0
+--   select count(*) from events where event_type = 'board_served' and checks_claimed <> 0;
+--     -- expect 0 until app/api/crossword/submit/route.ts's `check` handler
+--     -- ships this column's writer (crossword itself stays enabled: false
+--     -- regardless, same posture as db/017/db/018/db/019/db/020)
