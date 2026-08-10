@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useRouter } from 'next/navigation'
 import {
-  ChevronLeft, Trophy, Sparkles, AlertTriangle, Grid3x3, CheckCircle2, XCircle, HelpCircle, Eye, Zap, ArrowRight, Clock, Lock,
+  ChevronLeft, ChevronRight, Trophy, Sparkles, AlertTriangle, Grid3x3, CheckCircle2, XCircle, HelpCircle, Eye, Zap, ArrowRight, Clock, Lock, ZoomIn, ZoomOut,
 } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
 import { FIXED_DIFFICULTY, type GameConfig, type RoundSummary } from '@/lib/game/engine'
@@ -48,6 +48,16 @@ import {
 const CROSSWORD_GAME_ID = 'crossword'
 const CROSSWORD_POINTS = getGame(CROSSWORD_GAME_ID).points as GridPoints
 const CROSSWORD_CONFIG: GameConfig = { mode: 'none', lever: 'time', fixedDifficulty: FIXED_DIFFICULTY, ownerGameId: CROSSWORD_GAME_ID }
+
+// Mobile viewport build (10 Aug 2026, games-and-content-findings.md:139-145's
+// recommendation): discrete zoom steps that change the rendered cell size,
+// deliberately NOT a CSS transform: scale() viewport. A transform wrapper
+// around real <input> elements fights focus, caret placement, native
+// scrollIntoView and the on-screen keyboard -- panning is native overflow
+// scroll on the existing overflow-x-auto grid container instead. Index 1
+// (36px) matches the pre-zoom sm: breakpoint cell size, so the default is not
+// a regression from what shipped before.
+const ZOOM_STEPS = [28, 36, 44] as const
 
 type Direction = 'H' | 'V'
 
@@ -263,6 +273,16 @@ export default function CrosswordGame() {
   // board_served row; see that route's header) and never used to end the
   // board -- see this file's header on why a timeout can't terminate here.
   const [elapsedMs, setElapsedMs] = useState(0)
+  // Discrete zoom level, index into ZOOM_STEPS -- see that const's comment.
+  const [zoomIndex, setZoomIndex] = useState(1)
+  const cellSize = ZOOM_STEPS[zoomIndex]
+  // The pinned clue banner's own DOM node, held as state (not a plain ref) so
+  // the ResizeObserver effect below reacts to it mounting -- it only renders
+  // once a board is loaded and an entry is selected. bannerHeight feeds each
+  // cell's scroll-margin (see scrollCellIntoView) so the keep-visible scroll
+  // never parks the caret underneath the banner.
+  const [bannerEl, setBannerEl] = useState<HTMLDivElement | null>(null)
+  const [bannerHeight, setBannerHeight] = useState(0)
 
   const boardStartRef = useRef(0)
   const checkGuardRef = useRef(false) // guards a double check-submit
@@ -328,6 +348,10 @@ export default function CrosswordGame() {
     () => (board ? board.entries.filter((e) => e.direction === 'V').sort((a, b) => a.ordinal - b.ordinal) : []),
     [board]
   )
+  // Combined Across-then-Down order, the same sequence the two ClueLists
+  // render in -- what the pinned banner's prev/next buttons step through, so
+  // "next" from the last Across entry lands on the first Down entry.
+  const orderedEntries = useMemo(() => [...acrossEntries, ...downEntries], [acrossEntries, downEntries])
 
   // ---- Board fetch ----------------------------------------------------------
 
@@ -393,6 +417,19 @@ export default function CrosswordGame() {
     const iv = setInterval(() => setElapsedMs(Date.now() - boardStartRef.current), 1000)
     return () => clearInterval(iv)
   }, [phase])
+
+  // Keeps bannerHeight in sync with the banner's actual rendered height (it
+  // can wrap to two lines on a long clue), so the scroll-margin applied to
+  // each cell input never drifts from a hardcoded guess.
+  useEffect(() => {
+    if (!bannerEl) {
+      setBannerHeight(0)
+      return
+    }
+    const ro = new ResizeObserver((entries) => setBannerHeight(entries[0]?.contentRect.height ?? 0))
+    ro.observe(bannerEl)
+    return () => ro.disconnect()
+  }, [bannerEl])
 
   // ---- Round lifecycle --------------------------------------------------------
 
@@ -475,11 +512,36 @@ export default function CrosswordGame() {
     inputRefs.current.get(key)?.focus()
   }
 
+  // Keeps the just-focused cell visible without fighting the browser's own
+  // focus-scroll: 'nearest' only moves the viewport when the cell is
+  // actually out of view, and never overrides a scroll the browser already
+  // performed to get the input above the keyboard. Wired into the grid
+  // input's onFocus below, so it fires uniformly whichever of the three ways
+  // (tap, keyboard traversal via focusCell, selectEntry's caret move) put
+  // focus there -- all three end in the same input.focus() call. The cell's
+  // own scroll-margin-top (set from bannerHeight, see that state's effect)
+  // keeps it from landing underneath the pinned clue banner.
+  function scrollCellIntoView(key: string) {
+    inputRefs.current.get(key)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+
   function selectEntry(id: string) {
     selectedEntryRef.current = id
     setSelectedEntryId(id)
     const entry = entriesById.get(id)
     if (entry) focusCell(cellKey(entry.x, entry.y))
+  }
+
+  // Pinned-banner prev/next (build spec point 1): steps through
+  // orderedEntries from whichever entry is currently selected, wrapping at
+  // either end. Reads selectedEntryRef, not the selectedEntryId state --
+  // same convention as clickCell/changeCell (see selectedEntryRef's
+  // declaration comment), so this can never act on a stale selection.
+  function stepEntry(delta: number) {
+    if (orderedEntries.length === 0) return
+    const idx = orderedEntries.findIndex((e) => e.contentItemId === selectedEntryRef.current)
+    const nextIdx = idx === -1 ? 0 : (idx + delta + orderedEntries.length) % orderedEntries.length
+    selectEntry(orderedEntries[nextIdx].contentItemId)
   }
 
   // Clicking/focusing a cell picks which of its (possibly two, if crossed)
@@ -994,6 +1056,10 @@ export default function CrosswordGame() {
   const nextCheckTier: CheckTier | null =
     checksRemaining > 0 ? checkTierForOrdinal(checksUsedTotal + 1, CROSSWORD_POINTS) : null
 
+  // Drives the pinned clue banner -- null when nothing is selected yet (e.g.
+  // a board with zero entries, which shouldn't happen, but this must not crash).
+  const currentEntry = selectedEntryId ? entriesById.get(selectedEntryId) ?? null : null
+
   return (
     <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
       <div className="mx-auto max-w-3xl">
@@ -1038,18 +1104,80 @@ export default function CrosswordGame() {
               </div>
             )}
 
-            {/* Grid -- simple scrollable div, no pan/zoom viewport (deferred per plan) */}
+            {/* Pinned clue banner (build spec point 1): stays visible above
+                the grid while the on-screen keyboard covers the clue lists
+                below, with prev/next so the student never has to scroll down
+                to move between entries. sticky top-0 relative to the page's
+                own scroll -- this component has no separate scroll
+                container -- so it stays put as the page scrolls under the
+                keyboard. */}
+            {currentEntry && (
+              <div
+                ref={setBannerEl}
+                className="sticky top-0 z-20 mb-3 rounded-xl border border-violet-500/40 bg-slate-900/95 backdrop-blur px-3 py-2.5 shadow-lg shadow-black/40"
+              >
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => stepEntry(-1)}
+                    aria-label="Previous clue"
+                    className="flex-shrink-0 rounded-lg p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                  >
+                    <ChevronLeft className="w-5 h-5" />
+                  </button>
+                  <div className="flex-1 min-w-0 text-center">
+                    <p className="text-[10px] uppercase font-bold tracking-wide text-violet-300/80">
+                      {currentEntry.ordinal} {currentEntry.direction === 'H' ? 'Across' : 'Down'} · {currentEntry.length} letters
+                    </p>
+                    <p className="text-sm font-semibold text-white">{currentEntry.clue}</p>
+                  </div>
+                  <button
+                    onClick={() => stepEntry(1)}
+                    aria-label="Next clue"
+                    className="flex-shrink-0 rounded-lg p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                  >
+                    <ChevronRight className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Zoom (build spec point 3): discrete cell-size steps, panned
+                with the grid container's own native overflow scroll -- see
+                ZOOM_STEPS's declaration comment for why this was chosen over
+                a CSS transform: scale() viewport. */}
+            <div className="flex items-center justify-center gap-3 mb-3">
+              <button
+                onClick={() => setZoomIndex((i) => Math.max(0, i - 1))}
+                disabled={zoomIndex === 0}
+                aria-label="Zoom out"
+                className="rounded-lg border border-slate-700/50 bg-slate-800/50 p-1.5 text-slate-300 hover:bg-slate-700/50 transition-colors disabled:opacity-30"
+              >
+                <ZoomOut className="w-4 h-4" />
+              </button>
+              <span className="text-slate-500 text-xs font-semibold w-10 text-center">{cellSize}px</span>
+              <button
+                onClick={() => setZoomIndex((i) => Math.min(ZOOM_STEPS.length - 1, i + 1))}
+                disabled={zoomIndex === ZOOM_STEPS.length - 1}
+                aria-label="Zoom in"
+                className="rounded-lg border border-slate-700/50 bg-slate-800/50 p-1.5 text-slate-300 hover:bg-slate-700/50 transition-colors disabled:opacity-30"
+              >
+                <ZoomIn className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Grid -- native overflow scroll for panning; cell size is
+                zoom-controlled (ZOOM_STEPS), not a responsive breakpoint. */}
             <div className="overflow-x-auto rounded-xl border border-slate-700/50 bg-slate-900/40 p-3 mb-6">
               <div
                 className="grid gap-[2px] mx-auto"
-                style={{ gridTemplateColumns: `repeat(${board.width}, minmax(28px, 1fr))`, width: 'max-content' }}
+                style={{ gridTemplateColumns: `repeat(${board.width}, ${cellSize}px)`, width: 'max-content' }}
               >
                 {Array.from({ length: board.height }, (_, y) =>
                   Array.from({ length: board.width }, (_, x) => {
                     const key = cellKey(x, y)
                     const covering = entriesByCell.get(key) ?? []
                     if (covering.length === 0) {
-                      return <div key={key} className="w-8 h-8 sm:w-9 sm:h-9" />
+                      return <div key={key} style={{ width: cellSize, height: cellSize }} />
                     }
                     const isActive = selectedEntryId ? covering.includes(selectedEntryId) : false
                     const label = startCellLabel.get(key)
@@ -1063,7 +1191,7 @@ export default function CrosswordGame() {
                     const isCorrected = cellState !== undefined && !cellState.correct && cellState.tier === 'hard'
                     const status = revealStatus ?? (cellState ? (cellState.correct ? 'correct' : 'wrong') : undefined)
                     return (
-                      <div key={key} className="relative w-8 h-8 sm:w-9 sm:h-9">
+                      <div key={key} className="relative" style={{ width: cellSize, height: cellSize }}>
                         {label !== undefined && (
                           <span className="absolute top-0 left-0.5 text-[8px] leading-none text-slate-500 font-bold pointer-events-none z-10">
                             {label}
@@ -1080,7 +1208,7 @@ export default function CrosswordGame() {
                           value={grid[key] ?? ''}
                           onChange={(e) => changeCell(key, e.target.value)}
                           onKeyDown={(e) => keyDownCell(key, e)}
-                          onFocus={() => clickCell(key)}
+                          onFocus={() => { clickCell(key); scrollCellIntoView(key) }}
                           maxLength={2}
                           disabled={locked}
                           // Locked, not just styled -- a corrected cell holds
@@ -1089,7 +1217,14 @@ export default function CrosswordGame() {
                           // corrupt a crossing entry for no benefit (build
                           // spec's point 3).
                           readOnly={isCorrected}
-                          className={`w-full h-full text-center text-sm sm:text-base font-black uppercase rounded-sm border outline-none transition-colors ${
+                          // scrollMarginTop keeps scrollCellIntoView's
+                          // 'nearest' from parking this cell underneath the
+                          // sticky banner above -- see bannerHeight's
+                          // ResizeObserver effect. fontSize scales with the
+                          // zoom step (Tailwind text-sm/base can't track an
+                          // arbitrary px cell size).
+                          style={{ scrollMarginTop: bannerHeight + 12, fontSize: Math.round(cellSize * 0.42) }}
+                          className={`w-full h-full text-center font-black uppercase rounded-sm border outline-none transition-colors ${
                             status === 'correct'
                               ? 'bg-emerald-600/30 border-emerald-500/60 text-emerald-100'
                               : status === 'wrong' || status === 'not_attempted'
