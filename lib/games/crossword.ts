@@ -63,6 +63,65 @@ function entryCells(entry: CrosswordEntry): Array<{ x: number; y: number }> {
   return cells
 }
 
+/**
+ * Standard crossword clue numbering (FIX, 11 Aug 2026): a cell gets a number
+ * if ANY entry -- Across, Down, or both -- starts there; numbers run 1, 2,
+ * 3 ... in reading order (top-to-bottom, then left-to-right); the number is
+ * SHARED between directions -- an Across and a Down entry that both start at
+ * the same cell get the SAME number, never two different ones.
+ *
+ * ROOT CAUSE this replaces: scripts/lib/crossword-plan.mjs's authoring step
+ * (via scripts/author-crossword-boards.mjs) sorts every placed entry -- both
+ * directions together -- into reading order and assigns each one a UNIQUE,
+ * 0-INDEXED sequential index (`resolvedEntries.forEach((e, i) => { e.ordinal
+ * = i })`), stored as crossword_entries.ordinal. That column is really an
+ * authoring-time entry key (it doubles as this table's primary key component
+ * alongside board_id) that app/api/crossword/board/route.ts and
+ * app/games/crossword/page.tsx were, until this fix, also displaying
+ * VERBATIM as the clue number -- hence "0 Down" as the first Down clue
+ * (0-indexed, never offset to 1) and, more seriously, hence no two entries
+ * could ever show the same number even when they start at the same cell
+ * (each gets its own index in the combined sequence, not a shared one) --
+ * exactly backwards from the convention this function restores.
+ *
+ * Computed HERE, at serve time (board/route.ts), rather than by correcting
+ * the stored column: this keeps crossword_entries.ordinal free to keep doing
+ * its original authoring-key/primary-key job untouched, needs no migration
+ * or data correction on the live board, and -- because both the grid's
+ * corner numbers and the clue lists are derived from the SAME `ordinal`
+ * field the server returns -- makes the two displays structurally unable to
+ * drift apart, the same guarantee a stored-but-separately-computed column
+ * could not offer without a lot more care.
+ *
+ * Pure and geometry-only, like entryCells above -- takes only x/y (direction
+ * is irrelevant to which cell "starts" a number; a cell numbers itself once
+ * no matter how many entries begin there). Ties in reading order do not
+ * matter: two entries at the identical (x, y) always resolve to the same
+ * bucket regardless of which one this function visits first.
+ */
+export interface ClueNumberable {
+  contentItemId: string
+  x: number
+  y: number
+}
+
+export function computeClueNumbers(entries: readonly ClueNumberable[]): ReadonlyMap<string, number> {
+  const numberByCell = new Map<string, number>()
+  const numberByContentItemId = new Map<string, number>()
+  const sorted = [...entries].sort((a, b) => a.y - b.y || a.x - b.x)
+  let next = 1
+  for (const e of sorted) {
+    const key = cellKey(e.x, e.y)
+    let n = numberByCell.get(key)
+    if (n === undefined) {
+      n = next++
+      numberByCell.set(key, n)
+    }
+    numberByContentItemId.set(e.contentItemId, n)
+  }
+  return numberByContentItemId
+}
+
 export type EntryStatus = 'correct' | 'wrong' | 'not_attempted'
 
 /**

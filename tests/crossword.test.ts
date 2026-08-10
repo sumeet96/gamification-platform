@@ -18,10 +18,12 @@ import {
   gridSucceeded,
   checkEntryCells,
   applyCheckedWrongOverride,
+  computeClueNumbers,
   CROSSWORD_LEVER_LOOKBACK,
   type CrosswordBoard,
   type CrosswordEntry,
   type GridState,
+  type ClueNumberable,
 } from '../lib/games/crossword.ts'
 import { getGame, type GridPoints } from '../lib/games/registry.ts'
 
@@ -535,4 +537,75 @@ test('applyCheckedWrongOverride: forcing wrong flows through scoreBoard -- a che
   const scoredOverridden = scoreBoard(overridden, 1, 2, POINTS_LOCAL)
   assert.ok(scoredOverridden.net < scoredRaw.net, 'the forced-wrong board must score strictly worse than the un-overridden one')
   assert.equal(scoredOverridden.perfect, false, 'a board with a forced-wrong entry can never earn the perfect bonus')
+})
+
+// ---- computeClueNumbers -----------------------------------------------------
+// Standard crossword numbering: 1-indexed, reading order, SHARED between an
+// Across and a Down entry that start at the same cell. Fixes the "0 Down"
+// bug -- see that function's header in lib/games/crossword.ts for the root
+// cause (crossword_entries.ordinal is a 0-indexed, never-shared authoring
+// key, not a display number).
+
+test('computeClueNumbers: numbering is 1-indexed, never 0-indexed', () => {
+  const entries: ClueNumberable[] = [{ contentItemId: 'a', x: 0, y: 0 }]
+  const numbers = computeClueNumbers(entries)
+  assert.equal(numbers.get('a'), 1)
+})
+
+test('computeClueNumbers: a cell that starts BOTH an Across and a Down entry gets ONE shared number', () => {
+  // Mirrors this file's own across/down fixture: both start at (0,0).
+  const entries: ClueNumberable[] = [
+    { contentItemId: across.contentItemId, x: across.x, y: across.y },
+    { contentItemId: down.contentItemId, x: down.x, y: down.y },
+  ]
+  const numbers = computeClueNumbers(entries)
+  assert.equal(numbers.get('across-1'), 1)
+  assert.equal(numbers.get('down-1'), 1, 'the down entry sharing the across entry\'s start cell must get the SAME number, not the next one')
+})
+
+test('computeClueNumbers: runs in reading order (top-to-bottom, then left-to-right), not placement/input order', () => {
+  // Deliberately fed out of reading order to prove the function sorts
+  // rather than trusting input order.
+  const entries: ClueNumberable[] = [
+    { contentItemId: 'row1-col5', x: 5, y: 1 },
+    { contentItemId: 'row0-col0', x: 0, y: 0 },
+    { contentItemId: 'row1-col2', x: 2, y: 1 },
+    { contentItemId: 'row0-col3', x: 3, y: 0 },
+  ]
+  const numbers = computeClueNumbers(entries)
+  assert.equal(numbers.get('row0-col0'), 1)
+  assert.equal(numbers.get('row0-col3'), 2)
+  assert.equal(numbers.get('row1-col2'), 3)
+  assert.equal(numbers.get('row1-col5'), 4)
+})
+
+test('computeClueNumbers: a shared start cell does not consume a number that a later distinct cell would otherwise get', () => {
+  // Three distinct start cells; the middle one is shared by two entries. The
+  // shared cell must consume exactly ONE number (2), not two -- so the third
+  // distinct cell gets 3, not 4.
+  const entries: ClueNumberable[] = [
+    { contentItemId: 'solo-first', x: 0, y: 0 },
+    { contentItemId: 'shared-across', x: 5, y: 1 },
+    { contentItemId: 'shared-down', x: 5, y: 1 },
+    { contentItemId: 'solo-last', x: 0, y: 2 },
+  ]
+  const numbers = computeClueNumbers(entries)
+  assert.equal(numbers.get('solo-first'), 1)
+  assert.equal(numbers.get('shared-across'), 2)
+  assert.equal(numbers.get('shared-down'), 2)
+  assert.equal(numbers.get('solo-last'), 3)
+})
+
+test('computeClueNumbers: input order does not affect the result -- same entries, shuffled, produce identical numbers', () => {
+  const entries: ClueNumberable[] = [
+    { contentItemId: 'x0y0', x: 0, y: 0 },
+    { contentItemId: 'x5y0', x: 5, y: 0 },
+    { contentItemId: 'x0y3-a', x: 0, y: 3 },
+    { contentItemId: 'x0y3-b', x: 0, y: 3 },
+  ]
+  const forward = computeClueNumbers(entries)
+  const reversed = computeClueNumbers([...entries].reverse())
+  for (const e of entries) {
+    assert.equal(reversed.get(e.contentItemId), forward.get(e.contentItemId), `order-independence broke for ${e.contentItemId}`)
+  }
 })

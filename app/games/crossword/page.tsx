@@ -68,6 +68,12 @@ interface EntryData {
   y: number
   direction: Direction
   length: number
+  // The standard crossword clue number (1-indexed, shared between an Across
+  // and a Down entry that start at the same cell) -- computed server-side by
+  // computeClueNumbers (lib/games/crossword.ts) on every serve, NOT the raw
+  // crossword_entries.ordinal authoring key. See that function's header for
+  // the "0 Down" bug this replaced. Safe to use directly for display and for
+  // sorting entries into reading order, both done below.
   ordinal: number
 }
 interface BoardData {

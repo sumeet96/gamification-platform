@@ -4,7 +4,7 @@ import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_T
 import { selectCrosswordBoard, type EligibleCrosswordBoard } from '@/lib/games/crossword-board-select'
 import { resolveCrosswordTimeWindowSeconds } from '@/lib/games/crossword-lever'
 import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
-import { checkBudget } from '@/lib/games/crossword'
+import { checkBudget, computeClueNumbers } from '@/lib/games/crossword'
 import { getGame } from '@/lib/games/registry'
 
 // GET /api/crossword/board -- serves one crossword board (package A6).
@@ -275,20 +275,44 @@ export async function GET(req: Request) {
     console.error('crossword/board: crossword game config has non-grid points shape, cannot compute check budget')
   }
 
+  // ORDINAL FIX (11 Aug 2026): `ordinal` below is no longer the raw stored
+  // crossword_entries.ordinal (a 0-indexed authoring-time entry key that
+  // happened to double as a display number, the actual bug -- see
+  // computeClueNumbers's header in lib/games/crossword.ts). It is now the
+  // properly computed, 1-indexed, direction-shared crossword clue number,
+  // computed fresh on every serve from these same `rows` so the grid's
+  // corner numbers and the Across/Down clue lists (both driven by this one
+  // field client-side) can never disagree with each other or with what was
+  // stored.
+  const clueNumbers = computeClueNumbers(rows.map((r) => ({ contentItemId: r.content_item_id, x: r.x, y: r.y })))
+
   return Response.json({
     ok: true,
     boardId: selection.boardId,
     width: dims.width,
     height: dims.height,
-    entries: rows.map((r) => ({
-      contentItemId: r.content_item_id,
-      clue: r.clue,
-      x: r.x,
-      y: r.y,
-      direction: r.direction,
-      length: r.fragment.length, // cell count only -- fragment text itself is never sent
-      ordinal: r.ordinal,
-    })),
+    entries: rows.map((r) => {
+      const ordinal = clueNumbers.get(r.content_item_id)
+      if (ordinal === undefined) {
+        // Cannot happen: clueNumbers is computed from these exact rows, so
+        // every content_item_id has an entry -- guarded anyway rather than
+        // asserted, same posture as this file's other "should not happen"
+        // checks.
+        console.error('crossword/board: computed clue number missing for a served entry', {
+          board_id: selection.boardId,
+          content_item_id: r.content_item_id,
+        })
+      }
+      return {
+        contentItemId: r.content_item_id,
+        clue: r.clue,
+        x: r.x,
+        y: r.y,
+        direction: r.direction,
+        length: r.fragment.length, // cell count only -- fragment text itself is never sent
+        ordinal: ordinal ?? 0,
+      }
+    }),
     boardToken,
     timeLimitSeconds,
     checksRemaining,
