@@ -37,6 +37,10 @@ export function generateStudentId(): string {
   return `s_${randomBytes(12).toString('base64url')}`
 }
 
+export function generateInstructorId(): string {
+  return `i_${randomBytes(12).toString('base64url')}`
+}
+
 export function signSession(id: string, maxAgeSeconds = SESSION_MAX_AGE_SECONDS): string {
   const payload: SessionPayload = { id, exp: Math.floor(Date.now() / 1000) + maxAgeSeconds }
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url')
@@ -74,7 +78,7 @@ export function sessionCookieOptions(maxAgeSeconds = SESSION_MAX_AGE_SECONDS) {
     httpOnly: true,
     sameSite: 'lax' as const,
     path: '/',
-    secure: process.env.NODE_ENV === 'production',
+    secure: true,
     maxAge: maxAgeSeconds,
   }
 }

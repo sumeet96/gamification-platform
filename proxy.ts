@@ -28,8 +28,9 @@ export default function proxy(req: NextRequest) {
     // A signed-in visitor doesn't need the login/signup form — send them to the
     // dashboard instead of showing it again.
     if (session) {
+      const isInstructor = session.id.startsWith('i_')
       const url = req.nextUrl.clone()
-      url.pathname = '/'
+      url.pathname = isInstructor ? '/instructor' : '/dashboard'
       url.search = ''
       return NextResponse.redirect(url)
     }
@@ -38,7 +39,25 @@ export default function proxy(req: NextRequest) {
 
   if (PUBLIC_API_ROUTES.includes(pathname)) return NextResponse.next()
 
-  if (session) return NextResponse.next()
+  if (session) {
+    const isInstructor = session.id.startsWith('i_')
+    
+    // Cross-role access control
+    if (isInstructor && pathname.startsWith('/dashboard')) {
+      const url = req.nextUrl.clone()
+      url.pathname = '/instructor'
+      url.search = ''
+      return NextResponse.redirect(url)
+    }
+    if (!isInstructor && pathname.startsWith('/instructor')) {
+      const url = req.nextUrl.clone()
+      url.pathname = '/dashboard'
+      url.search = ''
+      return NextResponse.redirect(url)
+    }
+
+    return NextResponse.next()
+  }
 
   // Unauthenticated and not on the public list. API routes get a 401 so fetch()
   // callers see a clean failure instead of following an HTML redirect; pages get

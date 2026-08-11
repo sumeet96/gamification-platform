@@ -1,4 +1,4 @@
-# Current state — 10 August 2026
+# Current state — 12 August 2026
 
 > **Handoff note:** this checkpoint is written so the repo can be dropped into *any* coding agent
 > (not just Claude Code) and work can continue. `AGENTS.md` is the tool-agnostic contract — read it
@@ -6,24 +6,17 @@
 
 ## Where we are
 
-Crossword is **live on the dashboard**, carrying the **time lever only**, with a two-tier `check`
-mechanic — all committed, pushed, browser-verified and reviewed across three model families. Build
-work on the games is at a natural pause. **The active workstream has shifted from building games to
-(a) settling the experimental design and (b) getting the platform deployable.** Nothing is
-half-built in code; the open work is decisions plus one small deployment package specced below.
+The **Instructor Journey** (previously deferred) has now been partially built. A dual-role signup system is in place, and a **Professor Dashboard** exists at `/instructor`. This includes isolated course creation, where an instructor signs up via a `.env.local` secret (`PROFESSOR_INVITE_SECRET`) and generates courses with unique `join_code`s.
+The student signup path has been securely rebuilt to require a `join_code` (resolving item A from the deployment package) and defaults to `experimental_arm = 'none'` since the contrast is still undecided. The auth routes passed an adversarial security review, patching a hash-exhaustion DoS vector and a timing attack.
 
 ## Working tree
 
 - Branch `main`, clean, up to date with `origin/main`.
-- Recent commits: `bc2e3ff` (model-fallback spike), `1869eec` (prior checkpoint), `327453c`
-  (two-tier check), `27e95cf` (time lever + crossword enabled).
-- Migrations `db/001`–`db/021` exist; **015–021 were applied live** to the current Neon project.
-  `db/schema.sql` is in sync.
-- `npm test` → 377 passing. `npx tsc --noEmit` → clean.
+- Migrations `db/001`–`db/022` exist. `022_add_instructors_and_courses.sql` has been folded into `schema.sql` and manually applied to the Neon database by the user.
 
 ## In progress right now
 
-Nothing is mid-edit. Two things are specced and **not yet built** — see "Deployment work package".
+- **Content Management Interface:** The professor dashboard allows creating a course, but clicking "Manage Content" leads to an unbuilt `/instructor/courses/[id]` route. This is where lecture slide upload and AI-generated question review will go.
 
 ## The research design — the top blocker, unchanged
 
@@ -96,47 +89,25 @@ Findings from this session that sharpen it:
   item difficulty (expert blind spot), so agreement with the professor is a weaker target than
   agreement with observed facility.
 
-## Instructor journey — a real gap, deliberately deferred
+## Instructor journey — Active
 
-**There is no way for a professor to upload or edit content.** The `sources` table exists but no UI is
-wired; `db/schema.sql` itself records that the upload UI is "deferred past the pilot". No admin role
-exists; `proxy.ts` gates on a session cookie only. All content flows through developer-run
-`scripts/generate-*.mjs`.
+**A Professor Dashboard is now live.**
+- Instructors sign up at `/signup` using `PROFESSOR_INVITE_SECRET`.
+- The dashboard lives at `/instructor` and allows creating courses with unique join codes.
+- `proxy.ts` ensures strict role isolation (instructors cannot access `/dashboard`, students cannot access `/instructor`).
 
-Agreed position: **do not build an upload platform before the pilot** (weeks of work, and only one
-course's material is needed). Scope it explicitly in the paper as a student-facing instantiation with
-instructor tooling out of scope. **Cheap middle option worth doing instead: a review loop** — export
-the item bank for Prof. Singh to mark up (wrong / off-syllabus / badly worded) and re-import his
-verdicts. Days, not weeks, and it puts content judgment with the person qualified to make it.
+**Next up:** Building the content upload and question review loop. The previous "cheap middle option" (exporting for Prof. Singh to mark up offline) has been upgraded by the user to a real UI within the newly built Professor Dashboard.
 
 ## Deployment — assessed this session, nothing deployed yet
 
-**Nothing is live.** No `vercel.json`, no `.vercel/`, no deployment anywhere; `README.md` says
-"Status: Development". The **security core is sound** — a scout hunted specifically for a dev-login
-backdoor and **there is none**; `proxy.ts` is deny-by-default across pages *and* all `/api/*`; scoring
-is server-side. The blockers are operational, not architectural.
-
 ### Decisions the user made this session
 
-1. **Signup becomes invite-code based.**
-2. **Build the domain-restriction infrastructure but ship it disabled** — it is wanted later in the
-   pilot, not in the first shipment.
-3. **An invite code must still lead to full account creation**, never bypass it — demographic capture
-   matters if the study extends to older pupils.
-4. Item 4 from the deployment list (`next.config.mjs`'s `ignoreBuildErrors: true`) is **deferred by
-   the user — come back to it.**
+1. **Signup becomes invite-code based.** (BUILT - Student join codes active)
+2. **Build an Instructor Dashboard.** (BUILT)
+3. **`secure: true` cookie flag is now unconditional.** (BUILT)
+4. **Experimental arm is temporarily hardcoded to `'none'` until decided.** (BUILT)
 
-### Deployment work package (specced, NOT built)
-
-**A. Invite-code enrollment** (`app/api/auth/signup/route.ts` — currently open to the entire internet:
-email + 8-char password + consent, no allowlist).
-- A code gates *eligibility*; it does not replace signup. Account creation, consent and demographics
-  all still happen.
-- **Design opportunity, strongly recommended:** issue **per-student codes** that carry the cohort,
-  section and **experimental arm**. Randomisation then happens at code-generation time, is recorded
-  server-side before the student ever logs in, and cannot drift — which satisfies the standing
-  requirement that arm assignment be recorded when made, not inferred afterwards.
-- Decide single-use vs capped multi-use.
+### Deployment work package (Remaining)
 
 **B. Domain restriction, built but off.** Cleanest pattern: an env var (e.g. `SIGNUP_ALLOWED_DOMAINS`)
 that is empty by default, meaning no restriction. No code change needed later — just set the value.
@@ -150,10 +121,6 @@ persistent **"playing as <name>"** indicator with a switch-account affordance.
 
 **D. Database separation** — see the step-by-step below.
 
-**E. Cookie `secure` flag.** `lib/auth/session.ts:77` sets `secure` only when
-`NODE_ENV === 'production'`. **Better than verifying that condition is removing it** — make `secure`
-unconditional (or key it to an explicit env var) so the failure mode cannot occur.
-
 ### Database separation, step by step
 
 Today a **single Neon project (`ancient-brook-62806105`) serves dev, verification and what will be the
@@ -164,7 +131,7 @@ research dataset**, and it already contains a throwaway verification account
    statement in the methods) **or a branch** of the existing project (easier, shares quota, weaker
    isolation claim). Verify current free-tier project/branch limits in the Neon dashboard first.
 2. Create it. Do **not** clone the existing data — the point is a clean database.
-3. Apply `db/001` … `db/021` **in order**. They are additive and ordered. Check whether a migration
+3. Apply `db/001` … `db/022` **in order**. They are additive and ordered. Check whether a migration
    runner exists; if not, apply them in sequence manually. Run the read-only preflight first, as this
    repo always does.
 4. Generate a **fresh `SESSION_SECRET`** for production. **It must differ from the dev one** — sharing
@@ -174,20 +141,6 @@ research dataset**, and it already contains a throwaway verification account
 6. Point Vercel's `DATABASE_URL` at the new database (pooled connection string). Keep the existing
    project as dev.
 7. Smoke-test signup → login → play, and confirm event rows land in the **production** database.
-
-### `NODE_ENV` on Vercel — what it does and how to check
-
-Vercel sets `NODE_ENV=production` automatically for production and preview builds; you neither need
-nor should set it by hand. **What depends on it:** the session cookie's `secure` flag
-(`lib/auth/session.ts:77`). Without it the browser is willing to send the session cookie over plain
-HTTP. Vercel serves HTTPS and redirects HTTP, so real-world exposure is limited — but it is still
-wrong, and it breaks silently if anything ever fronts the app over HTTP.
-
-**How to verify end to end** (better than trusting the build log): open the deployed site, sign in,
-then browser DevTools → Application → Cookies → confirm the session cookie shows **Secure ✓** and
-**HttpOnly ✓**. That tests the actual behaviour rather than the variable.
-
-**Preferred fix:** make `secure` unconditional (item E above) so verification stops mattering.
 
 ### Other pre-pilot items
 
@@ -223,9 +176,7 @@ then browser DevTools → Application → Cookies → confirm the session cookie
 
 1. **Confirm ethics/IRB status.** Nothing else on the deployment path matters if this blocks, and it
    has the longest lead time. Not a coding task.
-2. **Build the deployment package** — items A, B, C, E above (invite codes carrying arm/section,
-   domain restriction shipped disabled, logout + shorter session + "playing as" indicator,
-   unconditional `secure` cookie). Then do the database separation steps, then deploy.
+2. **Build the Content Management & AI Review UI** at `/instructor/courses/[id]`.
 3. **Send the brief** (`docs/meeting/2026-08-10_between-arm-contrast-brief.md`) to Prof. Singh and get
    the contrast decided. Note the brief still describes option 1 (revive adaptive) as "cheapest" —
    **that is now known to be wrong** (no calibrated difficulty exists, `empirical_p` is zero) and
@@ -242,7 +193,7 @@ then browser DevTools → Application → Cookies → confirm the session cookie
 - **Do not add `'timeout'` to `terminal_reason`.**
 - **Do not convert crossword's clock to a countdown** to make the arms uniform — see above.
 - **Do not build an instructor upload platform before the pilot.** Deliberately deferred; do the
-  export/review loop instead if anything.
+  export/review loop instead if anything. (Note: Being explicitly overridden by user currently).
 - **Do not treat LLM-simulated difficulty as calibrated** without running the validation study first.
 - **Do not trust "static checks pass" as evidence a change works** — four packages here passed every
   static check while broken. **Open a browser.**

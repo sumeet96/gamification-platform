@@ -2,12 +2,17 @@
 
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { User, Mail, Lock, Phone, Calendar, Award, ArrowRight, ChevronLeft } from 'lucide-react'
+import { User, Mail, Lock, Phone, Calendar, Award, ArrowRight, ChevronLeft, KeyRound } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
 
 export default function Signup() {
   const router = useRouter()
   const { resetSession } = useGame()
+  
+  const [role, setRole] = useState<'student' | 'instructor'>('student')
+  const [joinCode, setJoinCode] = useState('')
+  const [inviteSecret, setInviteSecret] = useState('')
+  
   const [formData, setFormData] = useState({
     firstName: '',
     lastName: '',
@@ -20,6 +25,7 @@ export default function Signup() {
     educationLevel: '',
     learningGoals: '',
   })
+  
   const [consent, setConsent] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState('')
@@ -35,11 +41,15 @@ export default function Signup() {
     setError('')
     setConfirmPasswordError('')
 
+    if (formData.password.length < 8) {
+      setConfirmPasswordError('Password must be at least 8 characters.')
+      return
+    }
     if (formData.password !== formData.confirmPassword) {
       setConfirmPasswordError('Passwords do not match.')
       return
     }
-    if (!consent) {
+    if (role === 'student' && !consent) {
       setError('Please agree to the research consent to continue.')
       return
     }
@@ -47,20 +57,28 @@ export default function Signup() {
     setIsLoading(true)
 
     try {
-      const res = await fetch('/api/auth/signup', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          name: `${formData.firstName} ${formData.lastName}`.trim(),
-          email: formData.email,
+      const payload = {
+        role,
+        name: `${formData.firstName} ${formData.lastName}`.trim(),
+        email: formData.email,
+        password: formData.password,
+        ...(role === 'student' ? {
           phone: formData.phone,
-          password: formData.password,
           dob: formData.dateOfBirth,
           gender: formData.gender,
           education: formData.educationLevel,
           learningGoals: formData.learningGoals,
+          joinCode,
           consent,
-        }),
+        } : {
+          inviteSecret,
+        })
+      }
+
+      const res = await fetch('/api/auth/signup', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
       })
       const data = await res.json()
       if (!res.ok || !data.ok) {
@@ -68,8 +86,7 @@ export default function Signup() {
         setIsLoading(false)
         return
       }
-      // Fresh session for the newly created student — never inherit whatever
-      // session_id was sitting in this browser beforehand.
+      
       resetSession()
       router.push('/')
       router.refresh()
@@ -92,26 +109,90 @@ export default function Signup() {
           </button>
           <div>
             <h1 className="text-3xl font-black text-white">
-              Join the Learning Quest
+              Create an Account
             </h1>
             <p className="text-slate-400 text-sm">
-              Create your account to start earning points
+              {role === 'student' ? 'Join your course and start earning points' : 'Manage your courses and content'}
             </p>
           </div>
         </div>
 
         {/* Form */}
-        <form onSubmit={handleSubmit} className="space-y-6">
+        <form onSubmit={handleSubmit}>
+          <fieldset disabled={isLoading} className="space-y-6">
+          
+          {/* Role Toggle */}
+          <div className="flex p-1 bg-slate-800/50 rounded-xl mb-6 border border-slate-700/50">
+            <button
+              type="button"
+              onClick={() => setRole('student')}
+              className={`flex-1 py-2.5 text-sm font-semibold rounded-lg transition-all duration-200 ${
+                role === 'student'
+                  ? 'bg-emerald-500 text-white shadow-lg'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Student
+            </button>
+            <button
+              type="button"
+              onClick={() => setRole('instructor')}
+              className={`flex-1 py-2.5 text-sm font-semibold rounded-lg transition-all duration-200 ${
+                role === 'instructor'
+                  ? 'bg-emerald-500 text-white shadow-lg'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Instructor
+            </button>
+          </div>
+
           {/* Error */}
           {error && (
-            <div className="rounded-xl bg-red-500/10 border border-red-500/40 px-4 py-3 text-sm text-red-300">
+            <div className="rounded-xl bg-red-500/10 border border-red-500/40 px-4 py-3 text-sm text-red-300 animate-in fade-in slide-in-from-top-2">
               {error}
+            </div>
+          )}
+
+          {/* Code Row */}
+          {role === 'student' ? (
+            <div>
+              <label className="block text-sm font-semibold text-slate-300 mb-2">
+                Course Join Code
+              </label>
+              <div className="relative">
+                <Award className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
+                <input
+                  type="text"
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                  placeholder="e.g. XLRI-99X"
+                  className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300 uppercase"
+                  required
+                />
+              </div>
+            </div>
+          ) : (
+            <div>
+              <label className="block text-sm font-semibold text-slate-300 mb-2">
+                Professor Invite Secret
+              </label>
+              <div className="relative">
+                <KeyRound className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
+                <input
+                  type="password"
+                  value={inviteSecret}
+                  onChange={(e) => setInviteSecret(e.target.value)}
+                  placeholder="Enter administrator access code"
+                  className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
+                  required
+                />
+              </div>
             </div>
           )}
 
           {/* Name Row */}
           <div className="grid grid-cols-2 gap-4">
-            {/* First Name */}
             <div>
               <label className="block text-sm font-semibold text-slate-300 mb-2">
                 First Name
@@ -130,7 +211,6 @@ export default function Signup() {
               </div>
             </div>
 
-            {/* Last Name */}
             <div>
               <label className="block text-sm font-semibold text-slate-300 mb-2">
                 Last Name
@@ -169,108 +249,108 @@ export default function Signup() {
             </div>
           </div>
 
-          {/* Phone Row */}
-          <div className="grid grid-cols-2 gap-4">
-            {/* Phone Number */}
-            <div>
-              <label className="block text-sm font-semibold text-slate-300 mb-2">
-                Phone Number
-              </label>
-              <div className="relative">
-                <Phone className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
-                <input
-                  type="tel"
-                  name="phone"
-                  value={formData.phone}
+          {/* Student-Only Extended Profile */}
+          {role === 'student' && (
+            <>
+              {/* Phone Row */}
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-sm font-semibold text-slate-300 mb-2">
+                    Phone Number
+                  </label>
+                  <div className="relative">
+                    <Phone className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
+                    <input
+                      type="tel"
+                      name="phone"
+                      value={formData.phone}
+                      onChange={handleChange}
+                      placeholder="+1 (555) 000-0000"
+                      className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-semibold text-slate-300 mb-2">
+                    Date of Birth
+                  </label>
+                  <div className="relative">
+                    <Calendar className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
+                    <input
+                      type="date"
+                      name="dateOfBirth"
+                      value={formData.dateOfBirth}
+                      onChange={handleChange}
+                      className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
+                      required
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Gender Row */}
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-sm font-semibold text-slate-300 mb-2">
+                    Gender
+                  </label>
+                  <select
+                    name="gender"
+                    value={formData.gender}
+                    onChange={handleChange}
+                    className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl px-4 py-3 text-white focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
+                    required
+                  >
+                    <option value="">Select gender</option>
+                    <option value="male">Male</option>
+                    <option value="female">Female</option>
+                    <option value="non-binary">Non-binary</option>
+                    <option value="prefer-not-to-say">Prefer not to say</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-semibold text-slate-300 mb-2">
+                    Education Level
+                  </label>
+                  <select
+                    name="educationLevel"
+                    value={formData.educationLevel}
+                    onChange={handleChange}
+                    className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl px-4 py-3 text-white focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
+                    required
+                  >
+                    <option value="">Select level</option>
+                    <option value="high-school">High School</option>
+                    <option value="bachelor">Bachelor&apos;s</option>
+                    <option value="master">Master&apos;s</option>
+                    <option value="phd">PhD</option>
+                    <option value="professional">Professional</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Learning Goals */}
+              <div>
+                <label className="block text-sm font-semibold text-slate-300 mb-2">
+                  What are your learning goals?
+                </label>
+                <textarea
+                  name="learningGoals"
+                  value={formData.learningGoals}
                   onChange={handleChange}
-                  placeholder="+1 (555) 000-0000"
-                  className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
-                  required
+                  placeholder="E.g., Improve my math skills, prepare for exams, learn new languages..."
+                  rows={3}
+                  className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl px-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300 resize-none"
                 />
               </div>
-            </div>
-
-            {/* Date of Birth */}
-            <div>
-              <label className="block text-sm font-semibold text-slate-300 mb-2">
-                Date of Birth
-              </label>
-              <div className="relative">
-                <Calendar className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
-                <input
-                  type="date"
-                  name="dateOfBirth"
-                  value={formData.dateOfBirth}
-                  onChange={handleChange}
-                  className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
-                  required
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Gender Row */}
-          <div className="grid grid-cols-2 gap-4">
-            {/* Gender */}
-            <div>
-              <label className="block text-sm font-semibold text-slate-300 mb-2">
-                Gender
-              </label>
-              <select
-                name="gender"
-                value={formData.gender}
-                onChange={handleChange}
-                className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl px-4 py-3 text-white focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
-                required
-              >
-                <option value="">Select gender</option>
-                <option value="male">Male</option>
-                <option value="female">Female</option>
-                <option value="non-binary">Non-binary</option>
-                <option value="prefer-not-to-say">Prefer not to say</option>
-              </select>
-            </div>
-
-            {/* Education Level */}
-            <div>
-              <label className="block text-sm font-semibold text-slate-300 mb-2">
-                Education Level
-              </label>
-              <select
-                name="educationLevel"
-                value={formData.educationLevel}
-                onChange={handleChange}
-                className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl px-4 py-3 text-white focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
-                required
-              >
-                <option value="">Select level</option>
-                <option value="high-school">High School</option>
-                <option value="bachelor">Bachelor&apos;s</option>
-                <option value="master">Master&apos;s</option>
-                <option value="phd">PhD</option>
-                <option value="professional">Professional</option>
-              </select>
-            </div>
-          </div>
-
-          {/* Learning Goals */}
-          <div>
-            <label className="block text-sm font-semibold text-slate-300 mb-2">
-              What are your learning goals?
-            </label>
-            <textarea
-              name="learningGoals"
-              value={formData.learningGoals}
-              onChange={handleChange}
-              placeholder="E.g., Improve my math skills, prepare for exams, learn new languages..."
-              rows={3}
-              className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl px-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300 resize-none"
-            />
-          </div>
+            </>
+          )}
 
           {/* Password Row */}
           <div className="grid grid-cols-2 gap-4">
-            {/* Password */}
             <div>
               <label className="block text-sm font-semibold text-slate-300 mb-2">
                 Password
@@ -289,7 +369,6 @@ export default function Signup() {
               </div>
             </div>
 
-            {/* Confirm Password */}
             <div>
               <label className="block text-sm font-semibold text-slate-300 mb-2">
                 Confirm Password
@@ -312,44 +391,48 @@ export default function Signup() {
             </div>
           </div>
 
-          {/* Terms Checkbox */}
-          <label className="flex items-start gap-3 cursor-pointer">
-            <input
-              type="checkbox"
-              className="w-5 h-5 rounded accent-emerald-500 mt-0.5"
-              required
-            />
-            <span className="text-slate-400 text-sm leading-relaxed">
-              I agree to the{' '}
-              <a href="#" className="text-emerald-400 hover:text-emerald-300 transition-colors">
-                Terms of Service
-              </a>
-              {' '}and{' '}
-              <a href="#" className="text-emerald-400 hover:text-emerald-300 transition-colors">
-                Privacy Policy
-              </a>
-            </span>
-          </label>
+          <div className="space-y-4">
+            {/* Terms Checkbox */}
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input
+                type="checkbox"
+                className="w-5 h-5 rounded accent-emerald-500 mt-0.5"
+                required
+              />
+              <span className="text-slate-400 text-sm leading-relaxed">
+                I agree to the{' '}
+                <a href="#" className="text-emerald-400 hover:text-emerald-300 transition-colors">
+                  Terms of Service
+                </a>
+                {' '}and{' '}
+                <a href="#" className="text-emerald-400 hover:text-emerald-300 transition-colors">
+                  Privacy Policy
+                </a>
+              </span>
+            </label>
 
-          {/* Research Consent Checkbox */}
-          <label className="flex items-start gap-3 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={consent}
-              onChange={(e) => setConsent(e.target.checked)}
-              className="w-5 h-5 rounded accent-emerald-500 mt-0.5"
-              required
-            />
-            <span className="text-slate-400 text-sm leading-relaxed">
-              I agree that my gameplay data may be used in anonymized research.
-            </span>
-          </label>
+            {/* Research Consent Checkbox (Student Only) */}
+            {role === 'student' && (
+              <label className="flex items-start gap-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={consent}
+                  onChange={(e) => setConsent(e.target.checked)}
+                  className="w-5 h-5 rounded accent-emerald-500 mt-0.5"
+                  required
+                />
+                <span className="text-slate-400 text-sm leading-relaxed">
+                  I agree that my gameplay data may be used in anonymized research.
+                </span>
+              </label>
+            )}
+          </div>
 
           {/* Sign Up Button */}
           <button
             type="submit"
             disabled={isLoading}
-            className="w-full group relative overflow-hidden rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 p-1 shadow-lg hover:shadow-xl transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="w-full group relative overflow-hidden rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 p-1 shadow-lg hover:shadow-xl transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed mt-4"
           >
             <div className="relative bg-gradient-to-r from-emerald-500 to-emerald-600 group-hover:from-emerald-500 group-hover:to-emerald-600 rounded-[10px] px-6 py-3 flex items-center justify-center gap-2 transition-all duration-300">
               <span className="font-bold text-white">
@@ -358,6 +441,7 @@ export default function Signup() {
               {!isLoading && <ArrowRight className="w-4 h-4" />}
             </div>
           </button>
+          </fieldset>
         </form>
 
         {/* Sign In Link */}

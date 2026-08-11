@@ -827,3 +827,36 @@ create unique index if not exists events_crossword_check_anchor_ordinal_uidx
 -- migration's own file for the full writeup.
 alter table events
   add column if not exists checks_claimed int not null default 0;   -- board_served only, crossword: atomic check-budget claim counter
+
+-- db/022_add_instructors_and_courses.sql:
+-- Instructors: the users who upload content and review questions.
+create table if not exists instructors (
+  id             text primary key,
+  email          text not null,
+  password_hash  text not null,
+  name           text not null,
+  created_at     timestamptz default now()
+);
+
+create unique index if not exists instructors_email_lower_idx on instructors (lower(email));
+
+-- Courses: cohorts students join via a shared join_code.
+create table if not exists courses (
+  id             bigserial primary key,
+  instructor_id  text not null references instructors(id),
+  name           text not null,
+  join_code      text not null,
+  created_at     timestamptz default now()
+);
+
+create unique index if not exists courses_join_code_lower_idx on courses (lower(join_code));
+
+-- Enrollments: maps students to courses and assigns experimental lever.
+create table if not exists course_enrollments (
+  student_id       text not null references students(id),
+  course_id        bigint not null references courses(id),
+  experimental_arm text not null check (experimental_arm in ('time', 'adaptive', 'none')),
+  enrolled_at      timestamptz default now(),
+  
+  primary key (student_id, course_id)
+);
