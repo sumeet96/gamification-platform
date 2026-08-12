@@ -12,6 +12,8 @@ import { GAME_REGISTRY, type GameEntry } from '@/lib/games/registry'
 // (which lives in app/api/*/route.ts, out of scope for this change).
 import { GET as getStats } from '@/app/api/stats/route'
 import { GET as getMe } from '@/app/api/auth/me/route'
+import { getSql } from '@/lib/db/client'
+import { BookOpen } from 'lucide-react'
 
 interface StatsOk {
   ok: true
@@ -136,6 +138,28 @@ export default async function DashboardPage() {
   // was kept, and the gap between them is what negative marking actually cost.
   const gap = stats.gross - stats.net
 
+  // Fetch the enrolled course
+  const sql = getSql()
+  let courseName = 'Your Course'
+  let courseCode = ''
+  if (sql && meData.ok) {
+    try {
+      const enrollRes = await sql`
+        select c.name, c.join_code
+        from course_enrollments ce
+        join courses c on c.id = ce.course_id
+        where ce.student_id = ${meData.id}
+        limit 1
+      `
+      if (enrollRes.length > 0) {
+        courseName = enrollRes[0].name
+        courseCode = enrollRes[0].join_code
+      }
+    } catch (e) {
+      // Ignore if DB fails
+    }
+  }
+
   // byGame may contain a 'unknown' bucket for events logged before game_type existed
   // (see app/api/stats/route.ts). It never matches a GAME_REGISTRY id, so the loop
   // below simply never gives it a tile — its rows are still counted in the lifetime
@@ -147,12 +171,20 @@ export default async function DashboardPage() {
     <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
       <div className="mx-auto max-w-5xl">
         <div className="mb-8">
-          <div className="flex justify-end mb-4">
+          <div className="flex justify-between items-center mb-4">
+            {courseCode ? (
+              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-sm font-semibold">
+                <BookOpen className="w-4 h-4" />
+                {courseName} <span className="opacity-60">({courseCode})</span>
+              </div>
+            ) : <div />}
             <LogoutButton />
           </div>
           <div className="text-center">
             <h1 className="text-4xl font-black text-white mb-2">
-              Welcome back{name ? `, ${name}` : ''}!
+              {stats.rounds_played === 0 
+                ? `Welcome${name ? `, ${name}` : ''}!` 
+                : `Welcome back${name ? `, ${name}` : ''}!`}
             </h1>
             <p className="text-slate-400 text-lg">
               {stats.rounds_played === 0

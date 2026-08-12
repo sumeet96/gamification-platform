@@ -1,0 +1,100 @@
+'use server'
+
+import { s3Client } from '@/lib/storage/s3'
+import { PutObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3'
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
+import { getSql } from '@/lib/db/client'
+import { getCurrentInstructor } from '@/lib/auth/current-instructor'
+import { randomBytes } from 'crypto'
+import { revalidatePath } from 'next/cache'
+
+export async function createUploadSession(courseId: number, courseJoinCode: string, filename: string, title: string) {
+  const instructor = await getCurrentInstructor()
+  if (!instructor) throw new Error('Unauthorized')
+
+  const sql = getSql()
+  if (!sql) throw new Error('DB not configured')
+
+  // SEC FIX 1: Verify the instructor actually owns this course
+  const [course] = await sql`select id from courses where id = ${courseId} and instructor_id = ${instructor.id}`
+  if (!course) throw new Error('Forbidden: You do not own this course.')
+
+  // Generate a unique ID for this source
+  const sourceId = 'src_' + randomBytes(8).toString('hex')
+  const bucketName = 'lectures'
+  
+  // SEC FIX 2: Sanitize join code to prevent S3 path traversal attacks
+  const safeJoinCode = courseJoinCode.replace(/[^a-zA-Z0-9_-]/g, '')
+  const objectKey = `${safeJoinCode}/${sourceId}.pdf`
+
+  // 1. Record the intent to upload in the DB
+  await sql`
+    insert into sources (id, subject, title, filename, uploaded_by, status)
+    values (${sourceId}, ${safeJoinCode}, ${title}, ${filename}, ${instructor.id}, 'pending')
+  `
+
+  // 2. Generate the S3 Pre-signed URL
+  const command = new PutObjectCommand({
+    Bucket: bucketName,
+    Key: objectKey,
+    ContentType: 'application/pdf',
+  })
+
+  // URL valid for 5 minutes
+  const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: 300 })
+
+  return { sourceId, uploadUrl, objectKey }
+}
+
+export async function confirmUpload(sourceId: string, courseId: number) {
+  const instructor = await getCurrentInstructor()
+  if (!instructor) throw new Error('Unauthorized')
+
+  const sql = getSql()
+  if (!sql) throw new Error('DB not configured')
+
+  // SEC FIX 1: Verify the instructor actually owns this course
+  const [course] = await sql`select id, join_code from courses where id = ${courseId} and instructor_id = ${instructor.id}`
+  if (!course) throw new Error('Forbidden')
+  
+  const safeJoinCode = course.join_code.replace(/[^a-zA-Z0-9_-]/g, '')
+  const objectKey = `${safeJoinCode}/${sourceId}.pdf`
+
+  // SEC FIX 3: Don't blindly trust the client. Verify the file actually exists in S3.
+  try {
+    await s3Client.send(new HeadObjectCommand({ Bucket: 'lectures', Key: objectKey }))
+  } catch (e) {
+    throw new Error('Verification failed: File not found in storage bucket.')
+  }
+
+  // SEC FIX 4: Strict state transition checking
+  await sql`
+    update sources 
+    set status = 'processing' 
+    where id = ${sourceId} 
+      and uploaded_by = ${instructor.id}
+      and status = 'pending'
+  `
+
+  // 4. Trigger the AI Pipeline (Neon Compute Function)
+  // We use fetch in a fire-and-forget way, but Next.js server actions wait for fetches unless wrapped in waitUntil or without awaiting.
+  // We will await the initial trigger which returns 200 immediately.
+  const fnUrl = process.env.CONTENTPROCESSOR_URL || 'http://localhost:4000/process'
+  try {
+    await fetch(fnUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${process.env.SESSION_SECRET}`
+      },
+      body: JSON.stringify({ sourceId })
+    })
+  } catch(e) {
+    console.error('Failed to trigger AI pipeline', e)
+    // We do not throw here, so the user sees the upload as successful. 
+    // They will just see it stuck in processing if it failed.
+  }
+
+  revalidatePath(`/instructor/courses/${courseId}`)
+  return { success: true }
+}
