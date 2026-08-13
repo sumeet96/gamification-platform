@@ -1363,3 +1363,14 @@ integrity check found no inversions, so nothing from that attempt actually lande
 did leave test rows and a throwaway account in the production Neon database, which must be filtered
 before pilot data collection begins.
 (rewritten this session) and `DECISIONS.md`'s crossword entries.
+
+## 25. Instructor UI Review Tabs and 2-Stage Content Generation Pipeline (12 Aug 2026)
+
+**The arc:** The instructor review UI was a flat list mixing Multiple Choice Questions and Terms & Definitions, causing a confusing review experience. This was resolved by creating strict filtering tabs ('Multiple Choice' and 'Terms & Definitions') inside `review-queue.tsx`. Bulk approvals and rejections correctly scope to the currently active tab. An O(N*M) array lookup inside the UI render was also fixed down to O(N) using Sets, and strict race-condition guards (`disabled` props) were added to prevent interactive UI toggles during pending side-effects.
+
+**2-Stage Content Extraction:** The background Neon Serverless Function (`neon-functions/content-processor.ts`) previously only generated MCQs. It was refactored to replicate the 2-stage generation approach found in `scripts/generate-terms.mjs`. It now:
+1. Calls Gemini to construct a conceptual glossary from the lecture PDF, strictly bypassing dates/data points.
+2. Calls Gemini again with this glossary to generate four-game study fields (`clue`, `example_sentence`, `distractors`, etc.).
+Both MCQs and Term Definitions are correctly saved to the Neon database under `content_items` through a newly fortified single Postgres client transaction, preventing orphaned or partial writes that could corrupt the db if a network call blipped.
+
+**Checkpoint:** This marks the completion of the 2-stage generation pipeline integration and the tabbed review UI. All code is committed and pushed.

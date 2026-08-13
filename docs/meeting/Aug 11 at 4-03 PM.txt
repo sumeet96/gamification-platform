@@ -1,0 +1,221 @@
+[Speaker 1]
+This is exactly what I was saying. So, the thing
+
+[Speaker 2]
+Is, uh, I managed it such that it looks better good on phone screen as well. Otherwise, what will happen they'll have to do scrolling again and again?
+
+[Speaker 1]
+Option. Yeah.
+
+[Speaker 1]
+Top left left left. Yeah,
+
+[Speaker 2]
+So this still need scrolling, but this is much better than. Looking for this one?
+
+[Speaker 1]
+It looks good. Um, this is also.
+
+[Speaker 1]
+The working directory that I'm working on it directly.
+
+[Speaker 2]
+Picks about whatever I place. Whatever lecture I place there, it sends it to AI models, maybe Gemini or Gemini rate limits hit quite fast this time. So I was using this openai Chief models so. Uh, it will generate questions, and it will, uh. Create the questions according to what?
+
+[Speaker 2]
+Question what type of quiz we and we want to insert it into right now? What it is doing is if it is creating questions. It is creating a complete Bank of it, and then later tagging it, or even we can guide. If there are changes to? Uh, what type of questions fits where we can do that?
+
+[Speaker 2]
+That is something I still have to make because. There is no dashboard or I would say there is no. That I can edit right now. Directly, rather than not going through the code exactly.
+
+[Speaker 3]
+So, okay, uh, so can, can we? We have a account based system that you have to add, but would you be able to do it basically, uh? Whenever a student.
+
+[Speaker 1]
+But two types of account will be there instructor or student. Yeah, right? Or whenever a student joins, they have to map to a an instructor, so they start an account has to be graded first,
+
+[Speaker 3]
+And then
+
+[Speaker 1]
+Whenever a student joins, they have to give, like us, maybe a structure code or something they have to put in on a course code, right? And whenever they put in their course course, and then at the back end. What for that course, whatever files are added only from that, it will become right, right, that can be done.
+
+[Speaker 1]
+Yeah, hmm.
+
+[Speaker 3]
+Just give me a second. I had a thought about it as well, uh. Huh? So, I was not restricting.
+
+[Speaker 2]
+The domain. Okay, so
+
+[Speaker 3]
+Yeah, this is similar to what I was thinking. So, one is instructor side. One is student side, right? Okay. So, ideally, instructor instructor should have courses also right and the student whenever they sign up. They have to write a structure ID and course ID, yeah, okay. And then they join through that course.
+
+[Speaker 3]
+That is, try to stop okay and.
+
+[Speaker 1]
+They should be able to join more than one courses and more than one instructor, right, right? But Steve. To what level you can Implement for now? See what testing we are going to anyway. Take one course only at Max one or two, maybe?
+
+[Speaker 2]
+Huh? So, uh, about that. So, uh, you said that you could utilize this in your the? Of course, you will be taken next month.
+
+[Speaker 3]
+Yeah, gamification. The course not next month, September, next month. So, uh?
+
+[Speaker 2]
+Like, I think the enroll how many students are enrolled and everything? Is that?
+
+[Speaker 3]
+Do you have it available?
+
+[Speaker 1]
+120 students,
+
+[Speaker 3]
+120 students, right. 108,
+
+[Speaker 1]
+Sorry, this one is 108 or 110, 110, okay. 110, yes, it's. It's a good number of directions. 110, okay, my estimation is correct actually.
+
+[Speaker 4]
+Uh, okay, so?
+
+[Speaker 3]
+Hmm,
+
+[Speaker 2]
+Here I was asking, uh, so students
+
+[Speaker 1]
+Let me give you my Gemini key. For that,
+
+[Speaker 3]
+Okay, I have
+
+[Speaker 1]
+That Google Gemini Pro, Wala 20, 000 per year package. Okay,
+
+[Speaker 3]
+I don't
+
+[Speaker 1]
+Use Gemini at all. I have clawed Gemini and chargbt all three. Okay, I use chargpt. You will never find it. Um, it's always manure. Yeah, charging Beauty. Also, I use for secondary things Gemini primarily utilized for the. For, for that, I'll Google notebook LM, yeah, and mostly for that, that 5 TB of space.
+
+[Speaker 1]
+Otherwise, I don't utilize it a lot, right? So does this give us the coding agent?
+
+[Speaker 5]
+Or something like that, because what gave us no, no, so
+
+[Speaker 1]
+You can put in my key, which will give us the key, and you can put in my code, not this one. I have the, uh, this is, this is.
+
+[Speaker 1]
+Go to annual envel, voila! Go to enroll packages.
+
+[Speaker 1]
+I have three more plants.
+
+[Speaker 3]
+Me too, me too 20 000 per month.
+
+[Speaker 1]
+But I need to clean it up. Okay, okay.
+
+[Speaker 1]
+It will get exhausted because a.
+
+[Speaker 3]
+But uh, I have that for one year I have purchased in March, I think. Okay, okay.
+
+[Speaker 2]
+Because of college using college ID.
+
+[Speaker 1]
+Hardly three days out of seven.
+
+[Speaker 1]
+Uh, instructor side.
+
+[Speaker 2]
+Because the thing is, uh?
+
+[Speaker 2]
+And then it gives me the whole questions or questions.
+
+[Speaker 1]
+The egg second. Okay, uh?
+
+[Speaker 3]
+We have just kept it as. Timer or like? Time.
+
+[Speaker 2]
+Which is fine?
+
+[Speaker 3]
+Uh, so how would that work as?
+
+[Speaker 2]
+Like test group. Uh, I was still wondering about that. Uh, how would we distribute?
+
+[Speaker 1]
+Uh, performance performance is.
+
+[Speaker 1]
+Proposal this type.
+
+[Speaker 2]
+Okay, another thing was obvious.
+
+[Speaker 2]
+Whatever. Ah, to conduct the experiment population.
+
+[Speaker 1]
+Okay, perfect.
+
+[Speaker 2]
+Okay, I think that was all of my questions, even I was finding it slightly difficult to look at. And make changes. Otherwise, your games are made just some.
+
+[Speaker 3]
+Just refine refinement
+
+[Speaker 2]
+Is also there. The questions are not that great, and I am still not sure. And that's why, yeah, okay, so? Teacher dashboard or like Professor dashboard? Is something that I, I suppose, would be helpful in. Approving or rejecting questions, because many of times what happens is when I have given it a slide.
+
+[Speaker 2]
+It picks up the slide with an image or a chart, and it will just throw the head heading of the chart and ask, what is it so that kind of questions will not float? And that is something.
+
+[Speaker 2]
+Yeah, what you're saying? Let me just.
+
+[Speaker 2]
+How much does industry matter really?
+
+[Speaker 2]
+So, what it will do? How much does a industry matter really question mark and it will just ask? Options like macrahan and Porter, that's all. Or any of the words which? Like, are very close to this particular slide, and that becomes an issue because it does not make sense.
+
+[Speaker 2]
+The question usually does not make sense.
+
+[Speaker 2]
+Uh, instructor, make review.
+
+[Speaker 1]
+Right, right? Right? That would be helpful.
+
+[Speaker 3]
+Okay, how?
+
+[Speaker 2]
+Yeah, you help me crossword completely or words. The work has been good in terms of the terms it picks, because this is all I think digital transformation course work here.
+
+[Speaker 1]
+Or then we can. Okay, the word has to be done. Yeah.
+
+[Speaker 2]
+Okay, well, you can, whatever improvements are there. And if you can host it, that will be good. I'll host it first thing once it comes back. Yeah. All right. So that will be all. I don't think so. There is much, yeah, yeah, that's fine. I think this is fine.
+
+[Speaker 2]
+We can meet then next time whenever you, yeah, them. Just let me, yeah, next one. Yeah.
