@@ -80,12 +80,15 @@ export async function confirmUpload(sourceId: string, courseId: number) {
   // We use fetch in a fire-and-forget way, but Next.js server actions wait for fetches unless wrapped in waitUntil or without awaiting.
   // We will await the initial trigger which returns 200 immediately.
   const fnUrl = process.env.CONTENTPROCESSOR_URL || 'http://localhost:4000/process'
+  // Deliberately NOT SESSION_SECRET. That is the cookie-signing key; sending it to
+  // another service on every upload put session forgery one leaked log line away.
+  // This token is the pipeline's own credential and rotates independently.
   try {
     await fetch(fnUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${process.env.SESSION_SECRET}`
+        'Authorization': `Bearer ${process.env.CONTENTPROCESSOR_TOKEN || ''}`
       },
       body: JSON.stringify({ sourceId })
     })

@@ -84,6 +84,11 @@ spike-data/
 !/neon.ts
 !/apply-migration.ts
 
+# Vercel CLI link state. .vercel/project.json carries the project and org ids for
+# this machine's link; it is local state, not shared config, and re-created by
+# `vercel link`.
+.vercel/
+
 # Playwright CLI working files. Snapshots accumulate one YAML per page visit, and the
 # browser profile is machine-local -- neither belongs in the repo. The CLI itself is a
 # global npm install (@playwright/cli), not a project dependency.

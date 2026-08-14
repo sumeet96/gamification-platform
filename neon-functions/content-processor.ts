@@ -26,8 +26,16 @@ const fileManager = new GoogleAIFileManager(process.env.GEMINI_API_KEY!)
 const app = new Hono()
 
 app.post('/process', async (c) => {
+  // This used to compare against SESSION_SECRET -- the same secret that signs
+  // student session cookies. That meant the cookie-signing key was transmitted to
+  // this service on every upload, so anything that logged a request header here
+  // leaked the ability to forge any student's or instructor's session. It also
+  // welded two rotation schedules together: changing the pipeline's credential
+  // logged out every student, and vice versa.
+  const expected = process.env.CONTENTPROCESSOR_TOKEN || ''
   const auth = c.req.header('authorization')
-  if (auth !== `Bearer ${process.env.SESSION_SECRET}`) {
+  // Fail closed when unconfigured, rather than accepting `Bearer `.
+  if (expected.length === 0 || auth !== `Bearer ${expected}`) {
     return c.json({ error: 'Unauthorized' }, 401)
   }
 
