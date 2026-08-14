@@ -2,6 +2,9 @@ import { getSql } from '@/lib/db/client'
 import { getGame } from '@/lib/games/registry'
 import { findSeedAnswer } from '@/lib/game/questions.server'
 import { attributeStudent, insertAnswerAtomic, findCommittedAnswer } from '@/lib/game/answer-commit'
+import { getCurrentStudentArm } from '@/lib/auth/current-student'
+import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
+import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
 
 // POST /api/answer -- the scoring route (package Q1). This is the ONLY place a
 // `question_answered` event gets written; app/api/events/route.ts refuses that
@@ -68,10 +71,22 @@ export async function POST(req: Request) {
   // see that file's header. Same log line, same downgrade-to-null rule as
   // before this refactor.
   const clientStudentId = typeof body.client_student_id === 'string' ? body.client_student_id : null
-  const { studentIdForInsert } = await attributeStudent(clientStudentId, 'answer', {
+  const { student, studentIdForInsert } = await attributeStudent(clientStudentId, 'answer', {
     session_id: sessionId,
     item_id: itemId,
   })
+
+  // HIGH 1 fix (14 Aug 2026, second independent adversarial review of the
+  // experimental-arm package): `lever`/`time_limit` written below are now
+  // ALWAYS this route's own view of the student's actual assigned arm,
+  // never anything the client claims -- see lib/game/round-lever.ts's
+  // header for the exploit this closes (a devtools-tampered sessionStorage
+  // GameConfig could set config.lever='time' and an inflated
+  // config.timeDose and have both logged as truth). body.lever/body.time_limit
+  // are never read.
+  const arm = await getCurrentStudentArm()
+  const serverLever = resolveArmLever(arm)
+  const serverTimeDose = resolveArmTimeDose(arm)
 
   // The answer key, looked up server-side only -- never trusted from the client.
   let answerIndex: number | null = null
@@ -134,6 +149,18 @@ export async function POST(req: Request) {
     // now, db/004). That makes it free, additive-only real estate to carry a
     // fallback marker without a migration: 'seed-fallback' only ever appears
     // on rows scored off the seed bank, never on a real content_items row.
+    // Reconstructed from this (student, session, round)'s own prior
+    // question_answered rows -- see lib/game/round-lever.ts's header. `null`
+    // whenever serverLever isn't 'time' (unassigned/no-session student),
+    // matching the pre-existing client logging convention.
+    const serverTimeLimit = await resolveRoundLeverTimeLimit(
+      serverLever,
+      serverTimeDose,
+      'item',
+      student ? { sql, studentId: student.id, sessionId, round, gameType: gameId, eventType: 'question_answered' } : null,
+      'answer'
+    )
+
     const insertAnswerEvent = (studentId: string | null) =>
       sql`
         insert into events
@@ -143,11 +170,11 @@ export async function POST(req: Request) {
         values
           (${sessionId}, ${studentId}, 'question_answered', ${gameId},
            ${typeof body.mode === 'string' ? body.mode : null},
-           ${typeof body.lever === 'string' ? body.lever : null},
+           ${serverLever},
            ${round},
            ${usedSeedFallback ? 'seed-fallback' : null}, ${itemId}, ${selected},
            ${typeof body.difficulty_level === 'number' ? body.difficulty_level : null},
-           ${typeof body.time_limit === 'number' ? body.time_limit : null},
+           ${serverTimeLimit},
            ${typeof body.time_taken_ms === 'number' ? body.time_taken_ms : null},
            ${correct}, ${pointsDelta}, ${!correct}, ${netAfter})
         on conflict (session_id, round, content_item_id, student_id, boards_completed)

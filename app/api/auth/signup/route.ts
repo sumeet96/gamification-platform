@@ -4,6 +4,7 @@ import { getSql } from '@/lib/db/client'
 import { hashPassword } from '@/lib/auth/password'
 import { generateStudentId, generateInstructorId, signSession, sessionCookieOptions, SESSION_COOKIE } from '@/lib/auth/session'
 import { verifyInviteSecret } from '@/lib/auth/invite-secret'
+import { assignExperimentalArm } from '@/lib/game/experimental-arm.server'
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
@@ -58,8 +59,12 @@ export async function POST(req: Request) {
     const education = typeof body.education === 'string' && body.education ? body.education : null
     const learningGoals = typeof body.learningGoals === 'string' && body.learningGoals ? body.learningGoals : null
 
-    // Parked pending supervisor decision on experimental contrast (AGENTS.md)
-    const experimentalArm = 'none'
+    // Server-authoritative randomisation: each student is drawn into exactly one
+    // of the two live arms here, once, and it is written straight to their
+    // enrollment row below -- never chosen by the student, never re-drawn. The
+    // CHECK constraint accepting 'time-tight'/'time-generous' is a parallel
+    // migration; this insert assumes it has landed.
+    const experimentalArm = assignExperimentalArm()
 
     try {
       // Use CTE to atomically insert student and enrollment.

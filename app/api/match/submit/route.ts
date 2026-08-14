@@ -1,6 +1,8 @@
 import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArm } from '@/lib/auth/current-student'
+import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
+import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
 import { readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
 import { getGame } from '@/lib/games/registry'
 import { BOARD_SIZE, boardSucceeded, scoreBoard, type BoardPair } from '@/lib/games/match'
@@ -247,8 +249,6 @@ export async function POST(req: Request) {
     typeof body.boards_completed === 'number' && Number.isInteger(body.boards_completed)
       ? body.boards_completed
       : null
-  const timeLimit = typeof body.time_limit === 'number' ? body.time_limit : null
-
   // Same cross-tab mismatch guard as app/api/answer/route.ts FIX 6: never used
   // as the value written, only ever a signal to downgrade attribution to null.
   let studentIdForInsert: string | null = student.id
@@ -299,7 +299,30 @@ export async function POST(req: Request) {
   const scored = scoreBoard(pairs, submission, points)
 
   const mode = typeof body.mode === 'string' ? body.mode : null
-  const lever = typeof body.lever === 'string' ? body.lever : null
+
+  // Server-authoritative lever/time_limit, matching app/api/answer/route.ts and
+  // app/api/word/answer/route.ts. body.lever and body.time_limit are NEVER read
+  // -- a devtools-edited sessionStorage GameConfig could otherwise set
+  // lever='time' with an inflated timeDose and have both logged as the
+  // student's arm, which is exactly the client-asserted membership this
+  // project never trusts.
+  //
+  // 'board' profile, not 'item': match is board-grained, so the streak that
+  // shapes the window is the run of completed BOARDS, reconstructed from this
+  // round's prior board_complete rows. Passing 'item' here would silently log
+  // quiz-shaped windows (10s) against 90s boards.
+  const arm = await getCurrentStudentArm()
+  const lever = resolveArmLever(arm)
+  const serverTimeDose = resolveArmTimeDose(arm)
+  const timeLimit = await resolveRoundLeverTimeLimit(
+    lever,
+    serverTimeDose,
+    'board',
+    studentIdForInsert && sessionId
+      ? { sql, studentId: studentIdForInsert, sessionId, round, gameType: 'match', eventType: 'board_complete' }
+      : null,
+    'match/submit'
+  )
   // FIX 7: only log a difficulty_level when the board actually honoured one
   // (tokenPayload.difficultyHonored, decided server-side at issue time off
   // real calibration data) -- otherwise this would assert a difficulty the

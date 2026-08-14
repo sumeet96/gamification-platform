@@ -240,6 +240,59 @@ endpoints.**
 **No external test framework.** `npm test` runs `node --test tests/*.test.ts`. Do not add vitest or
 jest.
 
+## The experimental contrast (15 Aug 2026)
+
+**The between-arm contrast is a TIME DOSE, not timer-vs-no-timer.** Every student gets a countdown;
+the arms differ only in how much time. `time-tight` is exactly the pre-existing behaviour,
+`time-generous` is a clean **2× dilation** — base, minimum and step all scaled together, so both arms
+reach their floor after the same number of consecutive correct answers and the *only* difference is
+absolute time. Scaling base and minimum but not step was rejected: it would confound dose with the
+rate of tightening, and the paper could not then call this a single-factor manipulation.
+Item 10/5/2 → 20/10/4 s; board 90/45/15 → 180/90/30; grid 360/180/30 → 720/360/60.
+**Why not a no-timer control:** differential attrition. If the control arm is less engaging its
+students play less and drop out, so the arms end up differing in *who remained* — self-fulfilling and
+unfixable at analysis time. Both arms being timed keeps that risk symmetric.
+
+**Arm assignment is server-side, once, at signup, and lives on `course_enrollments`.** Drawn with
+`crypto.randomInt` (`lib/game/experimental-arm.server.ts`), written in the same CTE as the student
+row so it is both-or-neither, never re-drawn, and never influenced by anything in the request body.
+It is per-*enrollment*, not per-student, which is what "randomise at student level, within section"
+needs and lets one student carry different arms in different courses. `db/024` widens the CHECK.
+**Superseded:** students previously chose their own lever per round in client state, so there was no
+assignment at all and `experimental_arm` was a hardcoded `'none'` that nothing ever read.
+
+**An unassigned student plays inert and is logged as such.** A null arm — no enrollment, a legacy
+`'none'` row, or a lookup failure — resolves to `lever: 'none'`, which `resolveLever` already makes
+inert. They are never silently seated in a live arm, and never locked out of the app. This is what
+makes them cleanly excludable at analysis instead of quietly polluting the tight arm.
+
+**`lever` and `time_limit` in `events` are derived server-side, never read from the request body.**
+Two independent adversarial reviews found all three round-based routes trusting the client. Because
+`GameConfig` rehydrates from `sessionStorage` and `configBelongsTo` only checks `ownerGameId`, a
+devtools edit could claim `lever:'time'` with an inflated dose and have both logged as the student's
+arm. Arm membership is exactly the class of field this project never takes from a client — a
+spoofable arm makes the contrast unusable no matter how sound the randomisation is.
+`lib/game/round-lever.ts` reconstructs the round's streak by replaying that round's own `events`,
+failing open to the *slower* window so a lost lookup can never hand out time the student did not earn.
+
+**The adaptive-difficulty lever is removed from the UI but its engine code stays.** It had nothing to
+adapt on — `difficulty` is null across the live bank and `empirical_p` is zero — so it would have been
+inert as well as unassigned. `resolveLever`'s `'adaptive'` branch and `LeverSupport`'s `'both'` remain
+so a later term can run a genuine adaptive study once calibration exists. This does not reverse the
+"parked deliberately, not dead" ruling; it removes the student-facing affordance only.
+
+**Crossword's time bonus is arm-confounded, and that is accepted.** `timeBonusFor` pays the full
+bonus whenever elapsed is inside the window, so a generous student can earn ~19 more points per board
+for identical play. It cannot be fixed without removing the manipulation: crossword's clock counts up
+and never terminates, so the window's *only* effect is bonus decay — making the bonus dose-independent
+would drop crossword out of the contrast entirely, like Connections. **The analysis plan must state
+that raw crossword net is not comparable between arms**, and compare on timer-independent outcomes
+(accuracy, boards completed, persistence, return sessions).
+
+**Not yet approved by Prof. Singh.** This design was settled with the user, not the supervisor, and
+`docs/CURRENT_STATE.md` records the assignment question as his call. Nothing is deployed. The brief
+must reach him before any real student signs up, because assignment is one-shot and irreversible.
+
 **The first deployment is a demo, and an isolated Neon project is a hard prerequisite for real
 student data.** 14 Aug 2026. The deployment being stood up now is a prototype for demonstration; it
 will not see real students, so it runs against the existing development database rather than the

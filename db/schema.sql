@@ -857,7 +857,8 @@ create unique index if not exists courses_join_code_lower_idx on courses (lower(
 create table if not exists course_enrollments (
   student_id       text not null references students(id),
   course_id        bigint not null references courses(id),
-  experimental_arm text not null check (experimental_arm in ('time', 'adaptive', 'none')),
+  -- Widened to include 'time-tight' / 'time-generous' by db/024; see that file for why.
+  experimental_arm text not null check (experimental_arm in ('time', 'adaptive', 'none', 'time-tight', 'time-generous')),
   enrolled_at      timestamptz default now(),
   
   primary key (student_id, course_id)

@@ -3,6 +3,9 @@ import { getGame } from '@/lib/games/registry'
 import { matchesTerm } from '@/lib/games/match'
 import { isOfferedOption } from '@/lib/games/word'
 import { attributeStudent, insertAnswerAtomic, findCommittedAnswer } from '@/lib/game/answer-commit'
+import { getCurrentStudentArm } from '@/lib/auth/current-student'
+import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
+import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
 
 // POST /api/word/answer -- scores one choose-the-right-word item (package A3).
 // Mirrors app/api/answer/route.ts closely (both now share
@@ -125,9 +128,28 @@ export async function POST(req: Request) {
   const difficultyLevel = difficultyHonored ? requestedDifficultyLevel : null
 
   const mode = typeof body.mode === 'string' ? body.mode : null
-  const lever = typeof body.lever === 'string' ? body.lever : null
-  const timeLimit = typeof body.time_limit === 'number' ? body.time_limit : null
   const timeTakenMs = typeof body.time_taken_ms === 'number' ? body.time_taken_ms : null
+
+  // Server-authoritative lever/time_limit, matching app/api/answer/route.ts.
+  // body.lever and body.time_limit are NEVER read: GameConfig is rehydrated
+  // from sessionStorage (lib/game/game-context.tsx) and configBelongsTo only
+  // checks ownerGameId, so a devtools-edited config could set lever='time'
+  // with an inflated timeDose and have both logged as the student's arm.
+  // Membership is exactly the class of field this project never takes from a
+  // client. See lib/game/round-lever.ts for how the round's streak is
+  // reconstructed server-side.
+  const arm = await getCurrentStudentArm()
+  const lever = resolveArmLever(arm)
+  const serverTimeDose = resolveArmTimeDose(arm)
+  const timeLimit = await resolveRoundLeverTimeLimit(
+    lever,
+    serverTimeDose,
+    'item',
+    studentIdForInsert
+      ? { sql, studentId: studentIdForInsert, sessionId, round, gameType: 'choose-word', eventType: 'question_answered' }
+      : null,
+    'word/answer'
+  )
 
   // `submitted_text` (db/007) carries the student's actual answer -- the
   // misconception signal ("which wrong option did they choose"). `selected_option`

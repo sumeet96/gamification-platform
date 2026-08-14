@@ -1,6 +1,7 @@
 import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArm } from '@/lib/auth/current-student'
+import { resolveArmLever } from '@/lib/game/experimental-arm'
 import {
   readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS,
 } from '@/lib/auth/board-token'
@@ -817,12 +818,29 @@ export async function POST(req: Request) {
   // game_type, so no new index is needed here either, per the plan this
   // route was built against.
   //
-  // `lever` is written 'time' here, not 'none' -- unlike check_spent below,
-  // this row is where crossword's time lever is ACTUALLY resolved and
-  // applied (see the route header). `time_limit` carries the resolved
-  // window (seconds); `server_time_taken_ms` (db/015) carries the
-  // server-authoritative elapsed this board was actually scored against;
-  // `time_taken_ms` keeps carrying the client's own clock, unmodified.
+  // `lever` is resolved from the student's server-authoritative ARM, not
+  // hardcoded (14 Aug 2026, second independent adversarial review). It used to
+  // be the literal 'time', which meant a student with no arm -- every account
+  // predating randomisation carries experimental_arm='none' -- logged
+  // lever:'time' here while the SAME student's quiz/word/match rows logged
+  // lever:'none'. One student, contradictory rows, and an analyst joining
+  // events to course_enrollments could not reconcile them. Unlike check_spent
+  // below (which writes 'none' because that row never touches the lever at
+  // all), this row is where crossword's time lever is actually applied, so it
+  // must report what the student was actually assigned.
+  //
+  // `time_limit` still carries the resolved window even when lever is 'none'.
+  // That is deliberate and NOT the contradiction above: for crossword the
+  // window is a bonus-DECAY reference, never a deadline (the grid counts up
+  // and cannot time out -- DECISIONS.md forbids a 'timeout' terminal_reason),
+  // so it is the value the board was actually scored against regardless of
+  // arm. Dropping it to null for unassigned students would stop their bonus
+  // decaying at all and hand them a scoring advantage.
+  //
+  // `server_time_taken_ms` (db/015) carries the server-authoritative elapsed
+  // this board was actually scored against; `time_taken_ms` keeps carrying the
+  // client's own clock, unmodified.
+  const boardCompleteLever = resolveArmLever(await getCurrentStudentArm())
   //
   // FIFTH FIX (9 Aug 2026, escalated review, HIGH finding): `question_id`
   // below is `anchor.nonce`, NOT `tokenPayload.nonce` -- this used to key
@@ -847,7 +865,7 @@ export async function POST(req: Request) {
          entries_not_attempted, time_limit, time_taken_ms, server_time_taken_ms, terminal_reason,
          is_correct, points_delta, negative_applied, net_after)
       values
-        (${sessionId}, ${studentId}, 'board_complete', 'crossword', ${null}, 'time', ${round}, ${anchor.nonce},
+        (${sessionId}, ${studentId}, 'board_complete', 'crossword', ${null}, ${boardCompleteLever}, ${round}, ${anchor.nonce},
          ${tokenPayload.boardId}, 'board', ${checksUsed}, ${grading.correct}, ${grading.wrong},
          ${grading.notAttempted}, ${timeLimitSeconds}, ${timeTakenMs}, ${serverElapsedMs}, ${terminalReason},
          ${scored.perfect}, ${scored.net}, ${grading.wrong > 0}, ${netAfter})

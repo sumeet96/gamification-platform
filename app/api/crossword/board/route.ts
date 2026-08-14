@@ -1,5 +1,6 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArm } from '@/lib/auth/current-student'
+import { resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS } from '@/lib/auth/board-token'
 import { selectCrosswordBoard, type EligibleCrosswordBoard } from '@/lib/games/crossword-board-select'
 import { resolveCrosswordTimeWindowSeconds } from '@/lib/games/crossword-lever'
@@ -223,7 +224,17 @@ export async function GET(req: Request) {
   // response returns, never a fresh, possibly-drifted re-resolution. A
   // resolution failure here (caught inside resolveCrosswordTimeWindowSeconds
   // itself) fails open to the base window, never blocks serving the board.
-  const timeLimitSeconds = await resolveCrosswordTimeWindowSeconds(sql, student.id, 'crossword/board')
+  //
+  // timeDose (Wave 2 gap-closure, 14 Aug 2026): crossword's lever itself
+  // stays forced to 'time' regardless of arm (registry.ts's own design,
+  // untouched here) but the DOSE within that lever must still reflect this
+  // student's server-authoritative arm, same as every other 'time'-lever
+  // game -- resolveArmTimeDose falls back to TIGHT_TIME_DOSE for a null arm
+  // (no enrollment, legacy 'none', or a lookup failure), never a live or
+  // generous dose the student never earned.
+  const arm = await getCurrentStudentArm()
+  const timeDose = resolveArmTimeDose(arm)
+  const timeLimitSeconds = await resolveCrosswordTimeWindowSeconds(sql, student.id, 'crossword/board', timeDose)
 
   // Two server-only marker/log rows, same split connections/board.ts uses:
   // board_token_issued for the security supersession check submit.ts relies

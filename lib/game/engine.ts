@@ -29,6 +29,15 @@ export interface GameConfig {
   // one chokepoint that checks this before a config is handed back to any
   // caller; a game must never read the raw persisted config directly.
   ownerGameId: string
+  // Time-lever dose multiplier (Wave 2): 'time-tight' students carry TIGHT_TIME_DOSE
+  // (or omit this field), 'time-generous' students carry GENEROUS_TIME_DOSE -- see
+  // that constant's comment. Optional and defaults to TIGHT_TIME_DOSE wherever
+  // absent, so every config literal written before dosing existed (every test
+  // fixture, every non-quiz game's own lever picker, CROSSWORD_LEVER_CONFIG)
+  // keeps its exact prior behaviour without being updated. Read only inside
+  // resolveLever's 'time' branch -- a game never reads this field itself, same
+  // rule as `lever` (see resolveLever's own comment).
+  timeDose?: number
 }
 
 /** The quiz's own ownerGameId. NOT the same as quizGameId(mode) (which
@@ -91,6 +100,21 @@ export const GRID_TIME_BASE = 360 // seconds, first grid in time mode (~6 min fo
 export const GRID_TIME_MIN = 180 // seconds, floor after repeated fast, successful grids
 export const GRID_TIME_STEP = 30 // seconds shaved per consecutive successful grid
 
+// Time-lever DOSE (Wave 2, experimental-arm follow-on, 14 Aug 2026): the
+// between-arm contrast for students on the time lever. 'time-tight'
+// (lib/game/experimental-arm.ts) is today's unscaled curve; 'time-generous'
+// is a clean 2x DILATION of it -- the same curve stretched, not a different
+// one. 2x is a deliberately chosen research parameter, not a magic number:
+// large enough that the two arms are visibly, self-report-ably different in
+// how much time pressure a student experiences, without being so large the
+// generous arm reads as effectively untimed. Applied as a multiplier inside
+// timeForStreak (the one chokepoint every 'time'-lever timeLimit passes
+// through) rather than as a second table of BASE/MIN/STEP constants, so
+// there is exactly one curve and no risk of the two arms drifting apart by
+// editing one table and forgetting the other.
+export const TIGHT_TIME_DOSE = 1 // 'time-tight' arm; also the default for every caller that predates dosing
+export const GENEROUS_TIME_DOSE = 2 // 'time-generous' arm -- see comment above
+
 export function roundLength(mode: Mode): number {
   return mode === 'rapid' ? 10 : 20
 }
@@ -147,15 +171,34 @@ export type TimingProfile = 'item' | 'board' | 'grid'
 
 /** Time allowed for the NEXT question (profile 'item'), NEXT board (profile
  *  'board'), or NEXT grid (profile 'grid'), given the current correct streak.
- *  Defaults to 'item' so every existing call site (the quiz) is unaffected. */
-export function timeForStreak(consecutiveCorrect: number, profile: TimingProfile = 'item'): number {
+ *  Defaults to 'item' so every existing call site (the quiz) is unaffected.
+ *
+ *  `dose` (Wave 2) scales BASE, MIN, and STEP together -- never just BASE --
+ *  so the generous curve is a clean dilation of the tight one: both arms
+ *  still hit their floor after the same number of consecutive correct
+ *  answers, and only the absolute seconds differ. Scaling BASE alone (or
+ *  BASE+MIN without STEP) would confound the dose with how fast the clock
+ *  tightens, which is exactly the construct-validity problem the 2x design
+ *  was chosen to avoid. Defaults to TIGHT_TIME_DOSE so every call site that
+ *  predates dosing is unaffected. */
+export function timeForStreak(
+  consecutiveCorrect: number,
+  profile: TimingProfile = 'item',
+  dose: number = TIGHT_TIME_DOSE
+): number {
   if (profile === 'board') {
-    return Math.max(BOARD_TIME_MIN, BOARD_TIME_BASE - BOARD_TIME_STEP * consecutiveCorrect)
+    return Math.max(
+      BOARD_TIME_MIN * dose,
+      BOARD_TIME_BASE * dose - BOARD_TIME_STEP * dose * consecutiveCorrect
+    )
   }
   if (profile === 'grid') {
-    return Math.max(GRID_TIME_MIN, GRID_TIME_BASE - GRID_TIME_STEP * consecutiveCorrect)
+    return Math.max(
+      GRID_TIME_MIN * dose,
+      GRID_TIME_BASE * dose - GRID_TIME_STEP * dose * consecutiveCorrect
+    )
   }
-  return Math.max(TIME_MIN, TIME_BASE - TIME_STEP * consecutiveCorrect)
+  return Math.max(TIME_MIN * dose, TIME_BASE * dose - TIME_STEP * dose * consecutiveCorrect)
 }
 
 /** The pinned time base for a profile -- what 'adaptive' and 'none' lever
@@ -221,7 +264,10 @@ export function resolveLever(
     case 'adaptive':
       return { difficulty: state.difficulty, timeLimit: pinnedTimeBase(profile) }
     case 'time':
-      return { difficulty: config.fixedDifficulty, timeLimit: timeForStreak(state.streak, profile) }
+      return {
+        difficulty: config.fixedDifficulty,
+        timeLimit: timeForStreak(state.streak, profile, config.timeDose ?? TIGHT_TIME_DOSE),
+      }
     case 'none':
       // Inert by construction: difficulty pins to fixedDifficulty (never
       // ranked or ramped) and timeLimit pins to the same base every other

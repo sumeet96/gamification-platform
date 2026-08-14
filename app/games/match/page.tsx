@@ -6,9 +6,10 @@ import {
   ChevronLeft, Check, X, Clock, Brain, Trophy, Zap, ArrowRight, Sparkles, Link2, Flame, AlertTriangle,
 } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
+import { useExperimentalArm } from '@/lib/game/use-experimental-arm'
 import {
   initialLeverState, resolveLever, advanceLeverState, type LeverState,
-  FIXED_DIFFICULTY, type GameConfig, type Lever, type Mode, type RoundSummary,
+  FIXED_DIFFICULTY, type GameConfig, type Mode, type RoundSummary,
 } from '@/lib/game/engine'
 import { boardSucceeded } from '@/lib/games/match'
 import { getGame, type BoardPoints } from '@/lib/games/registry'
@@ -84,7 +85,12 @@ export default function MatchGame() {
   const config = getConfig(MATCH_GAME_ID)
 
   const [phase, setPhase] = useState<Phase>('setup')
-  const [leverChoice, setLeverChoice] = useState<Lever>('adaptive')
+  // The lever is no longer a student choice -- it comes from the server-
+  // assigned experimental arm (lib/game/use-experimental-arm.ts), exactly
+  // like the quiz's app/game-setup/page.tsx. `armResolved` gates Start below
+  // so a student can never begin a round on the unassigned/inert fallback
+  // just because the arm fetch hadn't returned yet.
+  const { lever: armLever, timeDose: armTimeDose, resolved: armResolved } = useExperimentalArm()
   // FIX 6: was hardcoded to 'normal' in the submit body below -- the student
   // now picks, same as the quiz (which picks via which dashboard tile is
   // clicked; match has one tile, so it picks here instead).
@@ -207,7 +213,10 @@ export default function MatchGame() {
   }
 
   function startRound() {
-    const cfg: GameConfig = { mode: modeChoice, lever: leverChoice, fixedDifficulty: FIXED_DIFFICULTY, ownerGameId: MATCH_GAME_ID }
+    if (!armResolved) return
+    const cfg: GameConfig = {
+      mode: modeChoice, lever: armLever, fixedDifficulty: FIXED_DIFFICULTY, ownerGameId: MATCH_GAME_ID, timeDose: armTimeDose,
+    }
     setConfig(cfg)
     beginRound(cfg)
   }
@@ -492,7 +501,7 @@ export default function MatchGame() {
               </div>
             </div>
             <h1 className="text-4xl font-black text-white mb-2">Match the Following</h1>
-            <p className="text-slate-400">Pair each clue with its term. Choose your challenge lever, then start.</p>
+            <p className="text-slate-400">Pair each clue with its term. Pick your pace, then start.</p>
           </div>
 
           {boardError && (
@@ -530,33 +539,6 @@ export default function MatchGame() {
             </div>
           </div>
 
-          <div className="mb-10">
-            <h2 className="text-white font-black text-xl mb-4">Challenge Lever</h2>
-            <p className="text-slate-400 text-sm mb-6">The lever moves between boards, not between pairs.</p>
-            <div className="grid grid-cols-2 gap-4">
-              <button
-                onClick={() => setLeverChoice('adaptive')}
-                className={`relative rounded-2xl p-1 transition-all duration-300 ${leverChoice === 'adaptive' ? 'ring-2 ring-emerald-400 shadow-lg shadow-emerald-500/20' : 'border border-slate-700/50'}`}
-              >
-                <div className={`rounded-xl px-6 py-5 transition-all duration-300 ${leverChoice === 'adaptive' ? 'bg-gradient-to-br from-emerald-600/20 to-emerald-700/10' : 'bg-slate-800/50 hover:bg-slate-800/70'}`}>
-                  <Brain className={`w-8 h-8 mb-3 ${leverChoice === 'adaptive' ? 'text-emerald-400' : 'text-slate-500'}`} />
-                  <h3 className={`font-black text-sm ${leverChoice === 'adaptive' ? 'text-emerald-300' : 'text-slate-300'}`}>Adaptive Difficulty</h3>
-                  <p className={`text-xs mt-2 ${leverChoice === 'adaptive' ? 'text-emerald-200/70' : 'text-slate-500'}`}>Boards get harder as you win, easier when you slip</p>
-                </div>
-              </button>
-              <button
-                onClick={() => setLeverChoice('time')}
-                className={`relative rounded-2xl p-1 transition-all duration-300 ${leverChoice === 'time' ? 'ring-2 ring-orange-400 shadow-lg shadow-orange-500/20' : 'border border-slate-700/50'}`}
-              >
-                <div className={`rounded-xl px-6 py-5 transition-all duration-300 ${leverChoice === 'time' ? 'bg-gradient-to-br from-orange-600/20 to-orange-700/10' : 'bg-slate-800/50 hover:bg-slate-800/70'}`}>
-                  <Clock className={`w-8 h-8 mb-3 ${leverChoice === 'time' ? 'text-orange-400' : 'text-slate-500'}`} />
-                  <h3 className={`font-black text-sm ${leverChoice === 'time' ? 'text-orange-300' : 'text-slate-300'}`}>Time Pressure</h3>
-                  <p className={`text-xs mt-2 ${leverChoice === 'time' ? 'text-orange-200/70' : 'text-slate-500'}`}>The board clock tightens as you improve</p>
-                </div>
-              </button>
-            </div>
-          </div>
-
           <div className="mb-10 rounded-2xl bg-slate-800/50 border border-slate-700/50 p-6">
             <h2 className="text-white font-black text-lg mb-4">How Points Work</h2>
             <div className="space-y-3">
@@ -577,11 +559,12 @@ export default function MatchGame() {
 
           <button
             onClick={startRound}
-            className="w-full group relative overflow-hidden rounded-2xl bg-gradient-to-r from-violet-500 to-fuchsia-600 p-1 shadow-xl hover:shadow-2xl transition-all duration-300"
+            disabled={!armResolved}
+            className="w-full group relative overflow-hidden rounded-2xl bg-gradient-to-r from-violet-500 to-fuchsia-600 p-1 shadow-xl hover:shadow-2xl transition-all duration-300 disabled:opacity-60"
           >
             <div className="absolute inset-0 bg-gradient-to-r from-violet-400 to-fuchsia-500 opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
             <div className="relative bg-gradient-to-r from-violet-500 to-fuchsia-600 rounded-xl px-8 py-4">
-              <p className="font-black text-white text-center text-lg">Start Round</p>
+              <p className="font-black text-white text-center text-lg">{armResolved ? 'Start Round' : 'Loading…'}</p>
             </div>
           </button>
         </div>

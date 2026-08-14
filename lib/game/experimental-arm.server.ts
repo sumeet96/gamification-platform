@@ -1,0 +1,20 @@
+// SERVER-ONLY companion to lib/game/experimental-arm.ts. Holds the actual
+// randomisation -- do NOT import this file from a 'use client' component, or
+// from any module a client file imports transitively (node:crypto breaks the
+// client bundle; see lib/auth/current-student.ts's header for the same rule
+// applied to next/headers). Today its only importer is
+// app/api/auth/signup/route.ts.
+
+import { randomInt } from 'node:crypto'
+import { EXPERIMENTAL_ARMS, type ExperimentalArm } from './experimental-arm.ts'
+
+/** One coin flip per student, at signup, written to that student's
+ *  course_enrollments row and never re-drawn. This is a research
+ *  randomisation, not a UI coin-flip, so it uses crypto.randomInt (a CSPRNG)
+ *  rather than Math.random() -- exported as a pure, argument-free function so
+ *  it is unit-testable without spinning up a route handler (route handlers
+ *  pull in next/server and there is no resolver for that in this project's
+ *  plain node:test setup; see tests/experimental-arm.test.ts). */
+export function assignExperimentalArm(): ExperimentalArm {
+  return EXPERIMENTAL_ARMS[randomInt(EXPERIMENTAL_ARMS.length)]
+}

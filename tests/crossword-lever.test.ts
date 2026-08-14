@@ -9,7 +9,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { resolveCrosswordTimeWindowSeconds } from '../lib/games/crossword-lever.ts'
-import { GRID_TIME_BASE, GRID_TIME_STEP } from '../lib/game/engine.ts'
+import { GRID_TIME_BASE, GRID_TIME_STEP, GENEROUS_TIME_DOSE } from '../lib/game/engine.ts'
 
 /** Minimal stand-in for the Neon tagged-template sql function: records the
  *  interpolated values it was called with and returns whatever `rows` says.
@@ -77,4 +77,18 @@ test('resolveCrosswordTimeWindowSeconds: is scoped to the given studentId', asyn
   })
   await resolveCrosswordTimeWindowSeconds(sql, 's_specific', 'test')
   assert.equal(seenStudentId, 's_specific')
+})
+
+// Gap-closure package (14 Aug 2026): `timeDose` -- board/route.ts now fills
+// this in from the student's own arm (lib/game/experimental-arm.ts's
+// resolveArmTimeDose) instead of leaving crossword permanently on the tight,
+// unscaled curve. Omitting it (every call site above) must keep the exact
+// prior behaviour -- TIGHT_TIME_DOSE, a no-op multiplier -- and passing
+// GENEROUS_TIME_DOSE must dilate the base window by exactly that factor, the
+// same relationship tests/lever.test.ts asserts for every other 'time'-lever
+// game via timeForStreak.
+test('resolveCrosswordTimeWindowSeconds: a generous dose dilates the base window', async () => {
+  const sql = fakeSql([])
+  const window = await resolveCrosswordTimeWindowSeconds(sql, 's_1', 'test', GENEROUS_TIME_DOSE)
+  assert.equal(window, GRID_TIME_BASE * GENEROUS_TIME_DOSE)
 })

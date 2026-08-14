@@ -14,14 +14,18 @@ import {
   DIFFICULTY_MAX,
   START_DIFFICULTY,
   TIME_BASE,
+  TIME_MIN,
   BOARD_TIME_BASE,
   BOARD_TIME_MIN,
   BOARD_TIME_STEP,
   GRID_TIME_BASE,
   GRID_TIME_MIN,
   GRID_TIME_STEP,
+  TIGHT_TIME_DOSE,
+  GENEROUS_TIME_DOSE,
   configBelongsTo,
   type GameConfig,
+  type TimingProfile,
 } from '../lib/game/engine.ts'
 
 // 24 answers, mixed correct/wrong — long enough to exercise streak resets,
@@ -300,4 +304,88 @@ test('configBelongsTo: a config belonging to the calling game round-trips unchan
 
 test('configBelongsTo: no persisted config at all is null regardless of who asks', () => {
   assert.equal(configBelongsTo(null, 'quiz'), null)
+})
+
+// ---------------------------------------------------------------------------
+// Time-lever DOSE (Wave 2, 14 Aug 2026): the 'time-generous' arm must be a
+// clean 2x DILATION of 'time-tight' -- same curve, stretched, not a second
+// curve -- and every caller that predates dosing (every fixture above this
+// point, every non-quiz game) must keep behaving exactly as before.
+// ---------------------------------------------------------------------------
+
+const PROFILES: TimingProfile[] = ['item', 'board', 'grid']
+// Streak length long enough to walk each profile's curve well past its floor
+// (the tight 'item' curve floors at streak 3: TIME_BASE 10, TIME_STEP 2, TIME_MIN 5).
+const STREAKS = Array.from({ length: 12 }, (_, i) => i)
+
+test('time dose: generous timeLimit is exactly 2x tight timeLimit at every streak, every profile', () => {
+  const tightConfig: GameConfig = { mode: 'normal', lever: 'time', fixedDifficulty: 3, ownerGameId: 'test', timeDose: TIGHT_TIME_DOSE }
+  const generousConfig: GameConfig = { mode: 'normal', lever: 'time', fixedDifficulty: 3, ownerGameId: 'test', timeDose: GENEROUS_TIME_DOSE }
+  for (const profile of PROFILES) {
+    for (const streak of STREAKS) {
+      const tight = resolveLever(tightConfig, { difficulty: 3, streak }, profile).timeLimit
+      const generous = resolveLever(generousConfig, { difficulty: 3, streak }, profile).timeLimit
+      assert.equal(generous, tight * 2, `profile ${profile}, streak ${streak}: expected ${tight * 2}, got ${generous}`)
+    }
+  }
+})
+
+test('time dose: both arms hit their floor at the same streak length (clean dilation)', () => {
+  const tightConfig: GameConfig = { mode: 'normal', lever: 'time', fixedDifficulty: 3, ownerGameId: 'test', timeDose: TIGHT_TIME_DOSE }
+  const generousConfig: GameConfig = { mode: 'normal', lever: 'time', fixedDifficulty: 3, ownerGameId: 'test', timeDose: GENEROUS_TIME_DOSE }
+  for (const profile of PROFILES) {
+    // First streak at which the TIGHT curve reaches its floor.
+    let floorStreak = -1
+    for (const streak of STREAKS) {
+      const timeLimit = resolveLever(tightConfig, { difficulty: 3, streak }, profile).timeLimit
+      const floor = resolveLever(tightConfig, { difficulty: 3, streak: 1000 }, profile).timeLimit
+      if (timeLimit === floor) { floorStreak = streak; break }
+    }
+    assert.ok(floorStreak >= 0, `profile ${profile}: tight curve never reached its floor within test range`)
+    const tightAtFloor = resolveLever(tightConfig, { difficulty: 3, streak: floorStreak }, profile).timeLimit
+    const generousAtFloor = resolveLever(generousConfig, { difficulty: 3, streak: floorStreak }, profile).timeLimit
+    const generousOneBefore = resolveLever(generousConfig, { difficulty: 3, streak: floorStreak - 1 }, profile).timeLimit
+    // The generous curve must also have JUST reached its floor at this same
+    // streak length, not earlier and not later -- that's the property that
+    // makes 2x a dilation rather than an independently-tuned curve.
+    assert.equal(generousAtFloor, tightAtFloor * 2, `profile ${profile}: generous floor should be exactly 2x tight floor`)
+    if (floorStreak > 0) {
+      assert.notEqual(generousOneBefore, generousAtFloor, `profile ${profile}: generous curve reached its floor before streak ${floorStreak}, tight did not -- not a clean dilation`)
+    }
+  }
+})
+
+test('time dose: defaults to tight (1x) when timeDose is not supplied on the config', () => {
+  const withDose: GameConfig = { mode: 'normal', lever: 'time', fixedDifficulty: 3, ownerGameId: 'test', timeDose: TIGHT_TIME_DOSE }
+  const withoutDose: GameConfig = { mode: 'normal', lever: 'time', fixedDifficulty: 3, ownerGameId: 'test' }
+  for (const profile of PROFILES) {
+    for (const streak of STREAKS) {
+      const a = resolveLever(withDose, { difficulty: 3, streak }, profile).timeLimit
+      const b = resolveLever(withoutDose, { difficulty: 3, streak }, profile).timeLimit
+      assert.equal(b, a, `profile ${profile}, streak ${streak}: omitted timeDose must match explicit TIGHT_TIME_DOSE`)
+    }
+  }
+  // Also pins down the literal, unscaled item-profile sequence unchanged by this package.
+  assert.equal(resolveLever(withoutDose, { difficulty: 3, streak: 0 }, 'item').timeLimit, TIME_BASE)
+  assert.equal(resolveLever(withoutDose, { difficulty: 3, streak: 100 }, 'item').timeLimit, TIME_MIN)
+})
+
+test('time dose: the adaptive lever is unaffected by timeDose (pinned base ignores it)', () => {
+  const withDose: GameConfig = { mode: 'normal', lever: 'adaptive', fixedDifficulty: 3, ownerGameId: 'test', timeDose: GENEROUS_TIME_DOSE }
+  const withoutDose: GameConfig = { mode: 'normal', lever: 'adaptive', fixedDifficulty: 3, ownerGameId: 'test' }
+  for (const profile of PROFILES) {
+    const a = resolveLever(withDose, initialLeverState(withDose), profile).timeLimit
+    const b = resolveLever(withoutDose, initialLeverState(withoutDose), profile).timeLimit
+    assert.equal(a, b, `profile ${profile}: adaptive lever's pinned timeLimit must ignore timeDose entirely`)
+  }
+})
+
+test("time dose: the 'none' lever is unaffected by timeDose (pinned base ignores it)", () => {
+  const withDose: GameConfig = { mode: 'none', lever: 'none', fixedDifficulty: 3, ownerGameId: 'test', timeDose: GENEROUS_TIME_DOSE }
+  const withoutDose: GameConfig = { mode: 'none', lever: 'none', fixedDifficulty: 3, ownerGameId: 'test' }
+  for (const profile of PROFILES) {
+    const a = resolveLever(withDose, initialLeverState(withDose), profile).timeLimit
+    const b = resolveLever(withoutDose, initialLeverState(withoutDose), profile).timeLimit
+    assert.equal(a, b, `profile ${profile}: 'none' lever's pinned timeLimit must ignore timeDose entirely`)
+  }
 })
