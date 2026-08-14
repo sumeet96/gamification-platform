@@ -10,9 +10,31 @@ deployment. See `DECISIONS.md` for what still has to happen before real students
 Nothing has been deployed yet — steps 4 onward remain.
 
 `SESSION_SECRET`, `PROFESSOR_INVITE_SECRET` and `CONTENTPROCESSOR_TOKEN` were generated fresh with
-`crypto.randomBytes(32)` and piped straight into Vercel, so they exist nowhere in any transcript or
-local file. Retrieve them with `npx vercel env pull`. This also completed the `SESSION_SECRET`
+`crypto.randomBytes(32)` and piped straight into Vercel. This completed the `SESSION_SECRET`
 rotation described below.
+
+### ⚠ Vercel CLI 59 stores env vars as `Sensitive` by default — they cannot be read back
+
+`vercel env pull` returns **only** `VERCEL_OIDC_TOKEN`; every `Sensitive` variable is write-only and
+comes back absent. A value generated and piped in without being displayed is therefore **gone**.
+
+That is fine for `DATABASE_URL`, `GEMINI_API_KEY`, the `AWS_*` keys and `SESSION_SECRET` — each of
+those already exists elsewhere, or nothing outside the app ever needs to know it.
+
+It is **not** fine for the two a human has to use:
+
+- `PROFESSOR_INVITE_SECRET` — you must type it to sign up as an instructor
+- `CONTENTPROCESSOR_TOKEN` — must be set to the identical value on the Neon compute function
+
+Add those two with `--no-sensitive` so they remain readable:
+
+```
+npx vercel env add PROFESSOR_INVITE_SECRET production --force --no-sensitive --value "<value>" --yes
+npx vercel env add CONTENTPROCESSOR_TOKEN   production --force --no-sensitive --value "<value>" --yes
+```
+
+**Environment changes do not affect an existing deployment.** Redeploy with `npx vercel --prod --yes`
+after any change, or the running instance keeps the old values.
 
 ## 1. Log in (interactive — a human must run this) — DONE
 
