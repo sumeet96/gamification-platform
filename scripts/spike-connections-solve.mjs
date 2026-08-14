@@ -43,7 +43,7 @@ if (!boardsPath || boardsPath.startsWith('--')) {
 }
 const PROVIDER = arg('--provider', 'ollama')
 if (!['ollama', 'openai'].includes(PROVIDER)) { console.error('--provider must be "ollama" or "openai"'); process.exit(1) }
-const MODEL = arg('--model', PROVIDER === 'openai' ? 'gpt-4.1-mini' : 'llama3.2:latest')
+const MODEL = arg('--model', PROVIDER === 'openai' ? 'gpt-5-mini' : 'llama3.2:latest')
 const TRIALS = Number(arg('--trials', 10))
 const outPath = arg('--out')
 

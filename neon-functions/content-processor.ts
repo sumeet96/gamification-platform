@@ -110,7 +110,13 @@ async function processSource(sourceId: string) {
   }
 
   // 4. Generate MCQs
-  const model = genAI.getGenerativeModel({ model: 'gemini-3.5-flash' })
+  // Model id is pinned here rather than read from env because this function is
+  // deployed separately from the app and does not share its environment.
+  // VERIFY THIS ID IN GOOGLE AI STUDIO before relying on a batch: product names
+  // and API ids differ, a wrong id fails at request time, and upload-actions.ts
+  // deliberately swallows the trigger error -- so a bad id looks like an upload
+  // that succeeded and then sat in 'processing' forever.
+  const model = genAI.getGenerativeModel({ model: 'gemini-3.7-flash' })
   
   const mcqPrompt = `
     Analyze this presentation and generate 5 multiple choice questions.

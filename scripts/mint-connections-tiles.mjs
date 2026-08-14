@@ -41,7 +41,7 @@
 // Usage:
 //   node scripts/mint-connections-tiles.mjs [--boards-file spike-data/connections-boards-v1.json]
 //     [--boards b1-data-ai,b2-change-process] [--out spike-data/connections-mint-candidates.json]
-//     [--provider openai] [--model gpt-4.1-mini] [--clue-bar strict|provenance]
+//     [--provider openai] [--model gpt-5-mini] [--clue-bar strict|provenance]
 //
 // Writes JSON only. NO DATABASE WRITES -- not even a SELECT... wait, it DOES read content_items
 // read-only, to find out which of the board's tiles already live in the bank (so it doesn't

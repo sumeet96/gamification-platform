@@ -48,7 +48,7 @@
 //   node scripts/author-crossword-boards.mjs --source-id 1e023f0245ff97a2f72c0ce5 \
 //     --review-file spike-data/crossword-board-1e023f0245ff97a2f72c0ce5.json --commit
 //   node scripts/author-crossword-boards.mjs --source-id <id> --out <path> [--provider openai]
-//     [--model gpt-4.1-mini] [--restarts 100] [--min-len 3] [--max-len 10]
+//     [--model gpt-5-mini] [--restarts 100] [--min-len 3] [--max-len 10]
 
 import { readFileSync, writeFileSync } from 'node:fs'
 import { neon } from '@neondatabase/serverless'

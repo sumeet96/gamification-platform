@@ -60,7 +60,7 @@ function toGeminiSchema(node) {
 
 const PROVIDERS = {
   openai: {
-    defaultModel: 'gpt-4.1-mini',
+    defaultModel: 'gpt-5-mini',
     keyVar: 'OPENAI_API_KEY',
     async uploadPdf(path, key) {
       const fd = new FormData()
