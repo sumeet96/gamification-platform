@@ -1374,3 +1374,69 @@ before pilot data collection begins.
 Both MCQs and Term Definitions are correctly saved to the Neon database under `content_items` through a newly fortified single Postgres client transaction, preventing orphaned or partial writes that could corrupt the db if a network call blipped.
 
 **Checkpoint:** This marks the completion of the 2-stage generation pipeline integration and the tabbed review UI. All code is committed and pushed.
+
+## 26. First deployment: live on Vercel, and four auth defects found getting there (14 Aug 2026)
+
+**The arc:** the session began as documentation repair and ended with the artifact deployed. The
+12 Aug Antigravity session had replaced `docs/CURRENT_STATE.md` with a 21-line summary of its own
+work, dropping ~200 lines of accumulated project state — the research-design analysis, the measured
+pipeline numbers, the deployment procedure and a 14-item do-not-redo list. That was restored and
+merged with what the session actually built, plus the 11 Aug supervisor meeting.
+
+**The 11 Aug meeting** (transcript now committed; diarization is unreliable, Speakers 1 and 3 are
+both supervisors). Enrollment confirmed at **110**. Join-code enrollment was the supervisors' own
+proposal, and **domain restriction was explicitly rejected**. The instructor approve/reject dashboard
+was requested with a sourced reason: slides containing charts produce questions that merely quote the
+chart heading — independently confirming the 2 Aug calibration's "7 of 50 rejected as chart-title
+terms". On the research design, the time lever was raised and not objected to, but the very next
+exchange asks "how would we distribute?" and dissolves into fragments. **The lever is tacitly agreed;
+assignment is not**, and nothing indicates the 10 Aug brief was ever sent.
+
+**The database mystery, settled.** A preflight found 35 items where the docs said 192, with zero term
+rows, zero students and zero events. Cause: **there are two Neon projects.** `.env.local` points at
+`Gamification-pilot` (`withered-lab-66603855`, us-east-2), which the user created on 12 Aug as a
+pilot baseline; the historical data is in `Gamification` (`ancient-brook-62806105`, ap-southeast-1),
+whose only branch is archived. Nothing was deleted. Every item count in the docs written before
+14 Aug describes the archived project.
+
+**Four auth defects, three of them found only because deployment forced the question.**
+
+1. **The instructor invite gate failed open.** `signup/route.ts` compared the submitted secret to
+   `process.env.PROFESSOR_INVITE_SECRET || ''` with `timingSafeEqual`, which returns true for two
+   zero-length buffers. An instance where the variable was never set granted the instructor role to
+   anyone posting `inviteSecret: ""`. And that variable was one of **six** the code reads that
+   `.env.local.example` never mentioned — so the documented way to configure an environment produced
+   exactly the vulnerable state. The bug and its trigger were the same omission.
+2. **Instructors could never log in.** Found by the `reviewer` pass. `login/route.ts` queried only
+   `students`; no instructors lookup existed anywhere. Signup writes to `instructors`, so the moment
+   an instructor used the logout button the 12 Aug work added, they were locked out permanently —
+   login 401s, re-signup 409s on the unique index. On a pilot with one instructor that is total loss
+   of access.
+3. **`SESSION_SECRET` was the content-pipeline credential.** `upload-actions.ts` sent it as a bearer
+   token to the compute function, which compared against the same value. The cookie-signing key was
+   therefore transmitted to another service on every upload, one logged header from letting anyone
+   forge any session — and it welded two rotation schedules together. Split into
+   `CONTENTPROCESSOR_TOKEN`. **The fix was incomplete twice over:** changing both sides of the wire
+   missed `neon.ts`, which declares `preview.functions.contentprocessor.env` and is what actually
+   provisions the function. Being tracked, it would have silently reverted the fix on the next deploy.
+   Only deploying surfaced it.
+4. A literal `null` JSON body threw an uncaught 500 in both auth routes.
+
+The same string had been sitting in plaintext in `trigger.ts` in the repo root, untracked and
+unignored — one broad `git add` from publication. It was never committed (verified with
+`git log --all -S`), but it was the session-signing key, not a service token as first assumed.
+
+**Deployed.** https://gamification-platform-six.vercel.app — Vercel project
+`sumeet96s-projects/gamification-platform`, ten production env vars, the `contentprocessor` Neon
+function redeployed with its own credential. Verified against the running services rather than a
+build log: protected routes 307 to `/login`; the invite gate 403s on a wrong secret and passes on the
+right one; the function 401s on no auth, a wrong token, and *a different valid secret from elsewhere
+in the system* — proving the two credentials are genuinely independent.
+
+**Also this session:** the content bank was retired wholesale under a new `pre-pilot-reset` reason
+(`db/023`), so the demo re-seeds through the instructor UI; ethics/IRB was removed from the critical
+path at the user's direction; and `npx tsc --noEmit` passes for the first time since 12 Aug — worth
+noting that `next.config.mjs` sets `ignoreBuildErrors: true`, so the build had never been a type gate.
+
+**Method note.** The `reviewer` and `codex-review` passes found what unit tests could not, and the
+deploy found what both missed. Five packages have now passed every static check while broken.

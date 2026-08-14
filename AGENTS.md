@@ -16,7 +16,7 @@ each scores. Five tiles ship today across four games: quiz (normal and rapid),
 match-the-following, choose-the-right-word, and Connections. A "keep going → next round" loop drives persistence. **Per-question event logging is
 the research dataset** — that is the deliverable, not a side effect.
 
-Pilot: Prof. Singh's Digital Transformation course (~20 sessions), ~60–120 students, from
+Pilot: Prof. Singh's Digital Transformation course (~20 sessions), 110 students (confirmed 11 Aug 2026), from
 mid-Sept 2026. Budget is ~400–450 hours over six months and near-zero cash. Resist scope creep.
 
 Stack: Next.js 16 / React 19 / Tailwind v4, Neon serverless Postgres, Vercel Hobby. Auth is real
@@ -94,7 +94,7 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 ## Conventions
 
 - `npm test` runs `node --test tests/*.test.ts`. **No external test framework** — do not add vitest
-  or jest. 253 tests as of 7 Aug 2026.
+  or jest. 395 tests as of 14 Aug 2026. `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
 - Prefer small, verifiable increments. Match the existing style; do not reformat unrelated files.
 - Both adaptivity levers must never be active at once, enforced structurally: games consume
   `resolveLever()` from `lib/game/engine.ts` and never branch on `config.lever` themselves.
