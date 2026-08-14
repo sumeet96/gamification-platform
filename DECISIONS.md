@@ -239,3 +239,33 @@ endpoints.**
 
 **No external test framework.** `npm test` runs `node --test tests/*.test.ts`. Do not add vitest or
 jest.
+
+**The first deployment is a demo, and an isolated Neon project is a hard prerequisite for real
+student data.** 14 Aug 2026. The deployment being stood up now is a prototype for demonstration; it
+will not see real students, so it runs against the existing development database rather than the
+separate project `docs/CURRENT_STATE.md` specifies. That is a deliberate deferral of the isolation
+work, not a decision that isolation is unnecessary — the separate project earns its cost when the
+data becomes research data. **Before any real cohort touches the artifact:** create the isolated
+project, apply `db/001`–`db/023` in order after a read-only preflight, issue a fresh
+`SESSION_SECRET` distinct from the dev one, and repoint `DATABASE_URL`. Deploying a cohort against
+the dev database would put the "research data was isolated" claim beyond reach retroactively, since
+no later cleanup can prove which rows came from where.
+
+**Retiring the bank for the demo uses its own reason, `pre-pilot-reset`, not `superseded`.**
+14 Aug 2026. The active content bank was cleared before the demo deployment so it could be re-seeded
+through the instructor review UI. `superseded` is a per-item editorial judgement meaning a specific
+row was replaced; a bulk infrastructure clear is a different event that nobody assessed row by row.
+Folding one into the other would inflate the `group by retired_reason` count the methods section
+depends on and destroy the distinction between "judged unfit" and "started over" — which is the
+reason the column is an allowlist rather than free text at all (`db/010`). Added by `db/023`.
+
+**The deployment database does not match what the documentation describes, and this is unresolved.**
+14 Aug 2026. A read-only preflight against the database in `.env.local` found **35 content items
+(22 active, 13 retired), all `kind = 'mcq'`, zero `term_definition` rows, zero students, zero
+events**, 1 course and 9 sources. `docs/CURRENT_STATE.md` describes 192 items (151 active, 41
+retired) with term rows, a verification student account and test event rows; `db/010`'s applied-note
+records 67 items on 4 Aug. Three different pictures. The likeliest explanation is that `.env.local`
+was repointed at a different Neon database during the 12 Aug session, since a deletion would breach
+the never-delete rule and events cannot vanish. **Do not trust any item-count figure in the docs
+until this is settled.** Establish which Neon project/branch the connection string actually names
+before treating any of these numbers as the content bank.
