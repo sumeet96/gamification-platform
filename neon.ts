@@ -12,7 +12,12 @@ export default defineConfig({
         name: "PDF Content Processor AI",
         source: "neon-functions/content-processor.ts",
         env: {
-          SESSION_SECRET: process.env.SESSION_SECRET!,
+          // Deliberately NOT SESSION_SECRET, which is what this used to be. That is
+          // the key signing session cookies; passing it to the function meant the
+          // app sent it over the network on every upload, so a single logged request
+          // header would have allowed forging any student's or instructor's session.
+          // The function's own credential rotates independently of student sessions.
+          CONTENTPROCESSOR_TOKEN: process.env.CONTENTPROCESSOR_TOKEN!,
           GEMINI_API_KEY: process.env.GEMINI_API_KEY!,
         },
       },

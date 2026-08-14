@@ -15,8 +15,15 @@ rotation described below.
 
 ### ⚠ Vercel CLI 59 stores env vars as `Sensitive` by default — they cannot be read back
 
-`vercel env pull` returns **only** `VERCEL_OIDC_TOKEN`; every `Sensitive` variable is write-only and
-comes back absent. A value generated and piped in without being displayed is therefore **gone**.
+Two separate traps, easy to confuse:
+
+1. **`vercel env pull` defaults to the `development` environment.** Everything here is set for
+   production, so a bare `vercel env pull` looks almost empty. Always pass
+   `--environment=production`.
+2. **`Sensitive` values are write-only.** With `--environment=production` the variables do come
+   back, but each sensitive one reads as the literal string `"[SENSITIVE]"` — confirmed by pulling
+   `AWS_REGION`, whose real value `us-east-2` is known. A secret generated and piped in without
+   being displayed is therefore **gone**.
 
 That is fine for `DATABASE_URL`, `GEMINI_API_KEY`, the `AWS_*` keys and `SESSION_SECRET` — each of
 those already exists elsewhere, or nothing outside the app ever needs to know it.
@@ -107,15 +114,30 @@ forge a session for any student or instructor.
 Rotating costs nothing right now (the baseline has 0 students and 1 event row), and the deployment
 procedure requires production to differ from dev regardless. **Generate a new one for both.**
 
-## 4. Redeploy the Neon compute function
+## 4. Redeploy the Neon compute function — DONE
 
-**Do this in the same pass as step 3, or uploads will break.** The function's auth check changed:
-it used to compare against `SESSION_SECRET`, it now compares against `CONTENTPROCESSOR_TOKEN` and
-fails closed when that is empty. Set `CONTENTPROCESSOR_TOKEN` on the function to the same value as
-in Vercel, and redeploy `neon-functions/content-processor.ts`.
+The function's auth check changed: it used to compare against `SESSION_SECRET`, it now compares
+against `CONTENTPROCESSOR_TOKEN` and fails closed when that is empty.
 
-Until both sides carry the new variable, `POST /process` returns 401 and uploads sit in
-`processing` forever — the app deliberately does not surface that failure to the user.
+**The env var alone is not enough.** The function's environment is declared in `neon.ts` at the repo
+root (`preview.functions.contentprocessor.env`), which mapped `SESSION_SECRET`. That file is tracked,
+so leaving it would have silently reverted the fix on the next deploy. It now maps
+`CONTENTPROCESSOR_TOKEN`.
+
+Deploy with the token injected and the rest of the environment loaded from `.env.local`:
+
+```
+node --env-file=.env.local -e "require('child_process').spawnSync( \
+  'npx neonctl deploy --project-id withered-lab-66603855', \
+  {env:{...process.env, CONTENTPROCESSOR_TOKEN:'<value>'}, stdio:'inherit', shell:true})"
+```
+
+Verified live afterwards: no auth → 401, wrong token → 401, a *different* valid secret from
+elsewhere in the system → 401, correct token → 400 `sourceId required` (past the gate).
+
+**Note:** `neonctl deploy` rewrites `.env.local`, pulling in `NEON_BRANCH`, `DATABASE_URL`,
+`DATABASE_URL_UNPOOLED` and the four `AWS_*` variables. Check afterwards that `DATABASE_URL` is
+still the **pooled** string — the app wants pooled.
 
 ## 5. Deploy
 
