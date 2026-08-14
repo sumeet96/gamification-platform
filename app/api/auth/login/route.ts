@@ -17,6 +17,11 @@ export async function POST(req: Request) {
   } catch {
     return NextResponse.json({ ok: false, error: 'bad json' }, { status: 400 })
   }
+  // JSON.parse('null') and JSON.parse('[]') both succeed, so the catch above does
+  // not cover them; reading a property off null then throws an uncaught 500.
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return NextResponse.json({ ok: false, error: 'bad json' }, { status: 400 })
+  }
 
   const email = (typeof body.email === 'string' ? body.email.trim() : '').toLowerCase()
   const password = typeof body.password === 'string' ? body.password : ''
@@ -27,17 +32,37 @@ export async function POST(req: Request) {
   const sql = getSql()
   if (!sql) return NextResponse.json({ ok: false, error: 'database not configured' }, { status: 500 })
 
+  // Both account types log in here. Querying only `students` left every instructor
+  // permanently locked out the moment they used the logout button: signup writes to
+  // `instructors`, so the lookup missed, and signing up again collides with
+  // instructors_email_lower_idx and 409s. Email uniqueness is per-table, so the same
+  // address can legitimately exist in both -- hence union all rather than a join, and
+  // a loop rather than rows[0].
   const rows = (await sql`
-    select id, password_hash from students where email = ${email}
+    select id, password_hash from students    where email = ${email}
+    union all
+    select id, password_hash from instructors where email = ${email}
   `) as Array<{ id: string; password_hash: string | null }>
 
-  const student = rows[0]
-  const valid = await verifyPassword(password, student?.password_hash ?? DUMMY_HASH)
-  if (!student || !valid) {
+  let account: { id: string } | null = null
+  if (rows.length === 0) {
+    // No such email: still pay one scrypt so a missing account costs the same as a
+    // wrong password and the response time does not reveal which it was.
+    await verifyPassword(password, DUMMY_HASH)
+  } else {
+    for (const row of rows) {
+      if (await verifyPassword(password, row.password_hash ?? DUMMY_HASH)) {
+        account = { id: row.id }
+        break
+      }
+    }
+  }
+
+  if (!account) {
     return NextResponse.json({ ok: false, error: INVALID }, { status: 401 })
   }
 
-  const res = NextResponse.json({ ok: true, id: student.id })
-  res.cookies.set(SESSION_COOKIE, signSession(student.id), sessionCookieOptions())
+  const res = NextResponse.json({ ok: true, id: account.id })
+  res.cookies.set(SESSION_COOKIE, signSession(account.id), sessionCookieOptions())
   return res
 }

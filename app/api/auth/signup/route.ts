@@ -15,6 +15,11 @@ export async function POST(req: Request) {
   } catch {
     return NextResponse.json({ ok: false, error: 'bad json' }, { status: 400 })
   }
+  // JSON.parse('null') and JSON.parse('[]') both succeed, so the catch above does
+  // not cover them; reading a property off null then throws an uncaught 500.
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return NextResponse.json({ ok: false, error: 'bad json' }, { status: 400 })
+  }
 
   const role = typeof body.role === 'string' && body.role === 'instructor' ? 'instructor' : 'student'
   const name = typeof body.name === 'string' ? body.name.trim() : ''
