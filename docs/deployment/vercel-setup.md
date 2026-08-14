@@ -3,11 +3,18 @@
 Target: the **demo/prototype** deployment against the pilot baseline database. Not the research
 deployment. See `DECISIONS.md` for what still has to happen before real students.
 
-Status as of 14 Aug 2026: `.vercel/` is gitignored, the remote is current at `ccf808e`, the app
-builds and `tsc --noEmit` is clean. **Not yet linked or logged in** — the login step is interactive
-and has to be run by a human.
+## Status — 14 Aug 2026
 
-## 1. Log in (interactive — you must run this)
+**Steps 1–3 are done.** Logged in as `sumeet96`; project linked as
+`sumeet96s-projects/gamification-platform`; all **ten** production environment variables set.
+Nothing has been deployed yet — steps 4 onward remain.
+
+`SESSION_SECRET`, `PROFESSOR_INVITE_SECRET` and `CONTENTPROCESSOR_TOKEN` were generated fresh with
+`crypto.randomBytes(32)` and piped straight into Vercel, so they exist nowhere in any transcript or
+local file. Retrieve them with `npx vercel env pull`. This also completed the `SESSION_SECRET`
+rotation described below.
+
+## 1. Log in (interactive — a human must run this) — DONE
 
 ```
 npx vercel login
@@ -17,18 +24,22 @@ In this session, prefix with `!` so the output lands in the conversation: `! npx
 
 The CLI is used via `npx`, not installed globally — nothing is added to the project.
 
-## 2. Link the project
+## 2. Link the project — DONE
 
 ```
-npx vercel link
+npx vercel link --yes --project gamification-platform
 ```
 
-Accept the detected Next.js framework preset. This writes `.vercel/project.json`, which is local
-state and already gitignored.
+The auto-derived name is rejected because the directory contains a space, hence `--project`. This
+writes `.vercel/project.json`, which is local state and gitignored.
 
-## 3. Environment variables
+Note: `vercel link` also wrote a `VERCEL_OIDC_TOKEN` into `.env.local` and appended `.vercel` and
+`.env*` to `.gitignore`. That `.env*` rule also matches the tracked `.env.local.example`, so an
+explicit `!.env.local.example` negation was added to protect it.
 
-Eleven variables. Set each for the environments you need (`production`, and `preview` if you want
+## 3. Environment variables — DONE
+
+Ten variables. Set each for the environments you need (`production`, and `preview` if you want
 branch deploys to work):
 
 ```
@@ -43,7 +54,16 @@ npx vercel env add <NAME> production
 | `CONTENTPROCESSOR_URL` | `https://br-royal-tooth-ax4t6wic-contentprocessor.compute.c-4.us-east-2.aws.neon.tech/process` | Defaults to `localhost:4000` — uploads fail silently if unset |
 | `CONTENTPROCESSOR_TOKEN` | generate | **Must match the value set on the Neon function.** Must differ from `SESSION_SECRET` |
 | `GEMINI_API_KEY` | from Google AI Studio | A supervisor offered a personal Pro key on 11 Aug — decide whose key this is before setting it |
-| `GEMINI_MODEL` | e.g. `gemini-3.5-flash-lite` | Confirm the exact API id in AI Studio; a wrong id fails at runtime |
+
+**`GEMINI_MODEL` is deliberately not in this list.** It is read only by the local `scripts/*.mjs`
+tooling (`scripts/lib/llm-client.mjs`, `extract-slide-text.mjs`, `spike-simulate-difficulty.mjs`) —
+nothing under `app/`, `lib/` or `neon-functions/` reads it. The deployed pipeline hardcodes its
+model at `neon-functions/content-processor.ts:113`.
+
+That hardcoding is worth revisiting separately: it pins **`gemini-3.5-flash`**, while
+`.env.local.example` argues for **Flash-Lite** for bulk generation — roughly 5x cheaper on a
+schema-constrained task, and the 11 Aug meeting recorded Gemini rate limits being hit during
+generation. Changing it means editing and redeploying the function, so it is not part of this setup.
 | `AWS_ACCESS_KEY_ID` | Neon Object Storage | Holds uploaded lecture PDFs |
 | `AWS_SECRET_ACCESS_KEY` | Neon Object Storage | |
 | `AWS_ENDPOINT_URL_S3` | Neon Object Storage | |
