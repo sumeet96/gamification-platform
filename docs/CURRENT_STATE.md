@@ -129,6 +129,12 @@ Findings that sharpen the question, carried forward:
 
 ## Content pipeline — measured, not asserted
 
+- **The baseline database now has 0 active content items.** On 14 Aug `db/023` was applied and all
+  22 remaining active MCQs were retired with reason `pre-pilot-reset`, leaving 35 rows all retired
+  (22 `pre-pilot-reset`, 13 `superseded`). This was deliberate: the bank is to be re-seeded through
+  the instructor review UI. **Consequence: every game tile has nothing to serve until a lecture is
+  uploaded and approved** — there were already zero `term_definition` rows, so match,
+  choose-the-right-word, crossword and Connections were empty before this too.
 - **These item counts are now known to be wrong for the live database — see the warning below.**
   Historically recorded: 192 content items (151 active, 41 retired), only **17 with `difficulty`**
   (all MCQs, all *simulated*), **zero with `empirical_p`**, term-definition rows with neither.

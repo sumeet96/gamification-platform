@@ -1,8 +1,19 @@
 -- Migration 023: widen content_items_retired_reason_check with 'pre-pilot-reset'.
 --
--- NOT YET APPLIED. Apply against the deployment database before running the
--- bulk retire described below, then record the applied-date and verified
--- counts in this header the way db/010 does.
+-- APPLIED to Neon project withered-lab-66603855 (Gamification-pilot, the pilot
+-- baseline environment) on 14 Aug 2026. Verified after: the constraint carries
+-- the five-value IN-list below, and this file moved no rows -- content_items
+-- stood at 35 total / 22 active / 13 retired both before and after the
+-- redefinition.
+--
+-- The bulk retire in the footer was then run as a separate step, in a
+-- transaction asserting 0 active rows before COMMIT: 22 items moved to
+-- 'pre-pilot-reset', leaving 0 active / 35 retired (22 pre-pilot-reset, 13
+-- superseded). The single pre-existing events row (a session_start from 12 Aug
+-- with a null question_id) was untouched, as an UPDATE on content_items cannot
+-- reach it.
+--
+-- NOT yet applied to the actual pilot database, which does not exist yet.
 --
 -- Additive/redefinition only: no column dropped or narrowed, no row touched, no
 -- UPDATE in this file. Postgres has no `alter constraint`, so widening an
