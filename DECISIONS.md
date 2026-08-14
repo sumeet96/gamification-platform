@@ -259,13 +259,29 @@ Folding one into the other would inflate the `group by retired_reason` count the
 depends on and destroy the distinction between "judged unfit" and "started over" — which is the
 reason the column is an allowlist rather than free text at all (`db/010`). Added by `db/023`.
 
-**The deployment database does not match what the documentation describes, and this is unresolved.**
-14 Aug 2026. A read-only preflight against the database in `.env.local` found **35 content items
-(22 active, 13 retired), all `kind = 'mcq'`, zero `term_definition` rows, zero students, zero
-events**, 1 course and 9 sources. `docs/CURRENT_STATE.md` describes 192 items (151 active, 41
-retired) with term rows, a verification student account and test event rows; `db/010`'s applied-note
-records 67 items on 4 Aug. Three different pictures. The likeliest explanation is that `.env.local`
-was repointed at a different Neon database during the 12 Aug session, since a deletion would breach
-the never-delete rule and events cannot vanish. **Do not trust any item-count figure in the docs
-until this is settled.** Establish which Neon project/branch the connection string actually names
-before treating any of these numbers as the content bank.
+**There are two Neon projects, and `.env.local` points at the newer one.** 14 Aug 2026. A preflight
+found the connected database holding 35 content items (22 active, all `kind = 'mcq'`), zero
+`term_definition` rows, zero students and zero events — irreconcilable with the 192 items and test
+event rows the docs describe. Resolved via `neonctl projects list`:
+
+| Project | Id | Region | Created | Default branch |
+|---|---|---|---|---|
+| `Gamification-pilot` | `withered-lab-66603855` | **aws-us-east-2** | 12 Aug 2026 | `main` — `br-royal-tooth-ax4t6wic`, ready |
+| `Gamification` | `ancient-brook-62806105` | **aws-ap-southeast-1** | 28 Jul 2026 | `production` — `br-late-paper-az11zt75`, **archived** |
+
+`.env.location` resolves to `ep-flat-base-axz2j4d8-pooler.c-4.us-east-2.aws.neon.tech`, i.e.
+`Gamification-pilot`, created during the 12 Aug session. The branch id matches the compute-function
+URL that was hardcoded in the deleted `trigger.ts`. **Nothing was deleted and the never-delete rule
+was not breached** — all the historical data (192 items, calibration work, students, events) is in
+`ancient-brook-62806105`, whose only branch is now archived. Every item count written in the docs
+before 14 Aug describes that project, not the one the app connects to.
+
+**Two consequences.** (i) The isolated project the deployment plan asked for effectively exists
+already, but by accident rather than design, and it is a *development* database that the demo will
+also use — it is not yet the clean research database, and the `db/001`–`db/023` + fresh
+`SESSION_SECRET` procedure still applies before a real cohort. (ii) **The region moved from
+ap-southeast-1 (Singapore) to us-east-2 (Ohio).** For a cohort in India that is roughly a
+200 ms round-trip penalty on every request, and the experimental manipulation is *time pressure* —
+network latency is added directly to measured response times and eats into per-item countdowns.
+**Put the pilot database back in ap-southeast-1 before real data collection**, and treat any latency
+figure collected on us-east-2 as unusable for the paper.

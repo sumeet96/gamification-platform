@@ -132,12 +132,16 @@ Findings that sharpen the question, carried forward:
 - **These item counts are now known to be wrong for the live database — see the warning below.**
   Historically recorded: 192 content items (151 active, 41 retired), only **17 with `difficulty`**
   (all MCQs, all *simulated*), **zero with `empirical_p`**, term-definition rows with neither.
-- **⚠ A read-only preflight on 14 Aug found the database in `.env.local` holds 35 content items
-  (22 active, 13 retired), all `kind = 'mcq'`, with zero `term_definition` rows, zero students and
-  zero events** (1 course, 9 sources). `db/010`'s applied-note records 67 items on 4 Aug. Three
-  incompatible pictures. Most likely `.env.local` was repointed during the 12 Aug session. **Confirm
-  which Neon project the connection string names before trusting any count here.** Full entry in
-  `DECISIONS.md`.
+- **⚠ Those numbers describe a different Neon project from the one the app now connects to.** A
+  14 Aug preflight found the connected database holds **35 items (22 active, all `mcq`), zero term
+  rows, zero students, zero events**. Cause established: there are **two** Neon projects, and
+  `.env.local` points at `Gamification-pilot` (`withered-lab-66603855`, **us-east-2**), created
+  12 Aug. The historical data lives in `Gamification` (`ancient-brook-62806105`,
+  **ap-southeast-1**), whose only branch is now **archived**. Nothing was deleted. Every item count
+  in the docs written before 14 Aug refers to the archived project. Full entry in `DECISIONS.md`.
+- **⚠ The region change matters for the research.** us-east-2 adds ~200 ms round-trip for an Indian
+  cohort versus ap-southeast-1, and the manipulation under study is *time pressure*. Move the pilot
+  database back to ap-southeast-1 before collecting real data.
 - Only one end-to-end yield figure has ever been measured: the 2 Aug calibration run kept **33 of 50
   (66%)**, 10 repairable, 7 rejected as chart-title terms, binned d1–d5 as [6, 7, 5, 7, 8].
   **Generation itself has never had an acceptance rate measured** — and the new 2-stage term pipeline
