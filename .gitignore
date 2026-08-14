@@ -73,6 +73,17 @@ spike-data/
 # stay tracked, which is why this rule is anchored to the root only.
 /*.pdf
 
+# Scratch scripts dropped in the repo root. Debugging one-offs accumulate here and
+# they connect to the live database -- one of them (trigger.ts, 12 Aug) hardcoded a
+# Neon compute-function bearer token and ran a raw UPDATE against production. It was
+# never committed, but nothing structural stopped it. Root-anchored like the /*.pdf
+# rule, so app/, lib/, tests/ and neon-functions/ are unaffected; the repo's own
+# root-level modules are excepted by name.
+/*.ts
+!/proxy.ts
+!/neon.ts
+!/apply-migration.ts
+
 # Playwright CLI working files. Snapshots accumulate one YAML per page visit, and the
 # browser profile is machine-local -- neither belongs in the repo. The CLI itself is a
 # global npm install (@playwright/cli), not a project dependency.
