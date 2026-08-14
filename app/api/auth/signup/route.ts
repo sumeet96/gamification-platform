@@ -3,7 +3,7 @@ import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
 import { hashPassword } from '@/lib/auth/password'
 import { generateStudentId, generateInstructorId, signSession, sessionCookieOptions, SESSION_COOKIE } from '@/lib/auth/session'
-import { timingSafeEqual } from 'node:crypto'
+import { verifyInviteSecret } from '@/lib/auth/invite-secret'
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
@@ -85,11 +85,8 @@ export async function POST(req: Request) {
     // Instructor signup
     const inviteSecret = typeof body.inviteSecret === 'string' ? body.inviteSecret : ''
     const expectedSecret = process.env.PROFESSOR_INVITE_SECRET || ''
-    
-    const a = Buffer.from(inviteSecret)
-    const b = Buffer.from(expectedSecret)
-    
-    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+
+    if (!verifyInviteSecret(inviteSecret, expectedSecret)) {
       return NextResponse.json({ ok: false, error: 'Invalid or missing professor invite secret.' }, { status: 403 })
     }
     
