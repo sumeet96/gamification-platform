@@ -94,3 +94,11 @@ spike-data/
 # global npm install (@playwright/cli), not a project dependency.
 .playwright-cli/
 .playwright/
+
+.vercel
+.env*
+# `vercel link` appended the two lines above. `.env*` is broader than the precise
+# rules at the top of this file and also matches .env.local.example, which is the
+# tracked deployment template. It survives today only because git ignores the
+# ignore-rules for already-tracked files -- re-add it once and it would vanish.
+!.env.local.example
