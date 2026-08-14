@@ -276,12 +276,15 @@ was not breached** — all the historical data (192 items, calibration work, stu
 `ancient-brook-62806105`, whose only branch is now archived. Every item count written in the docs
 before 14 Aug describes that project, not the one the app connects to.
 
-**Two consequences.** (i) The isolated project the deployment plan asked for effectively exists
-already, but by accident rather than design, and it is a *development* database that the demo will
-also use — it is not yet the clean research database, and the `db/001`–`db/023` + fresh
-`SESSION_SECRET` procedure still applies before a real cohort. (ii) **The region moved from
-ap-southeast-1 (Singapore) to us-east-2 (Ohio).** For a cohort in India that is roughly a
-200 ms round-trip penalty on every request, and the experimental manipulation is *time pressure* —
-network latency is added directly to measured response times and eats into per-item countdowns.
-**Put the pilot database back in ap-southeast-1 before real data collection**, and treat any latency
-figure collected on us-east-2 as unusable for the paper.
+**`Gamification-pilot` was created deliberately by the user**, to separate pilot work from the
+original `Gamification` project. **It is the baseline environment for the pilot, not the pilot
+database itself** — the demo deployment targets it, and it is the right target for that. The clean
+research database is still to be created, and the `db/001`–`db/023` in order + read-only preflight +
+fresh `SESSION_SECRET` procedure applies to *that* one, before a real cohort.
+
+**The region is the open item.** `Gamification-pilot` sits in **aws-us-east-2 (Ohio)**; the original
+project was **aws-ap-southeast-1 (Singapore)**. For a cohort in India, Ohio costs roughly a 200 ms
+round-trip on every request, and the experimental manipulation is *time pressure* — network latency
+lands directly inside measured response times and eats into per-item countdowns, systematically and
+in one direction. Harmless for a baseline environment. **Provision the actual pilot database in
+ap-southeast-1**, and treat any latency figure collected on us-east-2 as unusable for the paper.

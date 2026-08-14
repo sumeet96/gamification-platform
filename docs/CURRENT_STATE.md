@@ -135,13 +135,15 @@ Findings that sharpen the question, carried forward:
 - **⚠ Those numbers describe a different Neon project from the one the app now connects to.** A
   14 Aug preflight found the connected database holds **35 items (22 active, all `mcq`), zero term
   rows, zero students, zero events**. Cause established: there are **two** Neon projects, and
-  `.env.local` points at `Gamification-pilot` (`withered-lab-66603855`, **us-east-2**), created
-  12 Aug. The historical data lives in `Gamification` (`ancient-brook-62806105`,
+  `.env.local` points at `Gamification-pilot` (`withered-lab-66603855`, **us-east-2**), which the
+  user created on 12 Aug to separate pilot work from the original project. **It is the baseline
+  environment for the pilot, not the pilot database** — and it is the correct target for the demo
+  deployment. The historical data lives in `Gamification` (`ancient-brook-62806105`,
   **ap-southeast-1**), whose only branch is now **archived**. Nothing was deleted. Every item count
   in the docs written before 14 Aug refers to the archived project. Full entry in `DECISIONS.md`.
-- **⚠ The region change matters for the research.** us-east-2 adds ~200 ms round-trip for an Indian
-  cohort versus ap-southeast-1, and the manipulation under study is *time pressure*. Move the pilot
-  database back to ap-southeast-1 before collecting real data.
+- **⚠ Region is an open item for the real pilot.** us-east-2 adds ~200 ms round-trip for an Indian
+  cohort versus ap-southeast-1, and the manipulation under study is *time pressure*. Fine for a
+  baseline; provision the actual pilot database in ap-southeast-1.
 - Only one end-to-end yield figure has ever been measured: the 2 Aug calibration run kept **33 of 50
   (66%)**, 10 repairable, 7 rejected as chart-title terms, binned d1–d5 as [6, 7, 5, 7, 8].
   **Generation itself has never had an acceptance rate measured** — and the new 2-stage term pipeline
