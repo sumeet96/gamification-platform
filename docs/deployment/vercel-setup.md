@@ -169,8 +169,11 @@ crossword and Connections have nothing to serve. How they behave with an empty b
 
 Acceptable for a demo with no real students; **not** acceptable for the pilot:
 
-- Sessions last 30 days and there is no "playing as ⟨name⟩" indicator — on a shared machine,
-  student B's answers log as student A
+- Sessions last 24 hours (kept short because there is no server-side session store and therefore
+  no revocation — the TTL is the only bound on how long a leaked or withdrawn participant's cookie
+  stays valid; a per-request database existence check was rejected as an added round trip on the
+  hot path of a timed manipulation) and there is no "playing as ⟨name⟩" indicator — on a shared
+  machine, student B's answers log as student A
 - Instructor content actions are not scoped to the caller's course, so any instructor session can
   retire or approve the entire bank. Needs a migration: `sources` has no `course_id`
 - No session revocation — deleting an `instructors` row does not invalidate the cookie

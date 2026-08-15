@@ -213,10 +213,14 @@ for the full pilot window.
    respond measurably faster than a wrong password.
 3. On success, both routes sign a session with `signSession(id)` (`lib/auth/session.ts`) — a
    `payload.signature` cookie, HMAC-SHA256, base64url, httpOnly, `sameSite: lax`, `secure` in
-   production, 30-day expiry — and set it via `res.cookies.set(SESSION_COOKIE, ...)`. There is no
+   production, 24-hour expiry — and set it via `res.cookies.set(SESSION_COOKIE, ...)`. There is no
    server-side session store; the cookie itself carries everything needed to verify it, signed
    with `SESSION_SECRET` from the environment (required, no fallback — the app throws rather than
-   sign or verify without it).
+   sign or verify without it). The expiry is kept short precisely because there is no server-side
+   store and thus no way to revoke a session early — the TTL is the only bound on how long a
+   leaked cookie, or a withdrawn participant's cookie, stays valid. A per-request database
+   existence check was considered and rejected: it would add a round trip to the hot path of a
+   timed manipulation.
 4. `app/api/events/route.ts` reads the session via `getCurrentStudent()` and writes `student_id`
    from it, never from the POST body. `proxy.ts` (Next 16's renamed, Node-runtime successor to
    `middleware.ts`) gates `/quiz`, `/game-setup`, and `/results`, redirecting an unauthenticated

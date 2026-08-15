@@ -141,13 +141,14 @@ not yet received when this checkpoint was written** — if they are still wanted
     gates the whole app on `readSession` alone.
   - **Therefore deleting a user does not log them out**, and there is no revocation mechanism of any
     kind. The only lever is rotating `SESSION_SECRET`, which invalidates **every** session at once.
-    `SESSION_MAX_AGE_SECONDS` is 30 days, so a leaked or withdrawn cookie stays valid that long.
+  - **Partially mitigated 15 Aug 2026: `SESSION_MAX_AGE_SECONDS` cut from 30 days to 24 hours.**
+    That bounds the exposure window; it is not revocation, and the gap above is still open.
   - **Blast radius is limited by foreign keys, not by auth.** `courses.instructor_id` FKs to
     `instructors` and `events.student_id` FKs to `students`, so a deleted user's *writes* fail at the
     database. They get an authenticated but broken UI. **How that failure surfaces to the user is
     untested.**
   - **The ethics angle is the sharp one:** a participant exercising the right to withdraw cannot have
-    access revoked without logging out the whole cohort or waiting up to 30 days.
+    access revoked without logging out the whole cohort or waiting out the 24-hour TTL.
   - **Any fix has a research-validity cost to weigh:** adding a DB lookup per request puts a round
     trip on the hot path of a *timed* manipulation, and region latency is already a known concern.
     Prefer shortening the TTL, or checking only on instructor/sensitive paths, over a blanket check.

@@ -8,7 +8,12 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 
 export const SESSION_COOKIE = 'session'
-export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30 // 30 days — fine for a semester pilot
+// Sessions are stateless signed cookies with no server-side store and no revocation
+// mechanism -- the TTL is the only bound on how long a leaked or withdrawn participant's
+// cookie stays valid. A shorter TTL is the cheap partial mitigation, chosen over a
+// per-request database existence check because that would add a round trip to the hot
+// path of a timed manipulation.
+export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 // 24 hours
 
 export interface SessionPayload {
   id: string

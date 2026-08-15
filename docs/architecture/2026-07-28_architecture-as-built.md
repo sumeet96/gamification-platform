@@ -194,9 +194,13 @@ malformed stored hashes before deriving, then compares with `timingSafeEqual` �
 **Session cookie** (`lib/auth/session.ts`): stateless, no server-side session store. The payload
 `{ id, exp }` is base64url-encoded and HMAC-SHA256 signed with `SESSION_SECRET` (required from the
 environment; the module throws rather than sign or verify without it), producing a
-`payload.signature` token. Cookie flags: httpOnly, `sameSite: lax`, `secure` in production, 30-day
-`maxAge`. `readSession()` verifies the signature with `timingSafeEqual` and checks expiry, and
-returns `null` on any malformed input rather than throwing.
+`payload.signature` token. Cookie flags: httpOnly, `sameSite: lax`, `secure` in production, 24-hour
+`maxAge` — short because sessions are stateless with no server-side store and therefore no
+revocation mechanism, so the TTL is the only bound on how long a leaked cookie, or the session of a
+withdrawn participant, stays valid; a per-request database existence check was rejected because it
+would add a round trip to the hot path of a timed manipulation. `readSession()` verifies the
+signature with `timingSafeEqual` and checks expiry, and returns `null` on any malformed input rather
+than throwing.
 
 **Routes:**
 - `POST /api/auth/signup` — validates name, email format, an 8-character minimum password, and a
