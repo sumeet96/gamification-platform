@@ -95,12 +95,21 @@ not yet received when this checkpoint was written** — if they are still wanted
 
 ## Open questions / blocked on
 
-- **A REAL DEFECT IN THE SIGNUP FORM, FOUND BUT NOT FIXED.** The two consent checkboxes in
-  `app/signup/page.tsx` are plain uncontrolled `required` inputs inside `<label>` wrappers, so a
-  click double-toggles (the label forwards the click to the input, which then fires its own). The
-  box can look ticked while React state is false, and the user sees *"Please agree to the research
-  consent to continue."* It took several attempts to sign up a student by hand. **110 students will
-  hit this unsupervised.** Fix before the pilot.
+- **RESOLVED, and the original diagnosis here was WRONG.** This entry previously claimed both consent
+  checkboxes in `app/signup/page.tsx` were uncontrolled and that clicking them double-toggled. That is
+  false. The research-consent box was always correctly controlled (`checked={consent}` + `onChange`).
+  The trouble seen while testing by hand was a **browser-automation artifact** — `form_input` sets the
+  DOM property, which React reverts on a controlled input — compounded by the page scrolling between
+  screenshot and click. **There was no double-toggle bug.**
+  The real defect next to it: the **Terms** checkbox was uncontrolled, absent from React state, and
+  never checked by `handleSubmit`, resting only on native `required`. Fixed in `1776ab1` — bound to a
+  `termsAccepted` state with a guard alongside the password and consent checks. Verified in a browser
+  with real clicks. Adversarial review confirmed `consent` is *also* enforced server-side at
+  `app/api/auth/signup/route.ts:31,34`, so the client was never the only gate.
+  **Still open, from that review:** `termsAccepted` is never sent or persisted (no column), so ToS
+  acceptance leaves no record for any of the 110 students, while research consent does via
+  `students.consented_at`; and both policy links are `href="#"`, so the agreed-to documents do not
+  exist. Also `error` is not cleared on role switch (`page.tsx:159-163`).
 - **`gemini-3.7-flash` is VERIFIED REAL** (15 Aug 2026, Google's official model page). The repo's
   long-standing "unverified model id" warning is closed. **This invalidates the assumed cause of the
   stuck source.** `src_fe2d738baaac7ecd` sat in `processing` forever and that was blamed on a bad
