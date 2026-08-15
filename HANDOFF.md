@@ -1575,3 +1575,69 @@ around **six decks**, and ten in one day is impossible on the free tier. This al
 likely cause for `src_fe2d738baaac7ecd` than the model id ever was — **a 429 against the 20/day cap**
 would present exactly as observed, because the pipeline has no retry, no backoff and no timeout, and
 `upload-actions.ts` swallows the trigger error. Unconfirmed; test with a single upload on a fresh day.
+
+## 29. Roll-number identity begun, and two of this project's own diagnoses turned out wrong (15–16 Aug 2026)
+
+**The arc:** §28 emptied the database. This session used that empty window to start closing the
+identity hole, and along the way overturned two things the repo had recorded as fact — one of them
+written by this same agent one session earlier.
+
+**Session TTL cut from 30 days to 24 hours** (`4635fdf`). Not a fix. Sessions are stateless signed
+cookies with no server-side store, so there is no revocation mechanism at all: `readSession` checks a
+signature and an expiry, `getCurrentInstructor`/`getCurrentStudent` do no database lookup, and
+`proxy.ts` gates the entire app on that alone. Deleting a user therefore does not log them out — found
+by loading localhost and getting a working Instructor Dashboard, with "Create New Course" offered,
+against a database whose every instructor row had been deleted hours earlier. A per-request existence
+check was rejected: it would put a round trip on the hot path of a *timed* manipulation. The ethics
+framing is the sharp one — a participant exercising the right to withdraw cannot be cut off without
+logging out the whole cohort.
+
+**The identity problem is not the one it looked like.** The complaint was "no email verification".
+But `students` is already unique on `lower(email)`, so reusing an address is impossible. The actual
+hole is **plus-addressing**: `me+1@gmail.com` is a distinct string that passes the index, and each
+account draws an INDEPENDENT arm on `course_enrollments.experimental_arm`. **Email verification does
+not close it** — every duplicate is a real, deliverable, verifiable address. So the fix is a roll
+number, which is institution-issued and one-to-one with a human, plus a roster allowlist that also
+closes the shared-join-code hole. This is a case where building the requested feature would have
+produced a verified, auditable, still-broken system.
+
+**`db/025` (`cc1ef79`) and the review that changed its shape.** `students.roll_number` (nullable,
+partial unique index on `upper()`) plus a `course_roster` allowlist that signup claims against. The
+adversarial pass found a hole worth the gate: without a composite foreign key
+`(claimed_by, roll_number) -> students(id, roll_number)`, a student holding one roll can claim the
+roster row for a **different** roll on a **different** course — unreachable through signup today,
+reachable the moment the deferred "enroll an existing account in a second course" flow exists, and it
+would lock the real owner of that roll out of the study with no trace. Cheap on an empty table,
+expensive after 110 enrollments. The same pass added a CHECK that `roll_number` matches the
+normaliser's exact output alphabet, to catch any writer that bypasses it and stores a permanently
+unmatchable key.
+
+**A spike settled four things reasoning should not have.** Run in a throwaway schema and dropped: the
+same-statement FK resolves with `deferrable initially deferred`; `insert ... select ... from claim`
+infers parameter types correctly through the Neon HTTP driver (existing signup uses `values (...)`, a
+different path); a concurrent double claim **blocks on the row lock and then returns zero rows**
+rather than erroring, so `where claimed_by is null` is itself the lock; and `NeonDbError.constraint`
+carries the unique *index* name, so 23505 can be branched cleanly.
+
+**A test that passed for the wrong reason, caught only by reading the failure.** The first
+cross-course FK check reported FAIL — but with `23505 course_roster_claimed_by_idx`, not the FK. The
+test had put both claims on the *same* course, where the per-course index fires first and masks the
+composite FK entirely. The schema was right; the test was wrong. Had it been written to assert merely
+"an error occurs", it would have passed while proving nothing.
+
+**Two prior diagnoses corrected.** First: this agent had recorded in `CURRENT_STATE.md` that both
+signup consent checkboxes were uncontrolled and that clicking them double-toggled. **False.** The
+research-consent box was always correctly controlled; the observed trouble was a browser-automation
+artifact — `form_input` sets the DOM property, which React reverts on a controlled input — plus the
+page scrolling between screenshot and click. The real defect beside it was an uncontrolled **Terms**
+checkbox that `handleSubmit` never read, fixed in `1776ab1`. Second: `gemini-3.7-flash` had been
+carried for days as an unverified model id and blamed for a source wedged in `processing`. The id is
+**real and current**. That leaves the wedge unexplained, with a better hypothesis: the free tier
+allows **20 requests/day** and the pipeline makes three calls per deck with no retry, no backoff and
+no timeout, while `upload-actions.ts:97-98` states outright that a swallowed trigger error leaves the
+user seeing it "stuck in processing".
+
+**Also this session:** a full plan for both remaining features was written and approved
+(`.claude/plans/structured-humming-goblet.md`), covering the roster UI, signup wiring, and the upload
+status-polling feature that finally reads `sources.status` — a column nothing in application code has
+ever read.

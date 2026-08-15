@@ -21,7 +21,11 @@ mid-Sept 2026. Budget is ~400–450 hours over six months and near-zero cash. Re
 
 Stack: Next.js 16 / React 19 / Tailwind v4, Neon serverless Postgres, Vercel Hobby. Auth is real
 email+password; the whole app is gated deny-by-default in `proxy.ts`, and `events.student_id` comes
-from the session cookie, never the request body.
+from the session cookie, never the request body. Sessions are **stateless signed cookies with no
+server-side store, so there is no revocation** — deleting a user does not log them out; the 24h TTL is
+the only bound. **Student identity is moving to a roll number claimed from `course_roster`** (`db/025`,
+applied): the schema exists and is proven, but **signup does not consult it yet**, so one person can
+still hold several accounts via plus-addressed emails, each drawing its own arm. See `HANDOFF.md` §29.
 
 ## Read before significant work
 
