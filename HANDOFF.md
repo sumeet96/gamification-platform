@@ -1495,3 +1495,75 @@ provenance records deliberately left alone; `SESSION_SECRET` was rotated after b
 plaintext in a scratch file; and the reversibility of every unapproved decision was assessed — the
 conclusion being that the point of no return is the **first real student signup**, not the course
 start, because arm assignment is one-shot per enrollment.
+
+## 28. The contrast verified in a browser, then the database emptied (15 Aug 2026)
+
+**The arc:** §27 built the contrast but could not show it working. This session applied the migration
+that was blocking it, proved the whole path end-to-end in a real browser, and then — on explicit
+instruction — deleted every row in the database as a pre-pilot reset.
+
+**`db/024` was the blocker, and it was worse than "a migration is pending."** A read-only preflight
+confirmed the pre-state exactly: the original three-value CHECK from `db/022` and one enrollment at
+`'none'`. Because `assignExperimentalArm()` writes `'time-tight'`, and because the student row and
+enrollment row share one CTE in `app/api/auth/signup/route.ts`, **every student signup was raising
+23514 and creating nothing at all**. Applied to `withered-lab-66603855`; five-value list confirmed
+after, one row, nothing moved.
+
+**The first real end-to-end evidence the arm machinery works.** Two students signed up through the
+deployed UI. Both were assigned an arm. A played quiz round wrote `lever = 'time'` and
+`time_limit = 20` — the generous dose, server-derived. `/game-setup` no longer offers a lever picker;
+it shows a fixed "Time Pressure", confirming the §27 removal survived to production. The in-game
+clock started at 20s, matching the dose rather than anything the client asked for.
+
+**Both students drew the same arm, and that was nearly mistaken for a bug.** Two draws landing on
+`time-generous` is p=0.25. Rather than assume either way, the draw was checked directly: 2000
+`crypto.randomInt` draws gave 1029/971, and the seven tests in `tests/experimental-arm.test.ts` pass.
+Worth recording because "the randomisation looks broken" is exactly the kind of false alarm that
+burns a session.
+
+**A real defect nobody was looking for.** The two consent checkboxes in `app/signup/page.tsx` are
+plain **uncontrolled** `required` inputs inside `<label>` wrappers, so a click double-toggles — the
+label forwards the click to the input, which then fires its own. The box can look ticked while React
+state is false, and the form rejects with *"Please agree to the research consent to continue."* It
+took several attempts to complete a signup **by hand**. 415 tests and a clean `tsc` say nothing about
+it. This is the fourth entry in the "static checks are structurally blind to UI failure" ledger, and
+110 students will meet it unsupervised. **Still unfixed.**
+
+**A documented rule turned out to rest on a fact that is not true.** `AGENTS.md` justified "content
+items are retired, never deleted" with "because `events` holds a foreign key into them". Checked
+against `information_schema` while planning the reset: **there is no such FK.** `events` has exactly
+one foreign key, to `students`. Deleting 47 content items succeeded silently rather than erroring.
+The rule is still right — dangling `events.content_item_id` would wreck analysis — but it is a
+convention the database does not enforce, and `AGENTS.md` has been rewritten to say so.
+
+**Then everything was deleted.** First pass (`scripts/reset-course-data.mjs`): retired the 8 active
+content items with `'pre-pilot-reset'` and deleted the roster — 3 enrollments, 2 courses, 2
+instructors, in FK order. Second pass (`scripts/purge-pilot-data.mjs`), after the retire decision was
+explicitly overridden: hard-deleted all 47 content items, 11 sources, 12 events and 3 students. Both
+scripts are committed, transactional, dry-run by default, and guard on the tables they must not
+touch. **Every table is now at 0 rows.**
+
+**One deletion was not a free choice.** `events.student_id` *is* a real FK with `NO ACTION`, so there
+is no way to drop a student and keep their events; the alternative was nulling `student_id` and
+keeping anonymous orphans. Deleting the events was chosen deliberately, reversing an earlier "keep
+events" instruction in the same session.
+
+**Consequences to be aware of:** there is no instructor account, no course, no join code and no
+content bank. Nobody can sign up until an instructor registers and creates a course, which also means
+the arm verification above cannot currently be repeated. The `sources` rows that survived the first
+pass had `uploaded_by` pointing at deleted instructors — that column has no FK either — before the
+second pass removed them entirely.
+
+**Smaller things worth not rediscovering:** the previous checkpoint claimed two unpushed commits when
+`origin/main` was in fact up to date; DNS to the Neon pooler host failed intermittently three times
+and resolved on retry, so `ENOTFOUND` there is not a real failure; and browser tooling silently put
+the page into 200% zoom mid-session, which sent several "submit" clicks onto the consent row instead.
+
+**A late correction to §27.** `gemini-3.7-flash` was recorded as an unverified model id and was the
+assumed cause of `src_fe2d738baaac7ecd` hanging in `processing`. Checked against Google's official
+model list on 15 Aug 2026: **the id is real, current and stable**, with its own documentation page.
+So the stuck source had some other cause, which is still unfound and still in the pipeline — and the
+pipeline has no timeout, no retry and no backoff, so whatever hangs, hangs forever. Also established
+while checking: free-tier Gemini input **is** used to train Google's models; only the paid tier
+carries the no-training guarantee. That is fine for course material and disqualifying for anything
+student-derived.

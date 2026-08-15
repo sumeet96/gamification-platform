@@ -1,4 +1,4 @@
-# Current state — 15 August 2026
+# Current state — 15 August 2026 (evening)
 
 > **Handoff note:** this checkpoint is written so the repo can be dropped into *any* coding agent
 > (not just Claude Code) and work can continue. `AGENTS.md` is the tool-agnostic contract — read it
@@ -6,99 +6,121 @@
 
 ## Where we are
 
-**The study now has a between-arm experimental contrast for the first time.** Every student is
-randomised at signup into `time-tight` or `time-generous`, stored on
-`course_enrollments.experimental_arm`, and the generous arm is a clean **2× time dilation** of the
-tight one. `lever` and `time_limit` in `events` are now derived server-side in every scoring route —
-previously they were read straight off the request body, so a devtools edit could forge arm
-membership. Students no longer choose their own lever anywhere in the app.
+**The experimental contrast is now verified working end-to-end in a browser, and the pilot database
+is empty.** `db/024_add_time_dose_arms.sql` was applied to live Neon, which unblocked student
+signup (it had been failing closed with Postgres 23514 on every attempt). Two students were then
+signed up through the real deployed UI, both were assigned an arm, and a played quiz round wrote
+`events.lever = 'time'` and `events.time_limit = 20` — the generous dose, derived server-side, not
+from the request body. That is the first end-to-end evidence the arm machinery actually works.
 
-**The app is deployed and live** at https://gamification-platform-six.vercel.app (demo, not the
-research deployment) with all ten env vars set and the Neon compute function deployed on its own
-credential.
+**Then, on explicit instruction, every table was emptied.** Instructors, courses, enrollments,
+students, events, content_items, sources and all board tables are at **0 rows**. This was a
+deliberate pre-pilot wipe, done in two passes, and it means there is currently no instructor
+account, no course, no join code and no content bank. Nobody can sign up until an instructor
+registers and creates a course.
 
-**What is half-built / not done:** ~~`db/024` is written but NOT APPLIED~~ — **applied 15 Aug 2026**;
-signup is no longer blocked at the DB level, though that has not yet been exercised in a browser.
-~~Nothing is pushed.~~ Everything is pushed. The design has **not been approved by Prof. Singh**. The
-content bank is nearly empty (8 approved items from one lecture), and the crossword time bonus is
-knowingly arm-confounded.
+**Still not done:** Prof. Singh has not approved the contrast. The `gemini-3.7-flash` model id is
+still unverified. A real signup-form defect was found and left unfixed (see "Open questions").
 
 ## Working tree
 
-- Branch `main`, **in sync with `origin/main`** (`e27ec19`). The two commits this checkpoint
-  originally recorded as unpushed — `d7eddfa` (generation models) and `0566136` (randomised arms) —
-  are pushed, along with the checkpoint commits that followed.
+- Branch `main`, **in sync with `origin/main`** at `98f2822`. Nothing unpushed.
+- Last three commits:
+  - `98f2822` chore: hard purge of all pilot content, students and events
+  - `8106b2b` chore: pre-pilot reset of instructor and course data
+  - `58fbe10` db: apply 024, widening the experimental_arm CHECK on live Neon
 - Working tree clean apart from `docs/meeting/Aug 11 at 4-03 PM.m4a`, untracked **deliberately**
   (the `.txt` transcript is committed; the audio is not).
 - **415 tests pass** (`npm test`). `npx tsc --noEmit` clean.
-- **`npm run build` is NOT a type gate** — `next.config.mjs` sets `ignoreBuildErrors: true`. Use
-  `npx tsc --noEmit`.
+- **`npm run build` is NOT a type gate** — `next.config.mjs` sets `ignoreBuildErrors: true`.
 
 ## In progress right now
 
-Nothing is half-edited; the package is committed and verified.
+Nothing is half-edited. Two background research questions were dispatched and **their answers were
+not yet received when this checkpoint was written** — if they are still wanted, they must be re-run:
 
-**`db/024_add_time_dose_arms.sql` was applied on 15 Aug 2026** to `withered-lab-66603855`
-(Gamification-pilot). Read-only preflight first confirmed the pre-state exactly as described here —
-the original three-value CHECK (`'time'`, `'adaptive'`, `'none'`) and one `course_enrollments` row at
-`'none'`. After: the five-value list, same one row, no rows moved. The applied-date is stamped in the
-file header the way `db/010` and `db/023` do, and `db/schema.sql:861` already carried the widened
-list. **Do not re-apply** — it is idempotent, so re-running is harmless, but it is done.
-
-That clears the DB-level blocker that made `assignExperimentalArm()` write `'time-tight'` against a
-three-value CHECK, raise 23514, and — because the student row and enrollment row share one CTE in
-`app/api/auth/signup/route.ts` — fail **every student signup closed, creating nothing**. Signup has
-**not** yet been exercised in a browser, so treat it as unblocked-in-the-database, not verified.
+1. **Throughput of the generation pipeline** — ANSWERED, recorded here so it is not re-derived:
+   - Flow: `app/instructor/courses/[id]/upload-actions.ts:11-46` (`createUploadSession`, S3 presigned
+     URL) → `:49-102` (`confirmUpload`, sets `status='processing'`, **fire-and-forget** POST to
+     `CONTENTPROCESSOR_URL`) → `neon-functions/content-processor.ts:28-58` (returns 200 immediately,
+     spawns background `processSource`) → `:60-279`.
+   - **There is no chunking.** The whole PDF goes to the Google Files API once
+     (`content-processor.ts:94`) and the file URI is reused. The per-page windowing in
+     `docs/architecture/generator-spec.md:54-69` is **designed but not built**.
+   - **Three sequential Gemini calls per source**, not two: MCQs, glossary/concepts, terms
+     (`content-processor.ts:139, 175, 222`). The MCQ prompt asks for 5 (`:122`).
+   - **No concurrency, no retry, no backoff, no rate limiting, no `maxDuration`, no AbortController.**
+     Sources process one at a time; DB pool maxes at 5.
+   - Real throughput reference: `Pitch_Session 12`, 26 pages → 15 MCQs
+     (`docs/architecture/generator-spec.md:8`).
+   - The model id is **hardcoded at `neon-functions/content-processor.ts:119`** and deliberately not
+     env-configurable, because that function deploys separately from the app. Lines 115-118 carry a
+     warning that a wrong id fails at request time and is swallowed.
+2. **`gemini-3.7-flash`** — ANSWERED. **The id is real, current and stable**, listed verbatim on
+   Google's model page (`ai.google.dev/gemini-api/docs/models`, page updated 14 Aug 2026) with its
+   own doc page. 1,048,576 input / 65,536 output context. **The hardcoded id is correct** — see
+   "Open questions" for what this means for the stuck source. Paid pricing $0.75/M in, $3.75/M out,
+   **doubling to $1.50/$3.75 on 1 Jan 2027**. A free tier exists.
+   **Free-tier RPM/RPD/TPM could not be verified** — Google no longer publishes a static table and
+   points to `aistudio.google.com/rate-limit`, which is account-specific and behind a login. Read it
+   from the project's own account.
+   **Free-tier input is used to train Google's models** ("Content used to improve our products");
+   only the paid tier carries "Content not used to improve our products". Fine for course material,
+   **never for student-derived data**.
 
 ## Decisions made this session
 
-- **The contrast is a TIME DOSE, not timer-vs-no-timer** — a no-timer control risks differential
-  attrition: the less engaging arm drops out, so the arms differ in *who remained*, which is
-  self-fulfilling and unfixable at analysis.
-- **Generous is a clean 2× dilation** (base, min AND step all scaled) — scaling base and min alone
-  would confound dose with the rate of tightening. Item 10/5/2 → 20/10/4; board 90/45/15 →
-  180/90/30; grid 360/180/30 → 720/360/60. Both arms floor at the same streak.
-- **The arm lives on `course_enrollments`, not `students`** — it is per-enrollment, which is what
-  "randomise at student level, within section" needs. (A migration agent caught this; the brief it
-  was given said `students.experimental_arm`, which does not exist.)
-- **`lever`/`time_limit` are server-derived, never from the request body** — `GameConfig` rehydrates
-  from `sessionStorage` and `configBelongsTo` only checks `ownerGameId`, so a devtools edit could
-  claim an arm and have it logged as truth. Arm membership is exactly what this project never trusts
-  from a client.
-- **An unassigned student plays inert and logs `lever: 'none'`** — excludable at analysis, never
-  silently seated in a live arm, never locked out.
-- **Adaptive difficulty leaves the UI, its engine code stays** — it had nothing to adapt on
-  (`difficulty` null across the bank, `empirical_p` zero). Does not reverse the "parked, not dead"
-  ruling.
-- **Crossword's arm-confounded time bonus is accepted** (~19 points/board) — it cannot be fixed
-  without removing the manipulation, since the window's only effect is bonus decay. The analysis
-  plan must arm-adjust crossword net.
-- **Generation models changed** to `gemini-3.7-flash` (deployed pipeline) and `gpt-5-mini` (scripts).
-- **Provenance records were deliberately NOT rewritten** — `scripts/import-terms.mjs`'s
-  `GENERATOR_MODEL`, the bake-off tables, and dated `HANDOFF.md` entries still say `gpt-4.1-mini`
-  because they record what actually generated existing rows.
-
-Full rationale for all of the above: `DECISIONS.md`, section "The experimental contrast".
+- **`db/024` applied to `withered-lab-66603855` (Gamification-pilot) on 15 Aug 2026** after a
+  read-only preflight confirmed the pre-state (three-value CHECK, one enrollment at `'none'`).
+  Applied-date stamped in the file header per the `db/010` / `db/023` pattern. `db/schema.sql:861`
+  already carried the widened five-value list, so there was no mirror drift.
+- **The pre-pilot reset was done as a committed, guarded script, not ad-hoc SQL** —
+  `scripts/reset-course-data.mjs`, transactional, dry-run by default, with guards asserting it never
+  touches protected tables. Ad-hoc SQL against live Neon leaves no record of what ran.
+- **Then the retire decision was explicitly overridden and everything was hard-deleted** —
+  `scripts/purge-pilot-data.mjs`, same shape, `--with-students` opt-in. The first pass retired 8
+  content items with `'pre-pilot-reset'`; the second pass deleted all 47 outright. **This override
+  was for pre-pilot test data only. The `AGENTS.md` retire rule still stands for real data.**
+- **All 12 events were deleted along with the 3 students** — chosen over the alternative of nulling
+  `events.student_id` to keep the rows. `events.student_id` is a real FK with `NO ACTION`, so there
+  is no way to drop a student and keep their events; a choice was unavoidable.
+- **Two students both drawing `time-generous` is not a bug** — `assignExperimentalArm()`
+  (`lib/game/experimental-arm.server.ts:19`) is a uniform `crypto.randomInt` draw. Checked rather
+  than assumed: 2000 draws gave 1029/971, and 7 arm unit tests pass.
 
 ## Open questions / blocked on
 
-- **Prof. Singh has not approved the contrast.** Three things need his sign-off because they shape
-  what the paper can claim: dose rather than presence/absence, the 2× magnitude, and that crossword
-  net is arm-confounded so primary outcomes must be timer-independent. The brief at
+- **A REAL DEFECT IN THE SIGNUP FORM, FOUND BUT NOT FIXED.** The two consent checkboxes in
+  `app/signup/page.tsx` are plain uncontrolled `required` inputs inside `<label>` wrappers, so a
+  click double-toggles (the label forwards the click to the input, which then fires its own). The
+  box can look ticked while React state is false, and the user sees *"Please agree to the research
+  consent to continue."* It took several attempts to sign up a student by hand. **110 students will
+  hit this unsupervised.** Fix before the pilot.
+- **`gemini-3.7-flash` is VERIFIED REAL** (15 Aug 2026, Google's official model page). The repo's
+  long-standing "unverified model id" warning is closed. **This invalidates the assumed cause of the
+  stuck source.** `src_fe2d738baaac7ecd` sat in `processing` forever and that was blamed on a bad
+  model id; the id is fine, so **the real cause is unknown and still present**. Candidates, none
+  investigated: the fire-and-forget POST in `confirmUpload` never arriving, the Neon compute function
+  erroring before its own catch, or the Files API upload hanging. The source itself was deleted in
+  the purge, so reproducing it means uploading a deck and watching. Note the pipeline has **no
+  timeout, no retry and no backoff**, so anything that hangs, hangs forever.
+- **The retire rule's stated justification is FALSE.** `AGENTS.md` says content items are retired
+  rather than deleted "because `events` holds a foreign key into them". **There is no such FK.**
+  Verified against `information_schema` on 15 Aug: `events` FKs to `students` only. Deleting 47
+  content items succeeded silently rather than erroring. The rule is still worth keeping — dangling
+  `events.content_item_id` would wreck analysis — but the database will not enforce it for you.
+- **Prof. Singh has not approved the contrast.** Three items need sign-off because they shape what
+  the paper can claim: dose rather than presence/absence, the 2× magnitude, and that crossword net
+  is arm-confounded so primary outcomes must be timer-independent. The brief at
   `docs/meeting/2026-08-10_between-arm-contrast-brief.md` **must be corrected first** — it still
   calls reviving the adaptive arm "cheapest", which is false.
-- **`gemini-3.7-flash` is unverified.** Confirm the id in Google AI Studio. A wrong id fails at
-  request time and `upload-actions.ts` swallows the error, so it looks like an upload stuck in
-  `processing` forever — which is what source `src_fe2d738baaac7ecd` ("Competing through joint
-  innovation HBR") is currently showing.
 - **The point of no return is the FIRST REAL STUDENT SIGNUP, not the course start.** Arm assignment
-  is one-shot per enrollment; re-randomising after collection begins destroys the contrast.
-- **Ethics/IRB** — the user has said it is being consulted and is not a blocker. Noted here only
-  because it is the one item that cannot be fixed retroactively if collection has already started.
+  is one-shot per enrollment; re-randomising after collection begins destroys the contrast. The
+  database being empty means that line has not been crossed.
+- **Ethics/IRB** — the user has said it is being consulted and is not a blocker.
 - **Instructor content actions are not ownership-scoped** — `retireItem`/`submitReviews` in
   `app/instructor/courses/[id]/actions.ts` take client ids with no course constraint. The obvious
-  fix does not work: `sources` has no `course_id`. Needs an additive migration. Nil blast radius
-  today (one instructor).
+  fix does not work: `sources` has no `course_id`. Needs an additive migration.
 - **No session revocation**, and `SESSION_MAX_AGE_SECONDS` is still 30 days.
 - **Region** — us-east-2 costs an Indian cohort ~200 ms round-trip inside a timed manipulation.
   Provision the real research database in ap-southeast-1.
@@ -108,56 +130,71 @@ Full rationale for all of the above: `DECISIONS.md`, section "The experimental c
 
 ## Next 3 actions
 
-1. ~~Apply `db/024`~~ — **done 15 Aug 2026.**
-2. **Exercise the arm end-to-end in a browser** (`db/024` unblocked this): sign up two students on
-   join code `CST-2026`, confirm signup now succeeds at all, confirm they land in different arms
-   (`select student_id, experimental_arm from course_enrollments`), and confirm `events.lever` and
-   `events.time_limit` match their assigned arm rather than anything the client sent. API-level
-   checks do not substitute here.
-3. **Correct and send the contrast brief** (`docs/meeting/2026-08-10_between-arm-contrast-brief.md`)
-   to Prof. Singh — fix the false "cheapest" claim about the adaptive arm first, and add the three
-   items needing his sign-off listed above.
+1. **Fix the signup consent checkboxes** in `app/signup/page.tsx` — make them controlled inputs bound
+   to React state via `onChange`, or stop the label from double-firing. Then verify **in a browser**,
+   not by unit test: the failure is a click-handling bug that static checks cannot see.
+2. **Recreate a working environment**, since the database is empty: register an instructor, create a
+   course with a join code, upload one deck, and confirm items reach the review queue. This also
+   settles the `gemini-3.7-flash` question empirically — if the id is wrong, the source will sit in
+   `processing` forever rather than erroring visibly.
+3. **Correct and send the contrast brief**
+   (`docs/meeting/2026-08-10_between-arm-contrast-brief.md`) to Prof. Singh — fix the false
+   "cheapest" claim about the adaptive arm first, and add the three items needing sign-off.
 
 ## Do not redo
 
 **From this session:**
 
-- **Do not make the arm a client choice again.** The picker was removed from `/game-setup`,
-  `app/games/match/page.tsx` and `app/games/word/page.tsx` on purpose.
+- **Do not re-apply `db/024`.** Applied 15 Aug 2026, header stamped. It is idempotent so a re-run is
+  harmless, but it is done.
+- **Do not go looking for the content bank, the test students, or the event history.** They were
+  deliberately deleted on 15 Aug. Every table is at 0 rows. This is not data loss to investigate.
+- **Do not re-verify the arm randomisation by signing up students in pairs.** Two students landing
+  in the same arm is a coin flip (p=0.25). It was checked properly: 2000-draw distribution plus the
+  unit tests in `tests/experimental-arm.test.ts`.
+- **Do not trust the claim that `events` has a foreign key into `content_items`.** It does not.
+- **Do not use `form_input` to tick the signup consent checkboxes when testing** — it sets the DOM
+  property without notifying React, and submit then fails with the research-consent error. Only a
+  real click reaches React state. Related: the page silently jumps to 200% browser zoom mid-session,
+  so **re-screenshot immediately before every coordinate click** — several "submit" clicks landed on
+  the consent row instead and toggled it back off.
+- **Do not treat a Neon `ENOTFOUND` as a real failure.** DNS to
+  `ep-flat-base-axz2j4d8-pooler.c-4.us-east-2.aws.neon.tech` failed intermittently three times and
+  resolved fine on retry. Scripts should be re-run, not debugged.
+- **Do not put the DB helper scripts in the scratchpad** — `pg` resolves from the repo's
+  `node_modules`, so a script run from elsewhere dies with `Cannot find module 'pg'`.
+
+**Carried forward:**
+
+- Do not make the arm a client choice again. The picker was removed from `/game-setup`,
+  `app/games/match/page.tsx` and `app/games/word/page.tsx` on purpose — confirmed still absent in the
+  browser on 15 Aug; the page now shows a fixed "Time Pressure".
 - **Do not read `lever` or `time_limit` from the request body** in any scoring route. Use
-  `getCurrentStudentArm()` + `resolveArmLever`/`resolveArmTimeDose` +
-  `lib/game/round-lever.ts`. `app/api/answer/route.ts` is the reference implementation.
-- **Do not scale only `TIME_BASE`/`TIME_MIN` and leave `TIME_STEP`** — that confounds dose with
-  ramp rate. All three scale together.
-- **Do not "fix" crossword's time bonus to be dose-independent** — the window is crossword's only
-  lever effect, so that would silently drop crossword out of the contrast. Decided, recorded.
+  `getCurrentStudentArm()` + `resolveArmLever`/`resolveArmTimeDose` + `lib/game/round-lever.ts`.
+  `app/api/answer/route.ts` is the reference implementation.
+- **Do not scale only `TIME_BASE`/`TIME_MIN` and leave `TIME_STEP`** — that confounds dose with ramp
+  rate. All three scale together.
+- **Do not "fix" crossword's time bonus to be dose-independent** — decided and recorded.
 - **Do not delete `resolveLever`'s `'adaptive'` branch or `LeverSupport`'s `'both'`.**
 - **Do not rewrite `scripts/import-terms.mjs`'s `GENERATOR_MODEL`** or the measured bake-off tables
   to the new model ids — they are provenance, not configuration.
 - **Do not put `experimental_arm` on `students`.** It is per-enrollment by design.
 - **Do not try to write route-level execution tests** — routes import `next/server` and `npm test` is
-  plain `node --test` with no resolver; adding one means adding tooling `AGENTS.md` forbids.
-- **Subagents died twice mid-package this session** (connection loss, then session limit), once
-  leaving a route with added imports above code still trusting the client — type-clean and
-  test-green. **Audit the tree after any agent failure; static checks will not catch this.**
-
-**Carried forward:**
-
+  plain `node --test` with no resolver.
 - Do not reopen crossword's difficulty lever; do not rebuild the check mechanic as always-auto-correct.
 - **Do not "improve" the atomic check claim back into a read-then-write with a smarter index key.**
 - Do not re-widen check scoping to the token TTL. **Do not add `'timeout'` to `terminal_reason`.**
 - **Do not treat LLM-simulated difficulty as calibrated** without the validation study.
-- **Do not trust "static checks pass" as evidence a change works.** **Open a browser.**
-- **Do not re-investigate the "missing" 192 content items** — settled: two Neon projects, the docs
-  described the archived `ancient-brook-62806105`. Nothing was deleted.
+- **Do not trust "static checks pass" as evidence a change works.** **Open a browser.** This session
+  is the proof: 415 green tests and a clean `tsc` said nothing about signup being dead, and nothing
+  about the consent checkbox being unclickable.
+- **Do not re-investigate the "missing" 192 content items** — settled: two Neon projects.
 - **Do not read `.env.local`** — denied in `.claude/settings.local.json`. Use
   `node --env-file=.env.local` to run things without seeing values.
 - **Do not pipe a generated secret into `vercel env add` without recording it** — CLI 59 defaults to
-  `Sensitive`, which is write-only. Use `--no-sensitive` for anything a human must later type.
-  `vercel env pull` also defaults to the **development** environment; pass `--environment=production`.
+  `Sensitive`, which is write-only. Use `--no-sensitive`. `vercel env pull` also defaults to the
+  **development** environment; pass `--environment=production`.
 - Do not rewrite the 2-stage generation prompts in `content-processor.ts`, the O(N) batch selection
   loop in `review-queue.tsx`, or remove the `disabled` cascades in the review UI.
-- Do not re-run the five-model crossword-vs-Connections RFC. Do not rebuild Connections. Do not fix
-  board layout markup without killing the dev cache. Do not render `distractors` as board tiles. Do
-  not force-push over `d4fee8c`. **Do not `git add -A`** — course-material PDFs sit in the working
-  tree; stage by name.
+- Do not re-run the five-model crossword-vs-Connections RFC. Do not rebuild Connections. Do not
+  force-push over `d4fee8c`. **Do not `git add -A`** — course-material PDFs sit in the working tree.

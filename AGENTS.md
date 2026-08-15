@@ -51,6 +51,9 @@ generous is a 2× time dilation of tight. Until 15 Aug there was **no assignment
 picked their own lever per round in client state, and `experimental_arm` was a hardcoded `'none'`
 that nothing read. Design and rationale: `DECISIONS.md` § "The experimental contrast".
 
+**The pilot database is empty as of 15 Aug 2026** — every table, 0 rows, deliberately. No instructor,
+no course, no join code, no content bank. See `HANDOFF.md` §28.
+
 **Three things still need Prof. Singh**, because they shape what the paper can claim: dose rather
 than timer-vs-no-timer, the 2× magnitude, and that crossword's net score is arm-confounded so
 primary outcomes must be timer-independent. The brief at
@@ -79,7 +82,10 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
   "done" is not sufficient evidence on this class of change — the first attempt at quiz hardening
   reported success while the answer key still shipped in the client bundle.
 - **Migrations are additive only.** Read-only preflight against live Neon first; content items are
-  retired, never deleted, because `events` holds a foreign key into them.
+  retired, never deleted, because `events.content_item_id` would otherwise dangle and the event log
+  is the deliverable. **This is a convention the database does not enforce** — there is no FK from
+  `events` to `content_items` (verified 15 Aug 2026); a delete will succeed silently. `events` has
+  exactly one FK, to `students`, which is why a student cannot be deleted while their events exist.
 - **Any claim destined for the paper cites a source in `docs/literature/` or is marked unverified.**
 - **Read the transcript, not the summary.** Anything stated as a supervisor decision cites a file in
   `docs/meeting/`. Five drifts were found on 30 Jul by re-reading one.
