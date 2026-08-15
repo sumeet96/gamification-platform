@@ -130,7 +130,27 @@ not yet received when this checkpoint was written** — if they are still wanted
 - **Instructor content actions are not ownership-scoped** — `retireItem`/`submitReviews` in
   `app/instructor/courses/[id]/actions.ts` take client ids with no course constraint. The obvious
   fix does not work: `sources` has no `course_id`. Needs an additive migration.
-- **No session revocation**, and `SESSION_MAX_AGE_SECONDS` is still 30 days.
+- **No session revocation, and it is structural — not an oversight to patch in one line.**
+  Investigated 15 Aug 2026 after a deleted instructor's session was observed still rendering
+  `/instructor` with "Create New Course" available.
+  - `lib/auth/session.ts:1-3` states the design: a **stateless signed cookie with no server-side
+    session store**. `readSession` (`:51-73`) verifies HMAC signature and `exp` and nothing else.
+  - **No code path in the auth chain does a DB existence check.** `getCurrentInstructor`
+    (`lib/auth/current-instructor.ts:4-14`) checks the signature and an `i_` id prefix.
+    `getCurrentStudent` (`lib/auth/current-student.ts:10-14`) checks the signature. `proxy.ts:24`
+    gates the whole app on `readSession` alone.
+  - **Therefore deleting a user does not log them out**, and there is no revocation mechanism of any
+    kind. The only lever is rotating `SESSION_SECRET`, which invalidates **every** session at once.
+    `SESSION_MAX_AGE_SECONDS` is 30 days, so a leaked or withdrawn cookie stays valid that long.
+  - **Blast radius is limited by foreign keys, not by auth.** `courses.instructor_id` FKs to
+    `instructors` and `events.student_id` FKs to `students`, so a deleted user's *writes* fail at the
+    database. They get an authenticated but broken UI. **How that failure surfaces to the user is
+    untested.**
+  - **The ethics angle is the sharp one:** a participant exercising the right to withdraw cannot have
+    access revoked without logging out the whole cohort or waiting up to 30 days.
+  - **Any fix has a research-validity cost to weigh:** adding a DB lookup per request puts a round
+    trip on the hot path of a *timed* manipulation, and region latency is already a known concern.
+    Prefer shortening the TTL, or checking only on instructor/sensitive paths, over a blanket check.
 - **Region** — us-east-2 costs an Indian cohort ~200 ms round-trip inside a timed manipulation.
   Provision the real research database in ap-southeast-1.
 - **`AGENTS.md` still has the "1 Aug" date error** for the dropped adaptive lever (the only sourced
