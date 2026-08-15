@@ -35,6 +35,12 @@ create table if not exists students (
   gender         text,
   education      text,
   learning_goals text,
+  -- Institution-issued roll number, e.g. 'G25111'. Added by db/025. Stored
+  -- ALREADY NORMALISED by lib/identity/roll-number.ts. Nullable on purpose:
+  -- presence is guaranteed structurally by the signup statement, which selects
+  -- it from the claimed roster row, so NOT NULL would only add a way for a
+  -- future seed or demo account to fail hard. See db/025 for the full argument.
+  roll_number    text,
   consented_at   timestamptz,               -- null means consent not given; never defaulted
   created_at     timestamptz default now()
 );
@@ -42,6 +48,28 @@ create table if not exists students (
 -- Case-insensitive uniqueness backstop — see db/001_add_students.sql for why
 -- this is an expression index rather than a plain `unique` on the column.
 create unique index if not exists students_email_lower_idx on students (lower(email));
+
+-- One roll number, one person, case-insensitively (db/025). This is what stops
+-- one human minting several accounts with plus-addressed emails and drawing an
+-- independent experimental arm on each. Partial so rows without a roll number
+-- do not collide with each other.
+create unique index if not exists students_roll_number_upper_idx
+  on students (upper(roll_number))
+  where roll_number is not null;
+
+-- Exists purely to be a valid target for course_roster's composite foreign key
+-- (db/025). id is already the primary key, so this constrains nothing new.
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'students_id_roll_number_key'
+      and conrelid = 'students'::regclass
+  ) then
+    alter table students
+      add constraint students_id_roll_number_key unique (id, roll_number);
+  end if;
+end $$;
 
 -- Per-interaction event log — the research dataset (per-question grain + round/session markers).
 create table if not exists events (
@@ -860,6 +888,54 @@ create table if not exists course_enrollments (
   -- Widened to include 'time-tight' / 'time-generous' by db/024; see that file for why.
   experimental_arm text not null check (experimental_arm in ('time', 'adaptive', 'none', 'time-tight', 'time-generous')),
   enrolled_at      timestamptz default now(),
-  
+
   primary key (student_id, course_id)
 );
+
+-- Roster allowlist (db/025). The instructor loads the class list; signup CLAIMS
+-- an unclaimed entry as part of the same statement that creates the student and
+-- the enrollment. `where claimed_by is null` in that UPDATE is itself the lock —
+-- a concurrent second claim blocks, then matches zero rows, so no account is
+-- created. There is deliberately no application-level "is it claimed?" read in
+-- the decision path.
+--
+-- roll_number is stored ALREADY NORMALISED by lib/identity/roll-number.ts, the
+-- same function signup runs on what the student types. If those two diverge, no
+-- student can match any roster row.
+create table if not exists course_roster (
+  course_id    bigint      not null references courses(id),
+  roll_number  text        not null,
+  full_name    text,
+  -- No standalone FK: the composite one below is strictly stronger.
+  claimed_by   text,
+  claimed_at   timestamptz,
+  added_by     text        references instructors(id),
+  added_at     timestamptz not null default now(),
+
+  primary key (course_id, roll_number),
+
+  -- A half-written claim must not be representable.
+  constraint course_roster_claim_pair_check
+    check ((claimed_by is null) = (claimed_at is null)),
+
+  -- The stored key must already be canonical. lib/identity/roll-number.ts emits
+  -- exactly [A-Z0-9]+, so this rejects nothing the app can produce -- it catches
+  -- a writer that bypasses the normaliser, which would otherwise store an
+  -- unmatchable key and lock that student out silently.
+  constraint course_roster_roll_number_normalised_check
+    check (roll_number ~ '^[A-Z0-9]+$'),
+
+  -- A claim must be BY the student whose own roll number this is, so a student
+  -- holding one roll can never claim a roster row for another. MATCH SIMPLE, so
+  -- unclaimed rows are exempt.
+  constraint course_roster_claimed_by_roll_fkey
+    foreign key (claimed_by, roll_number)
+    references students (id, roll_number)
+    deferrable initially deferred
+);
+
+-- One claim per student per course, enforced at the table rather than left as a
+-- consequence of students_roll_number_upper_idx.
+create unique index if not exists course_roster_claimed_by_idx
+  on course_roster (course_id, claimed_by)
+  where claimed_by is not null;
