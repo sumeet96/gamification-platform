@@ -45,19 +45,24 @@ say so rather than silently following one.
 
 ## The open research question
 
-**The between-arm experimental contrast is undecided, and it is the top blocker.** Each student was
-to get exactly one adaptivity lever — adaptive difficulty or time pressure, never both — and that
-split *was* the independent variable. The adaptive lever was reportedly dropped on 1 Aug, leaving
-nothing established to vary between conditions. Without a contrast there is no experiment, only an
-instrumented app.
+**A contrast exists in code as of 15 Aug 2026, but the supervisor has not approved it.** Students are
+randomised at signup into `time-tight` or `time-generous` on `course_enrollments.experimental_arm`;
+generous is a 2× time dilation of tight. Until 15 Aug there was **no assignment at all** — students
+picked their own lever per round in client state, and `experimental_arm` was a hardcoded `'none'`
+that nothing read. Design and rationale: `DECISIONS.md` § "The experimental contrast".
 
-It was the stated top item for the 4 Aug meeting and **does not appear in that transcript at all**
-(`docs/meeting/Aug 4 at 3-31 PM.txt`). Two packages have shipped since, so build work has overtaken
-the design. Connections ships `lever: 'none'` and therefore produces **no experimental data** — an
-engagement tile, not a study arm. If that is still true at pilot start, the methods section must say
-so rather than let it be assumed in.
+**Three things still need Prof. Singh**, because they shape what the paper can claim: dose rather
+than timer-vs-no-timer, the 2× magnitude, and that crossword's net score is arm-confounded so
+primary outcomes must be timer-independent. The brief at
+`docs/meeting/2026-08-10_between-arm-contrast-brief.md` is uncorrected and unsent.
 
-Do not soften this entry. Full status: `docs/PROJECT_MAP.md` §4 and `HANDOFF.md` §20.
+**The point of no return is the first real student signup, not the course start** — assignment is
+one-shot per enrollment and re-randomising after collection destroys the contrast.
+
+Connections ships `lever: 'none'` and produces **no experimental data** — an engagement tile, not a
+study arm. Crossword carries the dose but its time bonus is arm-confounded by design.
+
+Do not soften this entry. Full status: `docs/PROJECT_MAP.md` §4, `HANDOFF.md` §27.
 
 ## Rules that bind
 

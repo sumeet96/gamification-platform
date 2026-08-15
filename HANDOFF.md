@@ -1440,3 +1440,58 @@ noting that `next.config.mjs` sets `ignoreBuildErrors: true`, so the build had n
 
 **Method note.** The `reviewer` and `codex-review` passes found what unit tests could not, and the
 deploy found what both missed. Five packages have now passed every static check while broken.
+
+## 27. The study gets an experimental contrast, and four defects found on the way (15 Aug 2026)
+
+**The arc:** the top blocker since 4 Aug — "there is no between-arm contrast" — is now closed in
+code, though not yet approved by the supervisor. Along the way a browser test answered a question
+nobody had asked properly: *do the instructor's approved questions actually reach students?*
+
+**They did not.** A live student walkthrough on the deployed app served
+"What is 'the cloud' in computing?" — a built-in seed question — while `/api/questions` reported
+`{"source":"seed"}`. Root cause: `content_items` in the pilot database was missing `difficulty` and
+`simulated_p`, because `db/005` and `db/006` were never applied when that project was created on
+12 Aug. The quiz query selected `difficulty`, threw on every request, was caught, and fell back to
+the seed bank — visible only in the Vercel log. The route's own comment had predicted exactly this
+("that previously masked db/006 not being applied"). Applied both migrations; the MitiMeth questions
+now serve. **All 14 tables were present and 21 of 23 columns — the failure was two columns wide.**
+
+**What the walkthrough also found:** the student *chose their own lever* on `/game-setup`, per round.
+A scout of the lever architecture then established the full picture — `course_enrollments.experimental_arm`
+was written as a hardcoded `'none'` at signup and **read nowhere in the repo**, the lever lived
+entirely in client React state and `sessionStorage`, and `events.lever` recorded the client's
+unvalidated claim. The split that `AGENTS.md` had described as the independent variable had never
+existed in the running system at all.
+
+**The design now built** (full rationale in `DECISIONS.md`): a **time dose**. Both arms get a
+countdown; `time-generous` is a clean 2× dilation of `time-tight`, with base, minimum and step all
+scaled so both arms floor at the same streak and only absolute time differs. A no-timer control was
+rejected for differential attrition; scaling base and minimum alone was rejected for confounding
+dose with ramp rate. The arm is drawn once at signup with `crypto.randomInt`, written in the same
+CTE as the student row, and lives on the **enrollment**, not the student — which is what randomising
+within section needs, and which a migration agent caught after being briefed with the wrong table.
+
+**Four review findings, from two model families.** Codex and the in-house reviewer independently
+found that all three round-based scoring routes read `lever` and `time_limit` off the request body:
+since `GameConfig` rehydrates from `sessionStorage` and `configBelongsTo` only checks `ownerGameId`,
+a devtools edit could claim an arm and have it logged as truth. Both are now server-derived via
+`lib/game/round-lever.ts`, which replays the round's own events to recover the streak and fails open
+to the *slower* window. Crossword's `board_complete` had hardcoded `lever: 'time'`, so unassigned
+students logged a live arm there and `'none'` everywhere else — one student, contradictory rows.
+
+**A finding neither model was asked for:** crossword's time bonus pays in full inside the window, so
+the generous arm earns ~19 more points per board for identical play. It cannot be fixed without
+removing the manipulation — crossword's clock counts up and never terminates, so the window's only
+effect *is* bonus decay. Accepted deliberately; the analysis plan must arm-adjust crossword net and
+lean on timer-independent outcomes.
+
+**Two subagents died mid-package** (connection loss, then a session limit). One left
+`app/api/word/answer/route.ts` with the new imports added above code that still trusted the client —
+type-clean, 408 tests green, and completely wrong. It was caught by reading the file, not by any
+check. The remaining work was finished by hand.
+
+**Also this session:** generation models moved to `gemini-3.7-flash` and `gpt-5-mini`, with
+provenance records deliberately left alone; `SESSION_SECRET` was rotated after being found in
+plaintext in a scratch file; and the reversibility of every unapproved decision was assessed — the
+conclusion being that the point of no return is the **first real student signup**, not the course
+start, because arm assignment is one-shot per enrollment.
