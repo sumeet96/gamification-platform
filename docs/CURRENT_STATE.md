@@ -17,16 +17,17 @@ membership. Students no longer choose their own lever anywhere in the app.
 research deployment) with all ten env vars set and the Neon compute function deployed on its own
 credential.
 
-**What is half-built / not done:** `db/024` is written but **NOT APPLIED**, and student signup fails
-closed until it is. Nothing is pushed. The design has **not been approved by Prof. Singh**. The
+**What is half-built / not done:** ~~`db/024` is written but NOT APPLIED~~ — **applied 15 Aug 2026**;
+signup is no longer blocked at the DB level, though that has not yet been exercised in a browser.
+~~Nothing is pushed.~~ Everything is pushed. The design has **not been approved by Prof. Singh**. The
 content bank is nearly empty (8 approved items from one lecture), and the crossword time bonus is
 knowingly arm-confounded.
 
 ## Working tree
 
-- Branch `main`. **Two commits ahead of `origin/main` — NOT PUSHED.**
-  - `d7eddfa` chore: move generation to gemini-3.7-flash and gpt-5-mini
-  - `0566136` feat: randomised experimental arms with a 2x time dose
+- Branch `main`, **in sync with `origin/main`** (`e27ec19`). The two commits this checkpoint
+  originally recorded as unpushed — `d7eddfa` (generation models) and `0566136` (randomised arms) —
+  are pushed, along with the checkpoint commits that followed.
 - Working tree clean apart from `docs/meeting/Aug 11 at 4-03 PM.m4a`, untracked **deliberately**
   (the `.txt` transcript is committed; the audio is not).
 - **415 tests pass** (`npm test`). `npx tsc --noEmit` clean.
@@ -35,20 +36,19 @@ knowingly arm-confounded.
 
 ## In progress right now
 
-Nothing is half-edited; the package is committed and verified. **The immediate blocker is that
-`db/024_add_time_dose_arms.sql` has not been applied.** Until it is, `assignExperimentalArm()`
-writes `'time-tight'` against a three-value CHECK, Postgres raises 23514, and because the student row
-and enrollment row share one CTE in `app/api/auth/signup/route.ts`, **every student signup 500s and
-creates nothing**.
+Nothing is half-edited; the package is committed and verified.
 
-Apply it (read-only preflight first, as this repo always does):
+**`db/024_add_time_dose_arms.sql` was applied on 15 Aug 2026** to `withered-lab-66603855`
+(Gamification-pilot). Read-only preflight first confirmed the pre-state exactly as described here —
+the original three-value CHECK (`'time'`, `'adaptive'`, `'none'`) and one `course_enrollments` row at
+`'none'`. After: the five-value list, same one row, no rows moved. The applied-date is stamped in the
+file header the way `db/010` and `db/023` do, and `db/schema.sql:861` already carried the widened
+list. **Do not re-apply** — it is idempotent, so re-running is harmless, but it is done.
 
-```
-node --env-file=.env.local -e "const{Pool}=require('pg'),fs=require('fs');const p=new Pool({connectionString:process.env.DATABASE_URL});(async()=>{await p.query(fs.readFileSync('db/024_add_time_dose_arms.sql','utf8'));console.log('024 applied');await p.end()})()"
-```
-
-Then verify with the read-only block at the foot of that file, and record the applied-date in its
-header the way `db/010` and `db/023` do.
+That clears the DB-level blocker that made `assignExperimentalArm()` write `'time-tight'` against a
+three-value CHECK, raise 23514, and — because the student row and enrollment row share one CTE in
+`app/api/auth/signup/route.ts` — fail **every student signup closed, creating nothing**. Signup has
+**not** yet been exercised in a browser, so treat it as unblocked-in-the-database, not verified.
 
 ## Decisions made this session
 
@@ -108,15 +108,15 @@ Full rationale for all of the above: `DECISIONS.md`, section "The experimental c
 
 ## Next 3 actions
 
-1. **Apply `db/024`** with the command in "In progress right now", then verify with that file's
-   read-only block and stamp its header. Signup is dead until this runs.
-2. **Correct and send the contrast brief** (`docs/meeting/2026-08-10_between-arm-contrast-brief.md`)
+1. ~~Apply `db/024`~~ — **done 15 Aug 2026.**
+2. **Exercise the arm end-to-end in a browser** (`db/024` unblocked this): sign up two students on
+   join code `CST-2026`, confirm signup now succeeds at all, confirm they land in different arms
+   (`select student_id, experimental_arm from course_enrollments`), and confirm `events.lever` and
+   `events.time_limit` match their assigned arm rather than anything the client sent. API-level
+   checks do not substitute here.
+3. **Correct and send the contrast brief** (`docs/meeting/2026-08-10_between-arm-contrast-brief.md`)
    to Prof. Singh — fix the false "cheapest" claim about the adaptive arm first, and add the three
    items needing his sign-off listed above.
-3. **Push** (`git push origin main`, 2 commits) and then exercise the arm end-to-end in a browser:
-   sign up two students on join code `CST-2026`, confirm they land in different arms
-   (`select student_id, experimental_arm from course_enrollments`), and confirm `events.lever` and
-   `events.time_limit` match their assigned arm rather than anything the client sent.
 
 ## Do not redo
 

@@ -9,7 +9,13 @@
 -- migration targets the real column; the discrepancy is flagged here so it
 -- is not silently carried forward.
 --
--- NOT YET APPLIED.
+-- APPLIED to Neon project withered-lab-66603855 (Gamification-pilot, the pilot
+-- baseline environment) on 15 Aug 2026. Verified after: the constraint carries
+-- the five-value IN-list below, and this file moved no rows -- course_enrollments
+-- stood at one row, arm 'none', both before and after. Before the run the
+-- constraint was the original three-value list ('time', 'adaptive', 'none') from
+-- db/022, which is why assignExperimentalArm() writing 'time-tight' had been
+-- raising 23514 and failing every student signup closed.
 --
 -- Additive/redefinition only: no column dropped or narrowed, no row
 -- touched, no UPDATE in this file. Postgres has no `alter constraint`, so
