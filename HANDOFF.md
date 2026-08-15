@@ -1567,3 +1567,11 @@ pipeline has no timeout, no retry and no backoff, so whatever hangs, hangs forev
 while checking: free-tier Gemini input **is** used to train Google's models; only the paid tier
 carries the no-training guarantee. That is fine for course material and disqualifying for anything
 student-derived.
+
+**Free-tier limits, and a better hypothesis for the stuck source.** The AI Studio rate-limit page for
+this project's account (read 15 Aug 2026) gives `gemini-3.7-flash` **RPM 5, RPD 20, TPM ~250K**. RPD
+20 is the binding constraint: the pipeline makes three calls per source, so a day's uploads cap out
+around **six decks**, and ten in one day is impossible on the free tier. This also supplies a more
+likely cause for `src_fe2d738baaac7ecd` than the model id ever was — **a 429 against the 20/day cap**
+would present exactly as observed, because the pipeline has no retry, no backoff and no timeout, and
+`upload-actions.ts` swallows the trigger error. Unconfirmed; test with a single upload on a fresh day.

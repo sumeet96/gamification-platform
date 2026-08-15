@@ -61,9 +61,14 @@ not yet received when this checkpoint was written** — if they are still wanted
    own doc page. 1,048,576 input / 65,536 output context. **The hardcoded id is correct** — see
    "Open questions" for what this means for the stuck source. Paid pricing $0.75/M in, $3.75/M out,
    **doubling to $1.50/$3.75 on 1 Jan 2027**. A free tier exists.
-   **Free-tier RPM/RPD/TPM could not be verified** — Google no longer publishes a static table and
-   points to `aistudio.google.com/rate-limit`, which is account-specific and behind a login. Read it
-   from the project's own account.
+   **Free-tier limits, read off this project's own AI Studio rate-limit page on 15 Aug 2026:
+   RPM 5, RPD 20, TPM ~250K** (the TPM figure is read off an unlabelled chart gridline, so treat it
+   as approximate; RPM and RPD sit on labelled ticks). Google no longer publishes a static table —
+   these are account- and tier-specific, so re-read `aistudio.google.com/rate-limit` rather than
+   trusting these numbers after any tier change.
+   **RPD 20 is the binding constraint and it is small.** The pipeline makes **3 calls per source**,
+   so a day's uploads cap out at **~6 decks** (18 calls), or 5 if the Files API upload counts too.
+   10 decks in one day is not possible on the free tier.
    **Free-tier input is used to train Google's models** ("Content used to improve our products");
    only the paid tier carries "Content not used to improve our products". Fine for course material,
    **never for student-derived data**.
@@ -99,11 +104,15 @@ not yet received when this checkpoint was written** — if they are still wanted
 - **`gemini-3.7-flash` is VERIFIED REAL** (15 Aug 2026, Google's official model page). The repo's
   long-standing "unverified model id" warning is closed. **This invalidates the assumed cause of the
   stuck source.** `src_fe2d738baaac7ecd` sat in `processing` forever and that was blamed on a bad
-  model id; the id is fine, so **the real cause is unknown and still present**. Candidates, none
-  investigated: the fire-and-forget POST in `confirmUpload` never arriving, the Neon compute function
-  erroring before its own catch, or the Files API upload hanging. The source itself was deleted in
-  the purge, so reproducing it means uploading a deck and watching. Note the pipeline has **no
-  timeout, no retry and no backoff**, so anything that hangs, hangs forever.
+  model id; the id is fine, so **the real cause is unknown and still present**.
+  **Leading hypothesis, not yet confirmed: a 429 from the free-tier RPD cap of 20.** The pipeline has
+  no retry, no backoff and no timeout, and `upload-actions.ts` swallows the trigger error, so a rate
+  limit would present as exactly what was seen — an upload wedged in `processing` forever, with no
+  visible error. Two sources were uploaded on 14 Aug in the same session as other generation work,
+  which is plausibly over 20 requests. **Test this by uploading one deck on a fresh day and watching
+  it reach `ready`**, before concluding anything about the pipeline itself. Other candidates, none
+  investigated: the fire-and-forget POST never arriving, or the Files API upload hanging. The source
+  itself was deleted in the purge.
 - **The retire rule's stated justification is FALSE.** `AGENTS.md` says content items are retired
   rather than deleted "because `events` holds a foreign key into them". **There is no such FK.**
   Verified against `information_schema` on 15 Aug: `events` FKs to `students` only. Deleting 47
