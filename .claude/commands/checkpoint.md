@@ -7,7 +7,10 @@ Write a handoff checkpoint so this session can be closed and a brand-new one can
 
 Extra context from the user: $ARGUMENTS
 
-Do this yourself — do not delegate, you are the only one who knows what happened in this session.
+**Write `docs/CURRENT_STATE.md` yourself — never delegate step 2.** You are the only one who knows
+what was tried and abandoned, what a subagent reported versus what it actually wrote, and which
+assumptions turned out wrong. A subagent would summarise the diff, which is the part git already
+records. Step 3 has its own rule; see there.
 
 1. Run `git status --short` and `git log --oneline -3` for ground truth.
 2. Overwrite `docs/CURRENT_STATE.md` with the following. Be specific: names of files, functions, and
@@ -40,9 +43,21 @@ Do this yourself — do not delegate, you are the only one who knows what happen
 <paths already explored and rejected, so the next session does not repeat them>
 ```
 
-3. If anything in this session changed the project's direction, rules, or architecture, also spawn
-   `scribe` to fold that into `HANDOFF.md` (chronology) and, if a rule or ruling changed,
-   `AGENTS.md` / `DECISIONS.md`. Routine progress does not need this. **`AGENTS.md` and `CLAUDE.md`
-   load on every session and are kept under ~195 lines combined — put detail in `docs/`, not there.**
-4. Reply with only: the path written, the "Next 3 actions" list, and whether HANDOFF.md was updated.
-   Nothing else.
+3. If anything in this session changed the project's direction, rules, or architecture, fold it into
+   `HANDOFF.md` (chronology) and, if a rule or ruling changed, `AGENTS.md` / `DECISIONS.md`. Routine
+   progress does not need this.
+
+   **Delegate this step to `scribe` only when the session was routine** — a scoped build, a bug fix,
+   work whose story survives being read off the diff. Give `scribe` the specifics; it cannot see your
+   conversation.
+
+   **Write it yourself when the session's value is in what is NOT in the diff:** a design decision and
+   the option you rejected, a defect a review found and why it mattered, a subagent that died leaving
+   partial work, a documented fact that turned out false, anything you got wrong and corrected. That
+   is precisely the material a fresh session cannot recover, and summarising it second-hand loses it.
+
+   **`AGENTS.md` and `CLAUDE.md` load on every session and are kept under ~195 lines combined — put
+   detail in `docs/`, not there.** When an entry in `AGENTS.md` is overtaken by events, rewrite it to
+   say what is true now; do not soften it and do not delete the history — that belongs in `HANDOFF.md`.
+4. Reply with only: the path written, the "Next 3 actions" list, and whether HANDOFF.md was updated
+   (and if so, whether by you or by `scribe`). Nothing else.
