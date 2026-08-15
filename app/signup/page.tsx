@@ -26,6 +26,10 @@ export default function Signup() {
     learningGoals: '',
   })
   
+  // Both consent boxes are controlled. The terms box used to be uncontrolled
+  // and validated only by the native `required` attribute, which meant
+  // handleSubmit -- which validates everything else -- never saw it.
+  const [termsAccepted, setTermsAccepted] = useState(false)
   const [consent, setConsent] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState('')
@@ -47,6 +51,10 @@ export default function Signup() {
     }
     if (formData.password !== formData.confirmPassword) {
       setConfirmPasswordError('Passwords do not match.')
+      return
+    }
+    if (!termsAccepted) {
+      setError('Please agree to the Terms of Service and Privacy Policy to continue.')
       return
     }
     if (role === 'student' && !consent) {
@@ -396,6 +404,8 @@ export default function Signup() {
             <label className="flex items-start gap-3 cursor-pointer">
               <input
                 type="checkbox"
+                checked={termsAccepted}
+                onChange={(e) => setTermsAccepted(e.target.checked)}
                 className="w-5 h-5 rounded accent-emerald-500 mt-0.5"
                 required
               />
