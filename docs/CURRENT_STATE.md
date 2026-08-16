@@ -48,9 +48,11 @@ claim status → single-entry removal that refuses when `claimed_by is not null`
 button. Follow `actions.ts`'s `{success, error}` return convention, **not** `upload-actions.ts`, which
 throws. Ownership-check the course exactly as `upload-actions.ts:19-20` does.
 
-**One question blocks the parser contract and was asked but not answered** (see Open questions): the
-paste is assumed **roll number first, name second**. If Prof. Singh's list is name-first, every line is
-silently rejected as a header row.
+**The paste column order is unknown and is NOT a blocker** — resolved by design rather than by asking.
+`parseRosterPaste` currently assumes roll-first; change it to **detect** the roll-number column (if
+field 1 fails `isPlausibleRollNumber` and field 2 passes, field 2 is the roll and field 1 is the name).
+That handles roll-first and name-first alike. Do this in `lib/identity/roll-number.ts` with tests
+before building the UI on top of it.
 
 The insert is already designed:
 
