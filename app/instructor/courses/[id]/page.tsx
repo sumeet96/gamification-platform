@@ -2,7 +2,7 @@ import { redirect } from 'next/navigation'
 import { getSql } from '@/lib/db/client'
 import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 import GlassPanel from '@/components/GlassPanel'
-import { ChevronLeft, Upload, Search } from 'lucide-react'
+import { ChevronLeft, Upload, Search, Users } from 'lucide-react'
 import Link from 'next/link'
 import ReviewQueue from './review-queue'
 import PdfUploader from './pdf-uploader'
@@ -53,7 +53,7 @@ export default async function CourseManagementPage({ params }: { params: Promise
           >
             <ChevronLeft className="w-5 h-5 text-slate-400" />
           </Link>
-          <div>
+          <div className="flex-1">
             <h1 className="text-3xl font-black text-white">
               {course.name}
             </h1>
@@ -61,6 +61,14 @@ export default async function CourseManagementPage({ params }: { params: Promise
               Course Code: <span className="font-mono text-emerald-400">{course.join_code}</span>
             </p>
           </div>
+          {/* Without this the roster route has no way in at all. */}
+          <Link
+            href={`/instructor/courses/${course.id}/roster`}
+            className="flex items-center gap-2 rounded-lg border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-200 transition-colors hover:bg-slate-800/50"
+          >
+            <Users className="w-4 h-4 text-emerald-400" />
+            Roster
+          </Link>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
