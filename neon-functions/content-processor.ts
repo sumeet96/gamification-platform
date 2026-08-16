@@ -14,6 +14,25 @@ import { randomBytes } from 'crypto'
 // duplicated, so the source-leak pattern list cannot drift between the two pipelines.
 import { validateQuestions } from '../scripts/lib/questions-validate.mjs'
 
+// The one shape a `page` value must have to reach the DB or the validator: a positive integer
+// that fits Postgres `int4`. Gemini is prompted for a page number but nothing enforces its type,
+// so it can come back as a numeric string, a non-numeric string, a float, zero, negative, or
+// absurdly large -- `Number.isInteger` alone admits 0/negatives and lets an out-of-range value
+// (e.g. 1e12) reach the `page int` column, where Postgres throws 22003 and rolls back the whole
+// batch. Returns `undefined` for anything not usable so the caller can drop the key/fall back to
+// NULL rather than pass a bad value through.
+function normalizePage(value: unknown): number | undefined {
+  let n: number
+  if (typeof value === 'number') {
+    n = value
+  } else if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+    n = Number(value.trim())
+  } else {
+    return undefined
+  }
+  return Number.isInteger(n) && n > 0 && n <= 2147483647 ? n : undefined
+}
+
 // Initialize services at module scope
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 })
 const s3Client = new S3Client({
@@ -128,6 +147,11 @@ async function processSource(sourceId: string) {
     Analyze this presentation and generate 5 multiple choice questions.
     Each question must stand alone: the student answering it will not have the deck in front of
     them, so never refer to the slide, deck, document, presentation, chart, or figure it came from.
+    For each question, also report:
+    - "page": the single page/slide number the question is drawn from.
+    - "source_excerpt": the words on that page, transcribed verbatim, including words inside images.
+    These two fields are stored as metadata only, for grounding later pipeline stages -- they are
+    never shown to the student, so they must NOT change how you write the question text.
     Output as JSON array matching this schema:
     [
       {
@@ -136,7 +160,9 @@ async function processSource(sourceId: string) {
         "prompt": "The question text",
         "options": ["Option A", "Option B", "Option C", "Option D"],
         "answer": 0,
-        "why_this_difficulty": "Why this is a 3"
+        "why_this_difficulty": "Why this is a 3",
+        "page": 4,
+        "source_excerpt": "The words on that page, transcribed verbatim"
       }
     ]
   `
@@ -204,6 +230,10 @@ Output as JSON array matching this schema:
 
 ${conceptList}
 
+Each item must stand alone: the student answering it will not have the deck in front of them, so
+the term, clue, and example_sentence must never refer to the slide, deck, document, presentation,
+chart, or figure it came from.
+
 Each item you write feeds FOUR different games at once: a crossword clue, a match-the-following pairing, a fill-in-the-blanks sentence, and a Wordle hint. For each concept:
 - "term": copy verbatim from the list above.
 - "clue": a definition or description of the term. It must NOT contain the term itself, or any obvious variant of it.
@@ -211,6 +241,12 @@ Each item you write feeds FOUR different games at once: a crossword clue, a matc
 - "variants": other acceptable answers for the term — abbreviations, plurals, common alternate spellings. Empty array if none.
 - "distractors": exactly 3 wrong-answer options. Each must be plausible but WRONG — a near miss, never a synonym of the term. Where the term has a natural head noun, SHARE it across the distractor set rather than avoiding it. Never reuse the term itself as a distractor.
 - "cognitive_level": "recall", "apply", "discriminate", "deduce", or "transfer".
+- "page": the single page/slide number this concept and item are drawn from.
+- "source_excerpt": the words on that page, transcribed verbatim, including words inside images.
+
+The page and source_excerpt fields above are metadata only, for grounding later pipeline stages —
+they are never shown to the student, so they must NOT change how you write the term, clue, or
+example_sentence.
 
 Output as JSON array matching this schema:
 [
@@ -220,7 +256,9 @@ Output as JSON array matching this schema:
     "example_sentence": "string",
     "variants": ["string"],
     "distractors": ["string", "string", "string"],
-    "cognitive_level": "string"
+    "cognitive_level": "string",
+    "page": 4,
+    "source_excerpt": "string"
   }
 ]
 `
@@ -240,6 +278,21 @@ Output as JSON array matching this schema:
       terms = JSON.parse(itemsResponse.response.text())
     } catch(e) {
       console.error('Failed to parse Gemini Terms JSON')
+    }
+  }
+
+  // 6a. Normalise `page` BEFORE validateQuestions sees it. questions-validate.mjs's provenance
+  // check runs as soon as a `page` key exists at all, regardless of whether the value it holds is
+  // usable -- so a numeric string ("4"), a non-numeric string ("Slide 4"), a float, zero, negative,
+  // or an out-of-range number would otherwise reject the whole item. Coercing a usable numeric
+  // string to a number and deleting anything else means the validator only ever sees a valid page
+  // or no page at all -- the one shape it tolerates -- so a malformed page degrades the item to
+  // NULL provenance instead of dropping it from the batch.
+  for (const q of questions) {
+    if (q && typeof q === 'object' && 'page' in q) {
+      const normalized = normalizePage((q as any).page)
+      if (normalized === undefined) delete (q as any).page
+      else (q as any).page = normalized
     }
   }
 
@@ -267,21 +320,36 @@ Output as JSON array matching this schema:
   try {
     await client.query('BEGIN')
 
+    // Provenance (page, source_excerpt) is what lets the crossword clue minter ground a clue in
+    // source text and the difficulty calibrator run at all -- both skip items with no
+    // source_excerpt (docs/architecture/generator-spec.md). The model is prompted for both above,
+    // but this path has no structured-output schema enforcing the shape (unlike
+    // scripts/generate-questions.mjs's generateJSON), so a missing or malformed value falls back to
+    // NULL rather than fail the item. That fallback is not unconditional, though: `page` is
+    // re-normalised here (on top of the pre-validation pass above) with the same range check --
+    // `Number.isInteger` alone would admit 0/negatives and let a value too large for `page int`
+    // reach Postgres, which throws 22003 and rolls back this entire batch (MCQs and terms both) via
+    // the catch below. A single malformed item degrades to NULL provenance; it does not take the
+    // batch down.
     for (const q of validQuestions) {
       const contentId = 'itm_' + randomBytes(8).toString('hex')
+      const page = normalizePage(q.page) ?? null
+      const sourceExcerpt = typeof q.source_excerpt === 'string' && q.source_excerpt.trim() ? q.source_excerpt : null
       await client.query(
-        `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())`,
-        [contentId, sourceId, source.subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString()]
+        `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, source_excerpt, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())`,
+        [contentId, sourceId, source.subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(), page, sourceExcerpt]
       )
     }
 
     for (const t of terms) {
       const contentId = 'itm_' + randomBytes(8).toString('hex')
+      const page = normalizePage(t.page) ?? null
+      const sourceExcerpt = typeof t.source_excerpt === 'string' && t.source_excerpt.trim() ? t.source_excerpt : null
       await client.query(
-        `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
-        [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level]
+        `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, source_excerpt, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())`,
+        [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, sourceExcerpt]
       )
     }
 
