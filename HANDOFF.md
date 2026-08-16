@@ -1686,3 +1686,65 @@ rather than dropped because A5 needs the same fixtures it already has: course id
 `DT-2026`, and roster rolls G25111, G25112, G25113, GM24007, 25118 — of which G25111, 25118 and
 GM24007 are now claimed by test students from this session's verification. `.env.a4verify`
 (gitignored) points at it.
+
+## 31. A5 closes Feature A, and the 11 Aug transcript is finally read (16 Aug 2026)
+
+**The arc:** §30 left one phase outstanding. A5 was verification only — the plan called for no new
+code, and none was needed — and it closes Feature A at **6 of 6**. Separately, per the standing "read
+the transcript, not the summary" rule, `docs/meeting/Aug 11 at 4-03 PM.txt` was read in full this
+session; it had not been read since the audio was recorded.
+
+**A5 verification.** `npm test` 450 pass, `npx tsc --noEmit` clean, working tree carries no code
+changes. Concurrency: six genuinely parallel signup requests were fired at the same unclaimed roll
+`G25112` with different plus-addressed emails. Result: exactly one HTTP 200, five HTTP 409s carrying
+the "already claimed" copy, and the database confirmed exactly 1 student, 1 enrollment, 1 arm draw, 1
+`claimed_by`, and no orphaned students. This exercises the **lock**, not merely the advisory precheck
+— the precheck is cheap and runs before `hashPassword`, so all six requests cleared it at t≈0, well
+before any could finish scrypt, and the five refusals came from the claim CTE matching zero rows
+against `where claimed_by is null`.
+
+Ergonomics, driven with Playwright CLI (real clicks, screenshots, each confirmed by a matching POST
+in the dev-server log): an already-claimed roll (`G25111`) shows the "already claimed" copy and stays
+on `/signup`; an unrostered roll (`G99999`) shows the "not on the class list" copy; a lowercase roll
+(`g25113`) succeeds, redirects to the dashboard, and is stored canonically as `G25113` — normalisation
+proven through the UI path, not just the API.
+
+**Tooling finding, worth avoiding next time.** The Claude-in-Chrome extension is unreliable against
+this signup form specifically — two full attempts reported every click and keystroke as successful
+while the form silently discarded its React state, the page flipped between 100% and 200% zoom
+mid-sequence, and no POST ever reached the server. Playwright CLI drove the same form deterministically
+on the first try. Future browser verification of this form should use Playwright, not the extension.
+
+**The 11 Aug transcript, read in full.** `docs/meeting/Aug 11 at 4-03 PM.txt` is a rough
+auto-transcription. Findings:
+
+- **The independent variable is still open and was not decided at that meeting.** It surfaced once —
+  "we have just kept it as timer or like time" and "like test group… I was still wondering about
+  that, how would we distribute?" — and the conversation moved on without resolving it. Confirmed by
+  the user on 16 Aug to remain unfixed, with instruction to keep building around the open decision
+  rather than waiting on it.
+- **110 students confirmed**, one course, starting September (one figure of 120 was raised and
+  corrected to "108 or 110", settled on 110).
+- **Prof. Singh explicitly asked for the instructor question-review dashboard**, describing the
+  failure mode directly: the generator picks up a chart heading and produces questions like "How much
+  does industry matter really?" with options such as "McMahon and Porter". A direct supervisor
+  request, raising the priority of B1.
+- **Gemini rate limits were hit in practice** — "Gemini rate limits hit quite fast this time, so I was
+  using this openai chief models." This is human corroboration of the 429 hypothesis for the wedged
+  upload `src_fe2d738baaac7ecd` (§28–29), which until now had only observational support from the
+  documented rate-limit numbers, not a person hitting the limit and saying so. The wedge itself is
+  still not root-caused.
+- **Prof. Singh offered his paid Gemini Pro key** (~₹20,000/yr, says he barely uses it). Beyond quota
+  relief, only the paid tier carries the no-training guarantee, which is what currently disqualifies
+  Gemini for student-derived data. Recorded as an open option needing the user's approval before any
+  action — a paid-service decision, not something to act on unprompted.
+- **Multi-course / multi-instructor enrolment was named as a future want**, explicitly scoped down to
+  one course for the pilot — consistent with what the plan already defers.
+
+**The revised between-arm brief.** `docs/meeting/2026-08-16_between-arm-contrast-brief.md` was written
+this session, presenting the built time-dose contrast as one of four options rather than a settled
+choice, correcting the false "cheapest to build" claim about reviving adaptive difficulty, adding a
+dedicated section for the three sign-off items, and re-deriving the power caution against the real
+110-student cohort (~55/arm). It is **revised and still unsent**. The 10 Aug draft
+(`docs/meeting/2026-08-10_between-arm-contrast-brief.md`) is marked superseded in place and kept for
+the record.

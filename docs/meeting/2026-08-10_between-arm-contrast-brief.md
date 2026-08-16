@@ -1,5 +1,11 @@
 # Decision brief: the between-arm experimental contrast
 
+> **SUPERSEDED — do not send.** Replaced by `2026-08-16_between-arm-contrast-brief.md`. This draft was
+> never sent, and it is wrong in two ways that matter: it calls reviving adaptive difficulty the
+> "cheapest" option (it is not — it depends on difficulty calibration, which is still open), and it
+> predates the time-dose contrast built on 15 Aug, so none of its four options describes what the code
+> actually does today. Kept for the record only.
+
 For: Prof. Singh. Prepared: 10 Aug 2026, for discussion this week.
 
 ## The one decision needed

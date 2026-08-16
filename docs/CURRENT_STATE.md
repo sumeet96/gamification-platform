@@ -6,12 +6,13 @@
 
 ## Where we are
 
-**Mid-way through a two-feature package that is planned in full and approved.** The plan lives at
+**Feature A is complete, 6 of 6 phases.** The plan lives at
 `C:\Users\96sum\.claude\plans\structured-humming-goblet.md` — read it before continuing; it carries
-the design reasoning, the phase order, the review gates and the per-phase verification steps.
-Feature A (roll-number identity + roster allowlist) is **5 of 6 phases done** (A0–A4 complete; only
-A5, the concurrency + ergonomics rehearsal, remains). Feature B (upload generation-status polling) is
-**0 of 3 done**.
+the design reasoning, the phase order, the review gates and the per-phase verification steps. A5 (the
+concurrency + ergonomics rehearsal) passed this session: verification only, no code changed, none
+needed. `npm test` 450 pass, `npx tsc --noEmit` clean. See `HANDOFF.md` §31 for full detail.
+Feature B (upload generation-status polling) is **0 of 3 done** and is now the whole remaining
+package — B1 first (see "Next 3 actions").
 
 **What is working:** the experimental contrast is verified end-to-end in a browser (arm assigned at
 signup, `events.lever`/`time_limit` derived server-side). `db/025` is applied, so `students.roll_number`
@@ -41,15 +42,15 @@ student until the roster is populated for that course.
 
 ## In progress right now
 
-**Nothing is mid-edit.** A3 and A4 are both committed and pushed. The only remaining Feature A phase
-is **A5, the concurrency + ergonomics rehearsal** — verification only, no new code planned. Per the
-plan, browser-test two tabs on the same rostered roll with different plus-addressed emails, submitted
-within a second of each other: exactly one account, one enrollment, one arm draw, one `claimed_by`,
-and the loser sees error copy (b), "already claimed". The `a4-verify` Neon branch (project
-`withered-lab-66603855`) is being kept for this — it already carries course id `8`, join code
-`DT-2026`, and roster rolls G25111, G25112, G25113, GM24007, 25118, of which G25111, 25118 and
-GM24007 are already claimed by test students from A4's verification. Local env file `.env.a4verify`
-(gitignored) points at it. After A5, move to Feature B (B1 first — see "Next 3 actions").
+**Nothing is mid-edit.** Feature A is closed. A5 ran stronger than the plan's script — six genuinely
+parallel signup requests against one unclaimed roll, not two sequential tabs — and confirmed the
+outcome exercises the row lock itself (`where claimed_by is null` in the claim CTE), not merely the
+advisory precheck, because the precheck is cheap enough that all six requests clear it before any can
+finish `hashPassword`. The `a4-verify` Neon branch (project `withered-lab-66603855`) is still being
+kept: course id `8`, join code `DT-2026`, roster rolls G25111, G25112, G25113, GM24007, 25118, of
+which G25111, G25112, 25118 and GM24007 are now claimed by test students from A4/A5 verification.
+Local env file `.env.a4verify` (gitignored) points at it. Next work is Feature B, starting with B1 —
+see "Next 3 actions".
 
 ## Decisions made this session
 
@@ -80,22 +81,41 @@ GM24007 are already claimed by test students from A4's verification. Local env f
 
 ## Open questions / blocked on
 
-- **Prof. Singh has not approved the experimental contrast.** Three items need sign-off: dose rather
-  than presence/absence, the 2× magnitude, and that crossword net is arm-confounded so primary outcomes
-  must be timer-independent. `docs/meeting/2026-08-10_between-arm-contrast-brief.md` **must be corrected
-  first** — it still calls reviving the adaptive arm "cheapest", which is false.
+- **Prof. Singh has not approved the experimental contrast, and the independent variable itself is
+  still open.** The 11 Aug transcript (`docs/meeting/Aug 11 at 4-03 PM.txt`, read in full this
+  session) shows it surfaced once — "we have just kept it as timer or like time" and "like test
+  group… I was still wondering about that, how would we distribute?" — and the conversation moved on
+  without resolving it. Confirmed by the user on 16 Aug to remain unfixed, with instruction to keep
+  building around it rather than waiting. `docs/meeting/2026-08-16_between-arm-contrast-brief.md` is
+  the corrected brief (four options, not a settled choice; the false "cheapest" claim about reviving
+  adaptive difficulty removed; a dedicated sign-off section; power caution re-derived against the real
+  110-student cohort). **It is revised and still unsent.** The 10 Aug draft is marked superseded in
+  place, kept for the record.
 - **The point of no return is the FIRST REAL STUDENT SIGNUP.** Arm assignment is one-shot per
   enrollment. The database being empty means that line has not been crossed — which is also why the
   identity work is worth finishing before the pilot rather than after.
-- **The cause of the wedged upload is still unknown.** `src_fe2d738baaac7ecd` sat in `processing`
-  forever. `gemini-3.7-flash` was blamed and is **verified real**, so that explanation is dead. Leading
-  hypothesis is a **429 against the free-tier cap of 20 requests/day** (~6 decks/day at 3 calls each).
-  The pipeline has no retry, no backoff and no timeout, and `upload-actions.ts:97-98` says outright that
-  a swallowed trigger error leaves the user seeing it "stuck in processing". Test with one upload on a
+- **The cause of the wedged upload is still unknown, but now has human corroboration.**
+  `src_fe2d738baaac7ecd` sat in `processing` forever. `gemini-3.7-flash` was blamed and is **verified
+  real**, so that explanation is dead. Leading hypothesis is a **429 against the free-tier cap of 20
+  requests/day** (~6 decks/day at 3 calls each) — the 11 Aug transcript has Prof. Singh saying "Gemini
+  rate limits hit quite fast this time, so I was using this openai chief models", a person hitting the
+  limit in practice, not just the documented numbers. The pipeline has no retry, no backoff and no
+  timeout, and `upload-actions.ts:97-98` says outright that a swallowed trigger error leaves the user
+  seeing it "stuck in processing". The wedge itself is still not root-caused; test with one upload on a
   fresh day before touching pipeline code.
 - **Gemini free-tier limits, read off AI Studio 15 Aug 2026: RPM 5, RPD 20, TPM ~250K.** Free-tier input
   **is used to train Google's models**; only the paid tier carries the no-training guarantee. Fine for
-  course material, disqualifying for anything student-derived.
+  course material, disqualifying for anything student-derived. **Prof. Singh offered his paid Gemini
+  Pro key** (~₹20,000/yr, says he barely uses it) at the 11 Aug meeting — beyond quota relief, only the
+  paid tier carries the no-training guarantee that currently disqualifies Gemini for student-derived
+  data. Open option, needs the user's approval before any action — a paid-service decision, not
+  something to act on unprompted.
+- **Prof. Singh explicitly asked for the instructor question-review dashboard** at the 11 Aug meeting,
+  describing the failure mode directly: the generator picks up a chart heading and produces questions
+  like "How much does industry matter really?" with options such as "McMahon and Porter". This is a
+  direct supervisor request and raises the priority of B1 below.
+- **Multi-course / multi-instructor enrolment was named as a future want** at the 11 Aug meeting, but
+  explicitly scoped down to one course for the pilot — consistent with what the plan already defers.
 - **ToS acceptance leaves no record.** `termsAccepted` is never sent or persisted and there is no
   column, while research consent is stored via `students.consented_at`. Both policy links are `href="#"`
   — the agreed-to documents do not exist.
@@ -107,22 +127,27 @@ GM24007 are already claimed by test students from A4's verification. Local env f
 
 ## Next 3 actions
 
-1. **A5, the concurrency + ergonomics rehearsal (verification only, no new code planned).** Use the
-   kept `a4-verify` Neon branch. Two tabs, same rostered roll, different plus-addressed emails,
-   submitted within a second of each other → exactly one account, one enrollment, one arm draw, one
-   `claimed_by`; the loser sees error copy (b). This closes out Feature A.
-2. **B1, source-scoped review queue** — `app/instructor/courses/[id]/page.tsx` takes
+1. **B1, source-scoped review queue** — `app/instructor/courses/[id]/page.tsx` takes
    `searchParams: Promise<{source?: string | string[]}>`, validates `/^[A-Za-z0-9_]{1,64}$/`, and
    **ownership-checks `sources.uploaded_by = instructor.id`**; without that check the parameter is a
    straight IDOR into another instructor's items with live approve/reject buttons. Invalid or foreign
-   param falls back to the full queue with a note, never errors.
-3. **B2, upload generation-status polling** — the next Feature B phase after B1; see the plan file for
+   param falls back to the full queue with a note, never errors. Prof. Singh asked for this directly at
+   the 11 Aug meeting (see "Open questions" above), which raises its priority.
+2. **B2, upload generation-status polling** — the next Feature B phase after B1; see the plan file for
    shape (spinning rows, disabled buttons, `failed`/`stalled`/`pending` states).
+3. **B3, polling hygiene** — visibility pause, listener/timer teardown, and a `cancelled` guard on
+   late responses in `pdf-uploader.tsx`; the third and final Feature B phase. See the plan file for
+   the browser check (hide tab 2 min → zero requests, exactly one on return).
 
 ## Do not redo
 
 **From this session:**
 
+- **Do not use the Claude-in-Chrome extension on the signup form.** Two full attempts reported every
+  click and keystroke as successful while the form silently discarded its React state, the page
+  flipped between 100% and 200% zoom mid-sequence, and no POST ever reached the server. Playwright CLI
+  drove the same form deterministically on the first try — use it for any future browser verification
+  of this form.
 - **Do not re-apply `db/025` or `db/024`.** Both applied and header-stamped. Idempotent, so a re-run is
   harmless, but they are done.
 - **Do not re-run the A0 spike.** All four questions are settled and recorded in `db/025`'s header:
