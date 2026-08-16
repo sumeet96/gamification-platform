@@ -11,6 +11,7 @@ export default function Signup() {
   
   const [role, setRole] = useState<'student' | 'instructor'>('student')
   const [joinCode, setJoinCode] = useState('')
+  const [rollNumber, setRollNumber] = useState('')
   const [inviteSecret, setInviteSecret] = useState('')
   
   const [formData, setFormData] = useState({
@@ -77,6 +78,7 @@ export default function Signup() {
           education: formData.educationLevel,
           learningGoals: formData.learningGoals,
           joinCode,
+          rollNumber,
           consent,
         } : {
           inviteSecret,
@@ -164,22 +166,41 @@ export default function Signup() {
 
           {/* Code Row */}
           {role === 'student' ? (
-            <div>
-              <label className="block text-sm font-semibold text-slate-300 mb-2">
-                Course Join Code
-              </label>
-              <div className="relative">
-                <Award className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
-                <input
-                  type="text"
-                  value={joinCode}
-                  onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                  placeholder="e.g. XLRI-99X"
-                  className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300 uppercase"
-                  required
-                />
+            <>
+              <div>
+                <label className="block text-sm font-semibold text-slate-300 mb-2">
+                  Course Join Code
+                </label>
+                <div className="relative">
+                  <Award className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
+                  <input
+                    type="text"
+                    value={joinCode}
+                    onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                    placeholder="e.g. XLRI-99X"
+                    className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300 uppercase"
+                    required
+                  />
+                </div>
               </div>
-            </div>
+
+              <div>
+                <label className="block text-sm font-semibold text-slate-300 mb-2">
+                  Roll Number
+                </label>
+                <div className="relative">
+                  <Award className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
+                  <input
+                    type="text"
+                    value={rollNumber}
+                    onChange={(e) => setRollNumber(e.target.value.toUpperCase())}
+                    placeholder="e.g. G25111"
+                    className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300 uppercase"
+                    required
+                  />
+                </div>
+              </div>
+            </>
           ) : (
             <div>
               <label className="block text-sm font-semibold text-slate-300 mb-2">
