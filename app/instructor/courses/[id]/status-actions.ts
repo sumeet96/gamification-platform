@@ -1,3 +1,11 @@
+'use server'
+
+// Without this directive nothing here is a server action. pdf-uploader.tsx is
+// a 'use client' component and imports getSourceStatuses directly, so Next
+// would try to bundle getSql and getCurrentInstructor -- the DB layer and the
+// session reader -- into the client bundle, and the poll would fail at
+// runtime. Every sibling action file (upload-actions, roster-actions,
+// actions) carries the same directive for the same reason.
 import { getSql } from '@/lib/db/client'
 import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 

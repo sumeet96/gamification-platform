@@ -44,6 +44,8 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
       if (!mounted || currentReq !== req) return
 
       if (res.success && res.sources) {
+        // setJobs always returns a new array, so this effect re-runs and
+        // schedules the next tick. That IS the polling loop.
         setJobs(prev => prev.map(job => {
           if (!job.sourceId) return job
           const updated = res.sources!.find(s => s.sourceId === job.sourceId)
@@ -52,6 +54,15 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
           const newState = deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now())
           return { ...job, state: newState, itemCount: updated.itemCount || 0 }
         }))
+      } else if (mounted) {
+        // A failed request must reschedule explicitly. Rescheduling only
+        // happened as a side effect of setJobs changing identity, so a single
+        // transient failure -- a dropped connection, or the intermittent Neon
+        // DNS failure this project already sees -- left `jobs` untouched, the
+        // effect never re-ran, and polling stopped dead for the rest of the
+        // session with the row frozen on "Generating questions…" and nothing
+        // surfaced to the instructor.
+        timeoutId = setTimeout(poll, 5000)
       }
     }
 
