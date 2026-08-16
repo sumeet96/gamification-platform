@@ -23,9 +23,9 @@ Stack: Next.js 16 / React 19 / Tailwind v4, Neon serverless Postgres, Vercel Hob
 email+password; the whole app is gated deny-by-default in `proxy.ts`, and `events.student_id` comes
 from the session cookie, never the request body. Sessions are **stateless signed cookies with no
 server-side store, so there is no revocation** — deleting a user does not log them out; the 24h TTL is
-the only bound. **Student identity is moving to a roll number claimed from `course_roster`** (`db/025`,
-applied): the schema exists and is proven, but **signup does not consult it yet**, so one person can
-still hold several accounts via plus-addressed emails, each drawing its own arm. See `HANDOFF.md` §29.
+the only bound. **Student identity is a roll number claimed from `course_roster`** (`db/025`): signup
+claims it in the same statement that creates the student and the enrollment, so the plus-addressing
+hole is closed — a second account on the same roll is refused. See `HANDOFF.md` §30.
 
 ## Read before significant work
 
@@ -55,8 +55,8 @@ generous is a 2× time dilation of tight. Until 15 Aug there was **no assignment
 picked their own lever per round in client state, and `experimental_arm` was a hardcoded `'none'`
 that nothing read. Design and rationale: `DECISIONS.md` § "The experimental contrast".
 
-**The pilot database is empty as of 15 Aug 2026** — every table, 0 rows, deliberately. No instructor,
-no course, no join code, no content bank. See `HANDOFF.md` §28.
+**The pilot database has content but no students as of 16 Aug 2026** — 1 instructor, 1 course (id `8`,
+`DT-2026`), 9 sources, 81 items, **0 students, 0 roster rows**. Vercel runs on it. `HANDOFF.md` §33.
 
 **Three things still need Prof. Singh**, because they shape what the paper can claim: dose rather
 than timer-vs-no-timer, the 2× magnitude, and that crossword's net score is arm-confounded so
@@ -109,7 +109,7 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 ## Conventions
 
 - `npm test` runs `node --test tests/*.test.ts`. **No external test framework** — do not add vitest
-  or jest. 395 tests as of 14 Aug 2026. `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
+  or jest. 482 tests as of 16 Aug 2026. `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
 - Prefer small, verifiable increments. Match the existing style; do not reformat unrelated files.
 - Both adaptivity levers must never be active at once, enforced structurally: games consume
   `resolveLever()` from `lib/game/engine.ts` and never branch on `config.lever` themselves.

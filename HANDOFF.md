@@ -1817,3 +1817,109 @@ Playwright CLI drives the same forms correctly.
 change), named in §29–31 and not part of B1–B3. The contrast brief remains unsent. The content bank
 is still empty and is the largest unestimated pre-pilot item. The pilot course has no roster, so no
 student can sign up there yet.
+
+## 33. Question editing, per-instructor scoping, and a prompt that was citing slides (16 Aug 2026)
+
+A screenshot of the review queue opened this. Three MCQs in a row read "According to Slide 2, which
+of the following…", "highlighted on Slide 12…", "According to Slide 10…". A student answering a quiz
+has no deck in front of them, so these test where something appeared rather than what it means. The
+user asked for either a way to tweak the prompt or a way to edit the questions.
+
+The cause was not subtle once located. `neon-functions/content-processor.ts` told the model, in the
+prompt, to "identify the slide number it came from (1-indexed)", and put a `slide` field in the
+requested output schema — while `content_items` has no such column and discarded it on insert. It
+produced the defect and bought nothing. Worse, a validator that rejects exactly this already existed:
+`scripts/lib/questions-validate.mjs` carries `SOURCE_LEAK_PATTERNS` with the note that "a question
+leaks its source when it points at the document instead of standing alone". The generator had never
+imported it. A guard was written, and then never connected.
+
+**The prompt-editing UI was declined, and the reason is worth keeping.** A user-editable prompt makes
+the generation procedure unstateable in the paper: items generated in different weeks would come from
+different prompts with no record of which. Editing individual questions is per-item and auditable.
+That trade is recorded in the deferred section rather than left to be re-litigated.
+
+Yield was measured before the validator was allowed to gate anything, per the standing rule that an
+over-rejecting validator destroys yield as surely as a loose one lets bad data through. The first
+measurement rejected all 25 MCQs, which was a measurement artifact rather than over-rejection:
+`content_items` never stores `difficulty`, so reconstructed rows failed the shape check. Re-measured
+properly, 8 of 25 were rejected — 6 self-containment, 2 option-length balance. The validator's
+provenance rule was also changed from batch-wide to per-question: with the prompt no longer requesting
+a slide, one stray key from Gemini would otherwise have rejected every other question in the batch for
+lacking a field it was never asked to produce.
+
+### The part that would have quietly corrupted the dataset
+
+Editing needed one rule above all others. `events.content_item_id` records which question a student
+answered, and the event log is the deliverable. Rewriting a stem or a correct answer under existing
+responses changes what every one of those events means, with no error anywhere and nothing surfacing
+until analysis.
+
+Two independent reviewers found the same race in the first implementation: the events check and the
+UPDATE were separate round-trips, so a student's answer committing in between meant the item was
+rewritten anyway. The fix was structural rather than procedural — the guard now lives inside the write
+(`where id = … and not exists (select 1 from events where content_item_id = …)`), so timing cannot
+defeat it. Retire-and-replace became a single `with retired as (update …) insert … select from
+retired`, so a failed insert can no longer leave a question retired with nothing live in its place.
+
+**The most expensive finding was one only the opus reviewer saw**, and it is the kind that leaves no
+trace. The replacement row was dropping `source_excerpt`, `difficulty` and the simulator provenance
+columns — and that branch fires *only* on events-bearing items, which are exactly the calibrated ones.
+Fixing a typo would have silently decalibrated a question, and `calibrate-difficulty.mjs` skips items
+with no `source_excerpt`, so it could never have been recalibrated afterwards. Codex rated the race
+HIGH and missed this entirely; opus rated the race LOW and found this. Neither alone gave the full
+picture, which is the case for keeping both reviewers on this class of change.
+
+One further defect was found after both reviews, by reading the carried-column list against the
+schema: `empirical_p` and `p_responses` were being carried forward too. `schema.sql` calls
+`empirical_p` "observed facility ... the ONLY difficulty that exists in this system". Every event
+stays attached to the old id, so a replacement copying them would assert `p_responses = N` while
+owning zero responses — measured, at that, against the wording the correction had just changed. They
+now reset, and the replacement earns its own facility.
+
+### Per-instructor approval, and why the migration could not wait
+
+The user then asked for an approved-items view and for approvals to be separate per instructor. The
+second half was the long-ticketed bug: the queue filtered on nothing but `retired_at is null and
+reviewed_at is null`, and the write actions resolved items by `id = any(...)` alone, so an id was
+sufficient authority to approve, reject or retire anything in the bank.
+
+Scoping needed a column that did not exist, so `db/027` added `sources.course_id`. **Doing the backfill
+now rather than later was the whole argument**: nine sources, one course, unambiguous. With a second
+course in play there would be no reliable way to decide retroactively which deck belonged where, and
+`sources.subject` cannot serve as the key because it is a lossy derivative of the join code that
+collides "DT 2026" with "DT2026".
+
+Three findings were fixed before that commit. The approved list was capped at 50 while the stats panel
+counted uncapped — with 68 already approved, the oldest 18 were unreachable and nothing said so; the
+review rated this a future problem when it was already live. The `?source=` lookup checked the uploader
+but not the course. And the migration's backfill was a bare `where course_id is null`, idempotent only
+until the first CLI-authored source existed, after which a re-run would have stamped that content as
+Digital Transformation — invisibly, since CLI rows have no `uploaded_by` and never appear in the scoped
+queue.
+
+### Things that were believed and turned out false
+
+- **B1–B3 had been committed and pushed by another tool mid-session**, on top of this session's work,
+  with a docs commit marking them done. None had been reviewed, and B2 shipped non-functional.
+- **The missing `'use server'` directive was breaking the production build, not just runtime polling.**
+  The Vercel build log named `status-actions.ts [Client Component Browser]`. Builds failed at 14:40 and
+  17:36 and went green at 17:38, the moment the directive landed. Production had been silently stale
+  for three hours. A red Vercel build is easy to miss when pushing from two tools.
+- **Deleting the instructor to regain access would have failed**, 23503, because `courses.instructor_id`
+  is NO ACTION — and a new instructor would not have inherited course 8, since ownership is by row id.
+- **Excel paste already worked** with zero code: tab-separated with CRLF is exactly what
+  `parseRosterPaste` splits on, and column order is auto-detected.
+- **The Claude-in-Chrome extension cannot fill forms in this app.** It reports every click and keystroke
+  as successful while no value lands and no request reaches the server. Playwright drove the same forms
+  correctly first time. Two sessions have now lost time to this.
+
+### Deployment
+
+The Neon compute function was redeployed at the end of the session, which is what actually shipped the
+prompt fix — pushing to `main` does not, since the function is deployed separately. `neonctl deploy`
+rewrites `.env.local` (7 variables); it was backed up first and `DATABASE_URL` confirmed still pooled
+afterwards. The function URL is derived from branch and function name, so a redeploy leaves it
+unchanged and `CONTENTPROCESSOR_URL` needed no update. Verified live: no auth → 401, wrong token → 401.
+
+The prompt fix is deployed but **its output has never been observed** — proving it costs a Gemini call
+against a tier that already failed 4 of 9 uploads today. That remains open.
