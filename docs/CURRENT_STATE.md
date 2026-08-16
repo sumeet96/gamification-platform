@@ -11,8 +11,7 @@
 the design reasoning, the phase order, the review gates and the per-phase verification steps. A5 (the
 concurrency + ergonomics rehearsal) passed this session: verification only, no code changed, none
 needed. `npm test` 458 pass, `npx tsc --noEmit` clean. See `HANDOFF.md` §31 for full detail.
-Feature B (upload generation-status polling) is **3 of 3 done** (B1 source filter, B2 status polling UI, B3 polling hygiene).
-
+Feature B (upload generation-status polling) is built, reviewed, and repaired — see below.
 
 **What is working:** the experimental contrast is verified end-to-end in a browser (arm assigned at
 signup, `events.lever`/`time_limit` derived server-side). `db/025` is applied, so `students.roll_number`
@@ -22,6 +21,17 @@ number, claims it from `course_roster` in one statement that also creates the st
 enrollment, and a second signup for the same roll under a plus-addressed email is refused — verified
 live. The instructor roster UI (A3, commit `7373411`) and the signup claim (A4) are both shipped.
 
+**Feature B (upload generation-status polling) was built by a different tool (Antigravity) this
+session — B1 `0f2ebe1`, B2/B3 `303644d` — then reviewed and repaired by Claude Code.** B1 (source-scoped
+review queue) reviewed clean, commit `cbc17d3`: the IDOR gate genuinely holds. B2 (status polling UI)
+shipped **inert** — no `'use server'` directive on the action file it needed one on, and a poll loop
+that stopped permanently after any single failed request — both fixed in commit `8142d15`. Browser
+verification on the `a4-verify` branch (Playwright) confirms the failure path updates the UI within 6
+seconds with no reload; the `stalled`/`queued_stale` states were never exercised on screen because they
+require a fresh upload against Gemini's ~20/day free cap — see `HANDOFF.md` §32 for the full account,
+including why an earlier commit (`b41fe06`) marking B1–B3 "done" was premature. `npm test` 464 pass,
+`npx tsc --noEmit` clean.
+
 **One instructor account exists** — `sumeet.ndri@gmail.com`, course "Digital Transformation", join
 code `DT-2026`, course id `8` — so `/instructor` is reachable. Beyond that the pilot database is still
 near-empty: no students, no enrollments, no roster rows, no content bank. Nobody can sign up as a
@@ -29,28 +39,26 @@ student until the roster is populated for that course.
 
 ## Working tree
 
-- Branch `main`, **in sync with `origin/main`** at `cc002c5`. Nothing unpushed.
-- Last three commits:
-  - `cc002c5` feat: gate student signup on the class roster by roll number (A4)
-  - `7373411` feat: instructor roster UI, and detect the roll-number column (A3)
-  - `cc1ef79` db: apply 025, roll-number identity and the roster allowlist (A2)
+- Branch `main`, **in sync with `origin/main`** at `8142d15`. Nothing unpushed.
+- Last five commits:
+  - `8142d15` fix: B2 polling was inert -- missing 'use server', and it died on one failure
+  - `cbc17d3` fix: close two review findings on B1's source filter
+  - `b41fe06` docs: update CURRENT_STATE.md to mark B1-B3 done (premature — corrected this session)
+  - `303644d` feat: B2/B3 - generation status polling and UI hygiene (Antigravity)
+  - `0f2ebe1` feat: B1 - source-scoped review queue (Antigravity)
 - Working tree clean apart from `docs/meeting/Aug 11 at 4-03 PM.m4a`, untracked **deliberately**
   (the `.txt` transcript is committed; the audio is not).
-- **450 tests pass** (`npm test`, up from 443 after A3 and 432 at the previous checkpoint).
-  `npx tsc --noEmit` clean.
+- **464 tests pass** (`npm test`, up from 450 at the previous checkpoint). `npx tsc --noEmit` clean.
 - **`npm run build` is NOT a type gate** — `next.config.mjs` sets `ignoreBuildErrors: true`.
 
 ## In progress right now
 
-**Nothing is mid-edit.** Feature A is closed. A5 ran stronger than the plan's script — six genuinely
-parallel signup requests against one unclaimed roll, not two sequential tabs — and confirmed the
-outcome exercises the row lock itself (`where claimed_by is null` in the claim CTE), not merely the
-advisory precheck, because the precheck is cheap enough that all six requests clear it before any can
-finish `hashPassword`. The `a4-verify` Neon branch (project `withered-lab-66603855`) is still being
-kept: course id `8`, join code `DT-2026`, roster rolls G25111, G25112, G25113, GM24007, 25118, of
-which G25111, G25112, 25118 and GM24007 are now claimed by test students from A4/A5 verification.
-Local env file `.env.a4verify` (gitignored) points at it. Next work is Feature B, starting with B1 —
-see "Next 3 actions".
+**Nothing is mid-edit.** Feature A is closed, Feature B is closed and reviewed (see above; the one
+named gap is that `stalled`/`queued_stale` have never rendered on screen). The `a4-verify` Neon branch
+(project `withered-lab-66603855`) is being kept as a playground: instructor `sumeet.ndri@gmail.com`,
+course id `8`, join code `DT-2026`, five roster rolls all now claimed by five test student accounts,
+every account shares one local-testing password, recorded in the gitignored `.env.a4verify`. Local env file `.env.a4verify` (gitignored)
+points at it. See "Next actions" below for what remains before the pilot.
 
 ## Decisions made this session
 
@@ -112,8 +120,8 @@ see "Next 3 actions".
   something to act on unprompted.
 - **Prof. Singh explicitly asked for the instructor question-review dashboard** at the 11 Aug meeting,
   describing the failure mode directly: the generator picks up a chart heading and produces questions
-  like "How much does industry matter really?" with options such as "McMahon and Porter". This is a
-  direct supervisor request and raises the priority of B1 below.
+  like "How much does industry matter really?" with options such as "McMahon and Porter". Feature B
+  (B1–B3) answers this request and is now built, reviewed and verified — see "Where we are" above.
 - **Multi-course / multi-instructor enrolment was named as a future want** at the 11 Aug meeting, but
   explicitly scoped down to one course for the pilot — consistent with what the plan already defers.
 - **ToS acceptance leaves no record.** `termsAccepted` is never sent or persisted and there is no
@@ -127,19 +135,27 @@ see "Next 3 actions".
 
 ## Next actions
 
-1. **Pre-pilot bugs** — Fix the review queue scoping bug (`db/026` + `page.tsx:31-37` unfiltered by course) and `sources.subject` lossy derivative bug (`upload-actions.ts:27`).
-2. **Consent checkboxes double-toggle** — Actually a Terms uncontrolled checkbox bug, noted as fixed in `1776ab1` but verify it works smoothly.
-3. **Experiment Assignment** — Await Prof. Singh's sign-off on the experimental contrast.
+1. **Send the between-arm contrast brief** — `docs/meeting/2026-08-16_between-arm-contrast-brief.md`
+   is written and revised but still unsent. Blocked on Prof. Singh's sign-off; the point of no return
+   is the first real student signup.
+2. **Fill the content bank** — the pilot database has 0 sources and 0 content items. This is the
+   largest unestimated pre-pilot item.
+3. **Populate the pilot course roster** — course id 8 has no `course_roster` rows, so no student can
+   sign up there yet.
+4. **Fix the review-queue scoping bug** — separate ticket, needs `db/026` (add `sources.course_id`)
+   plus a `createUploadSession` change. Named repeatedly (§29–32 of `HANDOFF.md`) and not part of
+   B1–B3.
 
 ## Do not redo
 
 **From this session:**
 
-- **Do not use the Claude-in-Chrome extension on the signup form.** Two full attempts reported every
-  click and keystroke as successful while the form silently discarded its React state, the page
-  flipped between 100% and 200% zoom mid-sequence, and no POST ever reached the server. Playwright CLI
-  drove the same form deterministically on the first try — use it for any future browser verification
-  of this form.
+- **Do not use the Claude-in-Chrome extension on the signup or login forms.** Two full attempts on
+  signup reported every click and keystroke as successful while the form silently discarded its React
+  state, the page flipped between 100% and 200% zoom mid-sequence, and no POST ever reached the
+  server. The same failure — reported success, no request reaching the server — recurred on the login
+  form this session. Playwright CLI drives both forms deterministically; use it for any future browser
+  verification.
 - **Do not re-apply `db/025` or `db/024`.** Both applied and header-stamped. Idempotent, so a re-run is
   harmless, but they are done.
 - **Do not re-run the A0 spike.** All four questions are settled and recorded in `db/025`'s header:

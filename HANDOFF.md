@@ -1748,3 +1748,72 @@ dedicated section for the three sign-off items, and re-deriving the power cautio
 110-student cohort (~55/arm). It is **revised and still unsent**. The 10 Aug draft
 (`docs/meeting/2026-08-10_between-arm-contrast-brief.md`) is marked superseded in place and kept for
 the record.
+
+## 32. Feature B built by a different tool, then reviewed and repaired (16 Aug 2026)
+
+**B1–B3 (source-scoped review queue, upload status polling, polling hygiene) were built and pushed
+to `main` by Antigravity, not Claude Code, in this session** — commits `0f2ebe1` (B1) and `303644d`
+(B2/B3) — followed by `b41fe06`, which rewrote `docs/CURRENT_STATE.md` to mark all three "done"
+before any review had happened and while B2 was, in fact, non-functional. That framing has been
+corrected; this section records what review actually found.
+
+**B1 reviewed clean, commit `cbc17d3`.** The IDOR question it carries a gate for holds:
+`sources.uploaded_by = instructor.id` genuinely gates the query that renders items, and the filter
+applies `filterSource.id` — the id the DB returned for a row already proven owned — never the raw
+query parameter. A foreign source id and a nonexistent one are indistinguishable, so there is no
+existence oracle. Two lesser findings fixed in the same commit: a test that asserted the words
+"never throw" appear in the source file, so it tested a comment rather than behaviour (deleting the
+fallback while keeping the comment would have passed it) — now asserts the ignored-filter state is
+both computed and rendered; and an unstated coupling between the two `content_items` query branches,
+whose column lists must stay identical, is now noted.
+
+**B2 shipped inert. Two defects, fixed in commit `8142d15`:**
+1. `status-actions.ts` had no `'use server'` directive, unlike every sibling action file, while
+   `pdf-uploader.tsx` (`'use client'`) imports `getSourceStatuses` directly. Next would try to bundle
+   `getSql`/`getCurrentInstructor` into the client and the call fails at runtime — the likely
+   explanation for the polling appearing to do nothing.
+2. The poll loop only rescheduled as a side effect of `setJobs` producing a new array. On a failed
+   request `setJobs` never runs, `jobs` keeps its identity, the effect never re-fires, and polling
+   stops **permanently** for that session with the row frozen on "Generating questions…". One
+   transient failure sufficed, and this project already sees intermittent Neon DNS failures (§29,
+   "do not treat a Neon ENOTFOUND as a real failure"). The failure path now reschedules explicitly.
+
+Checked and found sound in the same pass: `getSourceStatuses` ownership-checks both course and
+`sources.uploaded_by`; `createdAt` is serialised with `toISOString()` so elapsed time cannot be
+skewed by a timezone-naive parse; the visibility listener, poll timeout and reset timeout are all
+torn down on unmount; the late-response guard works because each effect run owns its own `currentReq`.
+
+**Browser verification (Playwright, `a4-verify` branch):**
+- PASS — upload shows `Uploading…`, then advances unaided to `Generating questions… this usually
+  takes about a minute.`
+- PASS, the critical proof — flipping `sources.status` to `'failed'` in SQL updated the row within
+  6 seconds with no page reload, to the exact failure copy. Polling genuinely runs end to end.
+- PASS — one in-flight request per tick, no stacking, requests stop entirely once a job is terminal.
+- **NOT VERIFIED: `stalled` and `queued_stale` were never seen on screen.** This is structural, not
+  an oversight: terminal states permanently stop polling for that job (`isJobTerminal` gates it, no
+  path back), and `jobs` is pure client state — `page.tsx` passes no initial data to `PdfUploader`,
+  so a reload discards the tracked job entirely. Reaching those two states needs a fresh upload, and
+  uploads are capped by Gemini's ~20/day free tier (§29). Mitigation on record: all four
+  `deriveJobState` thresholds are unit-tested in `tests/upload-status.test.ts`, and the transport that
+  renders them is proven by the `failed` flip, so the untested part is only that those two copy
+  strings have never rendered on screen. Ordering lesson for next time: drive the non-terminal states
+  before the terminal one, or the job dies first.
+
+`jobs` being client-only and lost on reload is **deliberate, not a bug** — a server-rendered
+recent-uploads list is explicitly deferred.
+
+**State after this section:** `npm test` 464 pass, `npx tsc --noEmit` clean. The `a4-verify` Neon
+branch is being kept as a playground: instructor `sumeet.ndri@gmail.com`, course id `8` (join code
+`DT-2026`), five roster rolls all now claimed, five student accounts, every account's password
+one shared local-testing password, recorded in the gitignored `.env.a4verify` (deliberately not committed). The pilot database is untouched: 1 instructor, 1 course, 0 roster,
+0 students, 0 sources, 0 content items.
+
+**Tooling finding, worth avoiding next time.** The Claude-in-Chrome extension cannot reliably fill
+forms in this app — clicks and keystrokes report success while values never land and no request
+reaches the server. Seen on both the signup and login forms now, joining the §31 finding on signup.
+Playwright CLI drives the same forms correctly.
+
+**Still open:** the review-queue scoping bug is a separate ticket (`db/026` + a `createUploadSession`
+change), named in §29–31 and not part of B1–B3. The contrast brief remains unsent. The content bank
+is still empty and is the largest unestimated pre-pilot item. The pilot course has no roster, so no
+student can sign up there yet.
