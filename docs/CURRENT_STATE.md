@@ -10,9 +10,9 @@
 `C:\Users\96sum\.claude\plans\structured-humming-goblet.md` — read it before continuing; it carries
 the design reasoning, the phase order, the review gates and the per-phase verification steps. A5 (the
 concurrency + ergonomics rehearsal) passed this session: verification only, no code changed, none
-needed. `npm test` 450 pass, `npx tsc --noEmit` clean. See `HANDOFF.md` §31 for full detail.
-Feature B (upload generation-status polling) is **0 of 3 done** and is now the whole remaining
-package — B1 first (see "Next 3 actions").
+needed. `npm test` 458 pass, `npx tsc --noEmit` clean. See `HANDOFF.md` §31 for full detail.
+Feature B (upload generation-status polling) is **3 of 3 done** (B1 source filter, B2 status polling UI, B3 polling hygiene).
+
 
 **What is working:** the experimental contrast is verified end-to-end in a browser (arm assigned at
 signup, `events.lever`/`time_limit` derived server-side). `db/025` is applied, so `students.roll_number`
@@ -125,19 +125,11 @@ see "Next 3 actions".
 - **`AGENTS.md` still has the "1 Aug" date error** for the dropped adaptive lever (sourced quote is
   4 Aug, `HANDOFF.md` §20). **`HANDOFF.md` ends §24 on a dangling fragment** from the 7 Aug agent death.
 
-## Next 3 actions
+## Next actions
 
-1. **B1, source-scoped review queue** — `app/instructor/courses/[id]/page.tsx` takes
-   `searchParams: Promise<{source?: string | string[]}>`, validates `/^[A-Za-z0-9_]{1,64}$/`, and
-   **ownership-checks `sources.uploaded_by = instructor.id`**; without that check the parameter is a
-   straight IDOR into another instructor's items with live approve/reject buttons. Invalid or foreign
-   param falls back to the full queue with a note, never errors. Prof. Singh asked for this directly at
-   the 11 Aug meeting (see "Open questions" above), which raises its priority.
-2. **B2, upload generation-status polling** — the next Feature B phase after B1; see the plan file for
-   shape (spinning rows, disabled buttons, `failed`/`stalled`/`pending` states).
-3. **B3, polling hygiene** — visibility pause, listener/timer teardown, and a `cancelled` guard on
-   late responses in `pdf-uploader.tsx`; the third and final Feature B phase. See the plan file for
-   the browser check (hide tab 2 min → zero requests, exactly one on return).
+1. **Pre-pilot bugs** — Fix the review queue scoping bug (`db/026` + `page.tsx:31-37` unfiltered by course) and `sources.subject` lossy derivative bug (`upload-actions.ts:27`).
+2. **Consent checkboxes double-toggle** — Actually a Terms uncontrolled checkbox bug, noted as fixed in `1776ab1` but verify it works smoothly.
+3. **Experiment Assignment** — Await Prof. Singh's sign-off on the experimental contrast.
 
 ## Do not redo
 
