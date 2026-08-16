@@ -59,12 +59,22 @@ test('an unfiltered fallback query exists for when the filter does not apply', (
     `a stale or invalid ?source= must render the normal queue, never throw`)
 })
 
-test('the page does not redirect or throw on an invalid source param', () => {
+test('an ignored source filter renders a note rather than diverting the page', () => {
   // The whole point of B1's failure handling: malformed, array-shaped, or
   // foreign-owned source ids must be silently ignored, not bounce the
-  // instructor out of their own queue. This checks the literal narrative
-  // near the validation/ownership block rather than trying to prove control
-  // flow never reaches a throw -- see header.
-  assert.match(src, /never throw/,
-    `${PAGE} should document (and honour) that filter failures never throw`)
+  // instructor out of their own queue.
+  //
+  // Ability to fail: this asserts the ignored state is both computed AND
+  // rendered. Swapping the banner for a redirect() or a thrown error -- the
+  // actual regression worth catching -- deletes the second occurrence and
+  // breaks this test. An earlier version of this test matched the words
+  // "never throw" anywhere in the file, which meant it asserted a *comment*
+  // and would have passed with the entire fallback removed.
+  assert.match(src, /const sourceFilterIgnored\s*=/,
+    `${PAGE} must compute an "ignored filter" state for a source param that ` +
+    `fails validation or ownership`)
+  assert.match(src, /\{sourceFilterIgnored\s*&&/,
+    `${PAGE} must RENDER the ignored-filter note. If this fails, the fallback ` +
+    `was likely replaced by a redirect or throw, which bounces an instructor ` +
+    `out of their own queue because of a stale link`)
 })

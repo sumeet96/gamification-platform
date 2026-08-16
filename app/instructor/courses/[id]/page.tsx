@@ -65,6 +65,16 @@ export default async function CourseManagementPage({
 
   // Fetch active content items for review.
   // We limit to 50 for the review queue to avoid overwhelming the UI.
+  //
+  // Two branches rather than one query with a nullable parameter: a bare
+  // `${x} is null or source_id = ${x}` leaves the Neon HTTP driver without
+  // enough information to infer the parameter's type. The cost is that the
+  // column lists below are duplicated -- KEEP THEM IDENTICAL. Adding a column
+  // to one branch and not the other yields a queue whose contents depend on
+  // whether a filter happens to be active.
+  //
+  // The filter uses `filterSource.id` -- the id the DB returned for a row
+  // already proven to be this instructor's -- never the raw query parameter.
   const items = filterSource
     ? await sql`
         select id, kind, stem, options, answer, term, clue, retired_at, retired_reason, source_id
