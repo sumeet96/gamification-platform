@@ -62,7 +62,8 @@ that nothing read. Design and rationale: `DECISIONS.md` § "The experimental con
 **Three things still need Prof. Singh**, because they shape what the paper can claim: dose rather
 than timer-vs-no-timer, the 2× magnitude, and that crossword's net score is arm-confounded so
 primary outcomes must be timer-independent. The brief at
-`docs/meeting/2026-08-10_between-arm-contrast-brief.md` is uncorrected and unsent.
+`docs/meeting/2026-08-16_between-arm-contrast-brief.md` is finished and unsent; the 10 Aug draft
+beside it is superseded — do not send it.
 
 **The point of no return is the first real student signup, not the course start** — assignment is
 one-shot per enrollment and re-randomising after collection destroys the contrast.
