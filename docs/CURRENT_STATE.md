@@ -94,9 +94,13 @@ returning roll_number
 
 ## Open questions / blocked on
 
-- **BLOCKS A3: what column order is the instructor's roster paste?** Assumed roll-number-first,
-  name-second. If it is name-first, `parseRosterPaste` rejects every line as a header row. Either
-  confirm the order or make the parser detect which column looks like a roll number. Asked, unanswered.
+- **Roster paste column order is UNKNOWN, and is explicitly NOT a blocker** (user, 16 Aug: "paste
+  column order not yet known... continue building"). Do not stall on it. Build A3 so the parser
+  **detects which column looks like a roll number** rather than assuming position — for each line, if
+  the first field fails `isPlausibleRollNumber` and the second passes, use the second and treat the
+  first as the name. That handles roll-first and name-first with no configuration and no question to
+  answer. `parseRosterPaste` in `lib/identity/roll-number.ts` currently assumes **roll-first**, so this
+  is a change to that function plus tests, not a new module.
 - **A4 carries a HIGH review finding that must not be lost.** The three-write CTE **returns zero rows
   rather than raising** when the roll is unrostered or already claimed. The signup route must consume
   `returning student_id` and reject `rows.length !== 1` **before** setting the session cookie.
@@ -135,7 +139,7 @@ returning roll_number
 
 ## Next 3 actions
 
-1. **Answer the paste-column-order question, then build A3** — `app/instructor/courses/[id]/roster/`
+1. **Build A3** (column order is not a blocker — make the parser detect the roll-number column) — `app/instructor/courses/[id]/roster/`
    (`page.tsx`, `roster-actions.ts`, `roster-form.tsx`), using `parseRosterPaste` from
    `lib/identity/roll-number.ts` and the `on conflict do nothing` insert above. Browser-verify: paste
    110 rolls with 2 duplicates, a blank and a junk line → receipt reads 108/2/1; re-paste identical →
