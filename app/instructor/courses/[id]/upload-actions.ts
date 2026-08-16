@@ -29,8 +29,8 @@ export async function createUploadSession(courseId: number, courseJoinCode: stri
 
   // 1. Record the intent to upload in the DB
   await sql`
-    insert into sources (id, subject, title, filename, uploaded_by, status)
-    values (${sourceId}, ${safeJoinCode}, ${title}, ${filename}, ${instructor.id}, 'pending')
+    insert into sources (id, subject, title, filename, uploaded_by, status, course_id)
+    values (${sourceId}, ${safeJoinCode}, ${title}, ${filename}, ${instructor.id}, 'pending', ${courseId})
   `
 
   // 2. Generate the S3 Pre-signed URL

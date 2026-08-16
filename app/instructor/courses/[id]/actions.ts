@@ -5,23 +5,30 @@ import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 import { revalidatePath } from 'next/cache'
 import { randomBytes } from 'crypto'
 
-export async function retireItem(itemId: string, reason: string) {
+export async function retireItem(itemId: string, reason: string, courseId: number) {
   const instructor = await getCurrentInstructor()
   if (!instructor) return { success: false, error: 'Unauthorized' }
 
   const sql = getSql()
   if (!sql) return { success: false, error: 'DB not configured' }
 
-  // Must use a reason that exists in the DB constraint for retired_reason. 
+  // Must use a reason that exists in the DB constraint for retired_reason.
   // e.g. 'superseded', 'under-determined', 'chart-title-term', 'trivia'
-  
+
+  // Scoped by both sources.uploaded_by and sources.course_id (db/027), same
+  // join as the pending queue in page.tsx -- without it, any instructor could
+  // retire any other instructor's (or another course's) item by id alone.
   try {
     await sql`
-      update content_items 
+      update content_items ci
       set retired_at = now(), retired_reason = ${reason}
-      where id = ${itemId}
+      from sources s
+      where ci.source_id = s.id
+        and ci.id = ${itemId}
+        and s.uploaded_by = ${instructor.id}
+        and s.course_id = ${courseId}
     `
-    // We don't revalidatePath here because it would reset the whole list state, 
+    // We don't revalidatePath here because it would reset the whole list state,
     // we handle the UI state in the client component.
     return { success: true }
   } catch (err) {
@@ -37,22 +44,35 @@ export async function submitReviews(approvedIds: string[], rejectedIds: string[]
   const sql = getSql()
   if (!sql) return { success: false, error: 'DB not configured' }
 
+  // Both branches below are scoped by sources.uploaded_by AND sources.course_id
+  // (db/027) -- the same join the pending queue in page.tsx uses to build the
+  // ids these ever get called with. Without this, `id = any(...)` alone would
+  // let any instructor approve/reject any item by id, regardless of who
+  // uploaded its source or which course it belongs to.
   try {
     // Process approvals
     if (approvedIds.length > 0) {
       await sql`
-        update content_items 
+        update content_items ci
         set reviewed_at = now()
-        where id = any(${approvedIds})
+        from sources s
+        where ci.source_id = s.id
+          and ci.id = any(${approvedIds})
+          and s.uploaded_by = ${instructor.id}
+          and s.course_id = ${courseId}
       `
     }
 
     // Process rejections
     if (rejectedIds.length > 0) {
       await sql`
-        update content_items 
+        update content_items ci
         set reviewed_at = now(), retired_at = now(), retired_reason = 'superseded'
-        where id = any(${rejectedIds})
+        from sources s
+        where ci.source_id = s.id
+          and ci.id = any(${rejectedIds})
+          and s.uploaded_by = ${instructor.id}
+          and s.course_id = ${courseId}
       `
     }
 
@@ -61,6 +81,48 @@ export async function submitReviews(approvedIds: string[], rejectedIds: string[]
   } catch (err) {
     console.error(err)
     return { success: false, error: 'Failed to submit reviews' }
+  }
+}
+
+// Sends an already-approved item back to the pending queue -- clears
+// reviewed_at so it re-enters the `reviewed_at is null` queue in page.tsx.
+// Safe even for items students have already answered: this changes what is
+// servable going forward, not what already happened. `events` rows keep
+// pointing at this item id and are unaffected either way -- unlike an edit,
+// which changes what a question MEANS (and so goes through the retire-and-
+// replace path in updateContentItem below), un-approving doesn't touch
+// wording at all, so there's nothing to protect past events from.
+//
+// `retired_at is null` in the WHERE keeps this from resurrecting a retired
+// item -- a retired item must stay retired regardless of its reviewed_at.
+// Scoped by sources.uploaded_by AND sources.course_id (db/027), same join as
+// every other write in this file.
+export async function unapproveItems(itemIds: string[], courseId: number) {
+  const instructor = await getCurrentInstructor()
+  if (!instructor) return { success: false, error: 'Unauthorized' }
+
+  const sql = getSql()
+  if (!sql) return { success: false, error: 'DB not configured' }
+
+  if (itemIds.length === 0) return { success: true }
+
+  try {
+    await sql`
+      update content_items ci
+      set reviewed_at = null
+      from sources s
+      where ci.source_id = s.id
+        and ci.id = any(${itemIds})
+        and ci.retired_at is null
+        and s.uploaded_by = ${instructor.id}
+        and s.course_id = ${courseId}
+    `
+
+    revalidatePath(`/instructor/courses/${courseId}`)
+    return { success: true }
+  } catch (err) {
+    console.error(err)
+    return { success: false, error: 'Failed to send items back to pending' }
   }
 }
 
@@ -123,20 +185,21 @@ export async function updateContentItem(
   // Ownership check on the item itself, not just the course -- courseId and
   // itemId are independently client-supplied, so an instructor who owns
   // *a* course could otherwise pair it with someone else's itemId and rewrite
-  // a question they don't own. There's no course_id on sources yet (that's
-  // the separate ?source= ticket, needs db/026), but item ownership is
-  // derivable today via content_items.source_id -> sources.uploaded_by, same
-  // shape as the ?source= filter's ownership check in page.tsx. Folded into
-  // this lookup so a non-owned item reads as "not found" -- same generic
-  // message either way, since item ids are opaque and shouldn't confirm
-  // existence to a non-owner. The rest of the row's columns are re-read fresh
-  // inside the retire-and-replace CTE below rather than carried from here, so
-  // there's no separate stale copy to keep in sync.
+  // a question they don't own. Item ownership is derivable via
+  // content_items.source_id -> sources.uploaded_by, same shape as the
+  // ?source= filter's ownership check in page.tsx -- and now also checks
+  // sources.course_id (db/027), so owning a course and owning an item's
+  // source is not enough on its own; both must agree with THIS courseId.
+  // Folded into this lookup so a non-owned item reads as "not found" -- same
+  // generic message either way, since item ids are opaque and shouldn't
+  // confirm existence to a non-owner. The rest of the row's columns are
+  // re-read fresh inside the retire-and-replace CTE below rather than carried
+  // from here, so there's no separate stale copy to keep in sync.
   const [existing] = await sql`
     select ci.id, ci.kind
     from content_items ci
     join sources s on s.id = ci.source_id
-    where ci.id = ${itemId} and s.uploaded_by = ${instructor.id}
+    where ci.id = ${itemId} and s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
   `
   if (!existing) {
     // scripts/generate-questions.mjs and generate-terms.mjs insert `sources`

@@ -14,6 +14,14 @@ export const dynamic = 'force-dynamic'
 // as absent, never as an error.
 const SOURCE_ID_RE = /^[A-Za-z0-9_]{1,64}$/
 
+// Was 50, which silently truncated the Approved list: 68 items were already
+// approved on the pilot course while the stats panel beside it counted them
+// uncapped, so the oldest 18 could not be selected or sent back to pending and
+// nothing said so. A cap still exists so a runaway bank cannot render
+// unbounded, but it now sits well above a realistic single course (~20
+// sessions of material), rather than below the count already on disk.
+const REVIEW_LIST_LIMIT = 500
+
 export default async function CourseManagementPage({
   params,
   searchParams,
@@ -52,9 +60,19 @@ export default async function CourseManagementPage({
     // Ownership check -- without this, `?source=` is a straight IDOR into
     // another instructor's unreviewed items, with live approve/reject
     // buttons attached to them.
+    // Scoped by course as well as uploader. Without the course_id half, an
+    // instructor who runs two courses could pass a source id from course 9
+    // while viewing course 8: the lookup would succeed, so the green "showing
+    // questions from <title> only" banner would render, while the item
+    // queries below -- which do require course_id -- returned nothing. The
+    // instructor would see a named deck with zero questions and reasonably
+    // conclude the upload produced none, instead of falling through to the
+    // "filter could not be applied" notice that exists for exactly this.
     const [owned] = await sql`
       select id, title from sources
-      where id = ${sourceCandidate} and uploaded_by = ${instructor.id}
+      where id = ${sourceCandidate}
+        and uploaded_by = ${instructor.id}
+        and course_id = ${courseId}
     `
     if (owned) filterSource = { id: owned.id, title: owned.title }
   }
@@ -63,38 +81,85 @@ export default async function CourseManagementPage({
   // note it, but never throw, redirect, or 404 for a stale tab.
   const sourceFilterIgnored = sourceParamPresent && !filterSource
 
-  // Fetch active content items for review.
-  // We limit to 50 for the review queue to avoid overwhelming the UI.
+  // Fetch content items for review, scoped to THIS instructor and THIS course
+  // via content_items.source_id -> sources.{uploaded_by, course_id} (db/027).
+  // Before this join existed, every instructor saw and could approve/reject
+  // every other instructor's items -- a long-standing bug, now closed.
   //
-  // Two branches rather than one query with a nullable parameter: a bare
-  // `${x} is null or source_id = ${x}` leaves the Neon HTTP driver without
-  // enough information to infer the parameter's type. The cost is that the
-  // column lists below are duplicated -- KEEP THEM IDENTICAL. Adding a column
-  // to one branch and not the other yields a queue whose contents depend on
-  // whether a filter happens to be active.
+  // A source with course_id IS NULL (the CLI content pipeline's rows --
+  // scripts/generate-questions.mjs and generate-terms.mjs never set it)
+  // never satisfies `s.course_id = ${courseId}`, so CLI-generated content is
+  // excluded from this queue by design. That is deliberate, not a bug: it has
+  // no owning instructor either (uploaded_by is also null there), so it has
+  // nowhere scoped to appear.
+  //
+  // Two branches rather than one query with a nullable `?source=` parameter:
+  // a bare `${x} is null or source_id = ${x}` leaves the Neon HTTP driver
+  // without enough information to infer the parameter's type. The cost is
+  // that the column lists below are duplicated -- KEEP THEM IDENTICAL. Adding
+  // a column to one branch and not the other yields a queue whose contents
+  // depend on whether a filter happens to be active. instructor.id and
+  // courseId are never nullable, so they don't need the same branching --
+  // only the optional `?source=` filter does, and it composes with (is
+  // applied on top of, never instead of) the instructor+course scope.
   //
   // The filter uses `filterSource.id` -- the id the DB returned for a row
   // already proven to be this instructor's -- never the raw query parameter.
   const items = filterSource
     ? await sql`
-        select id, kind, stem, options, answer, term, clue, retired_at, retired_reason, source_id
-        from content_items
-        where retired_at is null and reviewed_at is null and source_id = ${filterSource.id}
-        order by created_at desc
-        limit 50
+        select ci.id, ci.kind, ci.stem, ci.options, ci.answer, ci.term, ci.clue, ci.retired_at, ci.retired_reason, ci.source_id
+        from content_items ci
+        join sources s on s.id = ci.source_id
+        where ci.retired_at is null and ci.reviewed_at is null
+          and s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
+          and ci.source_id = ${filterSource.id}
+        order by ci.created_at desc
+        limit ${REVIEW_LIST_LIMIT}
       `
     : await sql`
-        select id, kind, stem, options, answer, term, clue, retired_at, retired_reason, source_id
-        from content_items
-        where retired_at is null and reviewed_at is null
-        order by created_at desc
-        limit 50
+        select ci.id, ci.kind, ci.stem, ci.options, ci.answer, ci.term, ci.clue, ci.retired_at, ci.retired_reason, ci.source_id
+        from content_items ci
+        join sources s on s.id = ci.source_id
+        where ci.retired_at is null and ci.reviewed_at is null
+          and s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
+        order by ci.created_at desc
+        limit ${REVIEW_LIST_LIMIT}
       `
 
+  // Approved view (Task 2): same shape, same scoping, `reviewed_at is not
+  // null` instead of `is null`. Composes with `?source=` the same way pending
+  // does, so the "showing questions from X only" banner stays true no matter
+  // which tab the instructor is on.
+  const approvedItems = filterSource
+    ? await sql`
+        select ci.id, ci.kind, ci.stem, ci.options, ci.answer, ci.term, ci.clue, ci.retired_at, ci.retired_reason, ci.source_id
+        from content_items ci
+        join sources s on s.id = ci.source_id
+        where ci.retired_at is null and ci.reviewed_at is not null
+          and s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
+          and ci.source_id = ${filterSource.id}
+        order by ci.created_at desc
+        limit ${REVIEW_LIST_LIMIT}
+      `
+    : await sql`
+        select ci.id, ci.kind, ci.stem, ci.options, ci.answer, ci.term, ci.clue, ci.retired_at, ci.retired_reason, ci.source_id
+        from content_items ci
+        join sources s on s.id = ci.source_id
+        where ci.retired_at is null and ci.reviewed_at is not null
+          and s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
+        order by ci.created_at desc
+        limit ${REVIEW_LIST_LIMIT}
+      `
+
+  // Same instructor+course scope as the queries above -- an unscoped stats
+  // query would leak counts of other instructors' (and other courses')
+  // items even though the queue itself is now correctly scoped.
   const [stats] = await sql`
-    select 
-      count(*) filter (where retired_at is null and reviewed_at is not null) as approved_count
-    from content_items
+    select
+      count(*) filter (where ci.retired_at is null and ci.reviewed_at is not null) as approved_count
+    from content_items ci
+    join sources s on s.id = ci.source_id
+    where s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
   `
 
   return (
@@ -184,7 +249,7 @@ export default async function CourseManagementPage({
               </div>
             )}
 
-            <ReviewQueue items={items} courseId={courseId} />
+            <ReviewQueue items={items} approvedItems={approvedItems} courseId={courseId} />
           </div>
           
         </div>

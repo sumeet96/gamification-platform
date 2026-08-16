@@ -1,0 +1,132 @@
+-- Migration 027: sources.course_id -- scopes uploaded material to the course
+-- it was uploaded for.
+--
+-- WHY NOW
+--
+-- The instructor review queue (app/instructor/courses/[id]/{page.tsx,
+-- review-queue.tsx, review-item.tsx,actions.ts} -- untouched by this file, a
+-- parallel change relies on the column existing) is currently unfiltered by
+-- course: every instructor sees and can approve every other instructor's
+-- items. Scoping by uploader (sources.uploaded_by) works today by accident,
+-- because exactly one instructor has ever uploaded anything. Scoping by
+-- COURSE does not work at all, because sources carries no course_id.
+--
+-- This is being done today, deliberately, because today is the last day the
+-- backfill is unambiguous: there are exactly 9 sources and exactly 1 course
+-- (id 8, "Digital Transformation", join_code 'DT-2026'), all 9 uploaded by
+-- the same instructor (i_vCsfW_NCDgaZTr3W). The instant a second course
+-- exists, "which course was this upload for" stops being derivable from the
+-- data at all -- it would need to be guessed or asked, and guessing wrong
+-- silently mis-scopes a source's content_items for the rest of the pilot.
+--
+-- NOT sources.subject AS THE BACKFILL KEY
+--
+-- subject is a lossy derivative of join_code: upload-actions.ts's
+-- createUploadSession strips subject down via
+-- `courseJoinCode.replace(/[^a-zA-Z0-9_-]/g, '')` before storing it, so two
+-- distinct join codes that differ only in stripped characters (e.g.
+-- "DT 2026" and "DT2026") collide on the same stored subject string. Every
+-- live row happens to read 'DT-2026' today, but that is a property of there
+-- being one course, not a property of subject being a safe join key. The
+-- backfill below targets the one known course (id 8) directly instead.
+--
+-- COLUMN TYPE
+--
+-- courses.id is `bigserial primary key` (db/022), i.e. bigint. Confirmed live
+-- via information_schema before writing this file (see preflight below) --
+-- the app's parseInt(id, 10) call sites and the Neon HTTP driver returning
+-- '8' as a string are both JS-side surface behaviour and say nothing about
+-- the column's actual Postgres type. course_id here matches: bigint, with an
+-- FK to courses(id).
+--
+-- NULLABLE, DELIBERATELY
+--
+-- The CLI content pipeline (scripts/generate-questions.mjs,
+-- scripts/generate-terms.mjs) inserts sources rows with no course context at
+-- all -- it works from a subject string, not a course. A NOT NULL here would
+-- make those inserts fail outright. course_id therefore stays optional; a
+-- source with course_id null is not an error, it is a source with no course
+-- affiliation (e.g. CLI-authored or pre-pilot dev content).
+--
+-- BACKFILL
+--
+-- Sets course_id = 8 on exactly the 9 existing rows, and only rows that
+-- don't already carry a course_id -- so re-running this file after a first
+-- successful apply is a no-op UPDATE (0 rows matched, since all 9 already
+-- have course_id 8), not a second overwrite. This is the one place in this
+-- file that touches existing rows; everything else is additive DDL.
+--
+-- WHAT THIS FILE DELIBERATELY DOES NOT DO
+--
+-- * No NOT NULL on sources.course_id (above).
+-- * No index on course_id. Nine rows total, one live course -- an index
+--   would serve no query yet. The parallel review-queue change filtering by
+--   course_id should add one (`create index if not exists
+--   sources_course_id_idx on sources (course_id)`) once it lands and the
+--   dashboard actually issues that filtered query; flagged here rather than
+--   added speculatively in a file whose job is the column and the backfill.
+-- * No touch to app/instructor/courses/[id]/{page.tsx, review-queue.tsx,
+--   review-item.tsx, actions.ts} -- a parallel change scopes the review UI
+--   and depends on this column existing, not on this file's contents beyond
+--   that.
+--
+-- PREFLIGHT (read-only, run before applying; all confirmed 16 Aug 2026
+-- against Neon project withered-lab-66603855, Gamification-pilot):
+--   * sources had no course_id column.
+--   * courses.id is bigint.
+--   * sources held exactly 9 rows, all uploaded_by
+--     'i_vCsfW_NCDgaZTr3W', all with no course association (the column
+--     didn't exist yet).
+--   * courses held exactly 1 row: id 8, name 'Digital Transformation',
+--     join_code 'DT-2026'.
+--   * content_items held 81 rows (recorded here only as a stability
+--     tripwire for the post-apply verify block -- this file must not move
+--     content_items).
+--
+-- APPLIED to Neon project withered-lab-66603855 (Gamification-pilot) on
+-- 16 Aug 2026. Verified after: sources.course_id is bigint/nullable, carrying
+-- a foreign key (sources_course_id_fkey) to courses(id); sources still holds
+-- exactly 9 rows; all 9 now group as course_id 8, count 9; content_items
+-- unchanged at 81. Re-run immediately afterwards to confirm idempotence: the
+-- UPDATE matched zero rows the second time and every count above was
+-- unchanged.
+
+alter table sources
+  add column if not exists course_id bigint references courses(id);
+
+-- `uploaded_by is not null` is the guard, and it is not decoration. A bare
+-- `where course_id is null` was idempotent only for as long as no CLI-authored
+-- source existed: scripts/generate-questions.mjs and generate-terms.mjs insert
+-- sources with BOTH course_id and uploaded_by null, and this file's own header
+-- says those must keep a null course deliberately. Re-applying an unguarded
+-- backfill after any CLI run would silently stamp that content as Digital
+-- Transformation -- invisible in the queue (uploaded_by is null, so the scoped
+-- queries never match it) and therefore corrupting provenance somewhere nobody
+-- would look. Restricting to rows that came through the UI expresses the real
+-- intent: back-fill the sources that predate this column, not every source
+-- that legitimately has no course.
+update sources
+set course_id = 8
+where course_id is null
+  and uploaded_by is not null;
+
+-- Verify after running (read-only, safe to run anytime).
+--
+--   select column_name, data_type, is_nullable
+--   from information_schema.columns
+--   where table_name = 'sources' and column_name = 'course_id';
+--     -- expect one row: bigint, YES (nullable)
+--
+--   select conname, pg_get_constraintdef(oid) from pg_constraint
+--   where conrelid = 'sources'::regclass and contype = 'f';
+--     -- expect the new course_id -> courses(id) foreign key
+--
+--   select count(*) from sources;
+--     -- expect 9 -- this file adds a column and updates rows, it never
+--     -- inserts or deletes
+--
+--   select course_id, count(*) from sources group by course_id;
+--     -- expect one row: course_id 8, count 9
+--
+--   select count(*) from content_items;
+--     -- expect 81, unchanged -- this file never touches content_items

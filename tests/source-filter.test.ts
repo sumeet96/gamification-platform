@@ -54,7 +54,11 @@ test('a non-string source value is not passed to the ownership query', () => {
 })
 
 test('an unfiltered fallback query exists for when the filter does not apply', () => {
-  assert.match(src, /where retired_at is null and reviewed_at is null\s*\n\s*order by created_at desc/,
+  // Updated for the instructor+course scoping join (db/027): the bare
+  // `where retired_at is null and reviewed_at is null` shape gained a `ci.`
+  // alias and a `sources` join, but the unfiltered branch itself -- the one
+  // that must still run when ?source= doesn't apply -- must still be there.
+  assert.match(src, /where ci\.retired_at is null and ci\.reviewed_at is null\s*\n\s*and s\.uploaded_by = \$\{instructor\.id\} and s\.course_id = \$\{courseId\}\s*\n\s*order by ci\.created_at desc/,
     `${PAGE} must keep an unfiltered content_items query as the fallback path -- ` +
     `a stale or invalid ?source= must render the normal queue, never throw`)
 })

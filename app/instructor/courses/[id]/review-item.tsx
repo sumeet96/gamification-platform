@@ -14,6 +14,7 @@ export default function ReviewItem({
   disabled,
   courseId,
   onIdChange,
+  hideEdit,
 }: {
   item: any,
   isSelected: boolean,
@@ -21,6 +22,11 @@ export default function ReviewItem({
   disabled?: boolean,
   courseId: number,
   onIdChange: (newId: string) => void,
+  // The approved view (Task 2, send-back-to-pending) reuses this component
+  // read-only -- editing is out of scope for that pass. `isEditing` never
+  // becomes true when this is set, since the only control that flips it
+  // (the Edit button below) isn't rendered.
+  hideEdit?: boolean,
 }) {
   // `current` is what's rendered read-only; it starts as the server-provided
   // item and is swapped for the saved values on a successful edit so the item
@@ -112,7 +118,7 @@ export default function ReviewItem({
             <span className="inline-block px-2 py-0.5 rounded text-xs font-mono bg-slate-800 text-slate-400">
               {current.kind === 'mcq' ? 'Multiple Choice' : 'Term/Definition'}
             </span>
-            {!isEditing && (
+            {!isEditing && !hideEdit && (
               <button
                 type="button"
                 onClick={(e) => { e.stopPropagation(); startEdit() }}

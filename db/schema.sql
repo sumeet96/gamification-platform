@@ -191,6 +191,9 @@ create table if not exists sources (
   status       text not null default 'pending',   -- pending | processing | ready | failed
   created_at   timestamptz default now()
 );
+-- sources.course_id is added further down, by db/027_add_sources_course_id.sql
+-- (folded in below the courses table, which it references and which is
+-- defined much later in this file -- see that block for the full comment).
 
 do $$
 begin
@@ -882,6 +885,21 @@ create table if not exists courses (
 );
 
 create unique index if not exists courses_join_code_lower_idx on courses (lower(join_code));
+
+-- db/027_add_sources_course_id.sql: scopes an uploaded source to the course it
+-- was uploaded for, so the (currently unfiltered-by-course) instructor review
+-- queue can filter on it. Nullable on purpose -- the CLI content pipeline
+-- (scripts/generate-questions.mjs, scripts/generate-terms.mjs) creates sources
+-- rows with no course context at all, and a NOT NULL here would make those
+-- inserts fail. bigint to match courses.id (bigserial). db/027 backfilled the
+-- 9 pre-existing rows to course 8, the one course that existed at the time --
+-- see that file for why the backfill key is the known course id, not
+-- sources.subject (a lossy derivative of join_code, upload-actions.ts:27).
+-- Placed here, after courses, rather than beside sources' own definition
+-- above, because it references courses(id) and this file is applied
+-- top-to-bottom on a fresh database.
+alter table sources
+  add column if not exists course_id bigint references courses(id);
 
 -- Enrollments: maps students to courses and assigns experimental lever.
 create table if not exists course_enrollments (
