@@ -1923,3 +1923,76 @@ unchanged and `CONTENTPROCESSOR_URL` needed no update. Verified live: no auth �
 
 The prompt fix is deployed but **its output has never been observed** — proving it costs a Gemini call
 against a tier that already failed 4 of 9 uploads today. That remains open.
+
+## 34. Why crossword and Connections were dead, and the thin-content-item problem (17 Aug 2026)
+
+The user asked why crossword and Connections did not work on the deployed app when the other games
+did. No code changed in answering it, which is exactly why it is written down here: the finding is the
+deliverable.
+
+The shallow answer is that every board table is empty — `crossword_boards`, `crossword_entries`,
+`connection_boards`, `connection_groups`, `connection_group_members`, `connection_board_groups`, all
+zero. The 15 Aug purge deleted them, and uploading decks since then did not bring them back because
+**board authoring is a separate script step the PDF pipeline does not perform**. Quiz,
+match-the-following and choose-the-right-word recovered on their own because they read `content_items`
+directly. Both dead tiles are `enabled: true` with valid routes, so they are clickable and fail
+politely: the board endpoint 409s with `not enough boards` and the client renders "No … boards are
+ready yet — try again soon."
+
+Running both authoring scripts in `--dry-run` (their default; `--commit` is the only way to write)
+turned a plausible story into an evidenced one, and the evidence was more interesting than the story.
+
+**Crossword places fine and cannot write a single clue.** 18 terms became 22 fragments, all 22 placed,
+a 14×21 grid. Then `Clue minting: 0/13 ok` — every entry landing on
+`needs_review (backstop "provenance") -- page=null`. The script refuses to write a clue it cannot
+ground in the source text. That is correct behaviour and must not be "fixed" by loosening the
+backstop; the alternative is a model inventing clues, which is the thing the script exists to prevent.
+
+**Connections failed differently and more completely.** Shape validation passed, then all 32 tiles
+failed to resolve. `spike-data/connections-boards-v1.json` was curated against the *pre-purge* bank —
+it wants "Volume", "Veracity", "Six Thinking Hats", "Kotter's steps for leading change". The current
+bank is DevOps, Agile, cloud and blockchain terms from different decks. A third board, `b3-ai-systems`,
+the script refuses outright because one of its groups names a source deck with no row in `sources`.
+
+### The root cause under both, which is worth more than either symptom
+
+Of the 56 live `term_definition` rows: **0 have `page`, 0 have `source_excerpt`, 0 have `difficulty`.**
+
+`neon-functions/content-processor.ts` stores none of them. `scripts/generate-questions.mjs`, the CLI
+path, stores all three. So the upload pipeline produces *thin* content items — sufficient for the
+games that only need a term and a clue, insufficient for anything that needs provenance. That single
+omission blocks two separate capabilities that look unrelated: crossword clue minting, and
+`scripts/calibrate-difficulty.mjs`, which skips any item with no `source_excerpt`. Every item in the
+bank is currently uncalibratable for the same reason its crossword clues cannot be written.
+
+Connections needs more than provenance would give it. Four groups of four sharing a hidden
+relationship is an authored judgement, not something derivable from a flat list of approved terms —
+so "approve the terms and the game fills itself" was never going to hold for that tile, whatever is
+fixed elsewhere.
+
+### The awkward symmetry with §33
+
+Yesterday the `slide` field was removed from the generation prompt because it was leaking into question
+stems ("According to Slide 2, which of the following…"). That was right. But the field was not
+worthless — it was being *used* wrongly: requested from the model, leaked into the stem, and then
+discarded on insert, which is the worst of the three available options. The correct shape is to capture
+it into the `page` column as metadata while the prompt continues to forbid any reference to it in the
+question text. Removing it from the stem and storing it as provenance are not in tension; conflating
+them is what produced both defects.
+
+This predates §33 — `page` was already null before that change — so the prompt fix did not cause it.
+But the fix and the gap point at the same design confusion from opposite sides.
+
+### A correction
+
+It was stated during this session that neither crossword nor Connections authoring needed a model call.
+That was wrong twice over. Crossword calls a model for clue minting (the dry-run alone consumed 5,595
+input and 6,219 output tokens), and Connections would call one for any tile that does not already
+resolve. Both default to `--provider openai`, so they miss the Gemini free-tier cap that has been
+failing uploads — which is the only true part of the original claim, and not what it implied.
+
+### Left open
+
+Whether `content-processor.ts` should start writing `page` and `source_excerpt` was proposed and not
+decided. It is contained work — the processor already holds the slide text it would need — and it is
+the single change that would unblock crossword clues and difficulty calibration together.
