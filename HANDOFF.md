@@ -1641,3 +1641,48 @@ user seeing it "stuck in processing".
 (`.claude/plans/structured-humming-goblet.md`), covering the roster UI, signup wiring, and the upload
 status-polling feature that finally reads `sources.status` — a column nothing in application code has
 ever read.
+
+## 30. A4 ships: signup claims a roll number, closing the duplicate-account hole (16 Aug 2026)
+
+**The arc:** §29 left Feature A at A2, with A3 and A4 planned but unbuilt. Both shipped this
+session — A3 (commit `7373411`, the instructor roster UI) and A4 (commit `cc002c5`, the signup
+wiring) — taking Feature A to **5 of 6 phases done**; only A5, a concurrency and ergonomics rehearsal,
+remains. Feature B is still 0 of 3.
+
+**A4 is the review-gate phase, and it closes the hole this whole feature exists for.** Signup now
+takes a roll number, normalises it, and claims it from `course_roster` in one statement that also
+inserts the `students` row and the `course_enrollments` row. A second signup for the same roll under a
+plus-addressed email is refused — verified live: `g-25111` succeeds and is stored canonically as
+`G25111`; a plus-addressed duplicate against the same roll gets a 409; a numeric-only roll (`25118`)
+succeeds; a malformed roll and an unrostered roll each get their own distinct error copy.
+
+Three implementation properties worth recording. The claim is `where claimed_by is null` inside the
+UPDATE itself — there is no application-level check-then-write. `students.roll_number` comes from
+`c.roll_number` in the claim CTE, never the request body, which appears only in a `WHERE`; a test now
+asserts this directly by extracting the `new_student` CTE body and checking the raw param is absent —
+an earlier version of the same test carried an assertion its comment promised but did not make, and
+would have passed green even if the roll had started coming from the body. And `returning
+student_id` is consumed and `rows.length !== 1` is rejected **before** the session cookie is set,
+resolving the HIGH review finding carried forward from the A2/A3 checkpoints: without this, a rejected
+claim would still leave a student holding a valid cookie for a `students` row that does not exist,
+producing events that fail the FK silently. `23505` now branches on `err.constraint`, so a roll
+collision reports "already claimed" rather than a false "email already exists" — the second
+carried-forward item, also closed.
+
+**Two independent reviewers — an adversarial opus pass and Codex — found the same defect in the first
+build.** The advisory precheck filtered on `claimed_by is null`, so an already-claimed roll produced
+the "not on the class list" copy: it told a student to ask the instructor to add an entry the
+instructor could see plainly listed. Fixed by having the precheck select claim status and branch,
+keeping the "not rostered" and "already claimed" error copies distinct as designed. Worth recording as
+a case where the review gate earned its cost outright, agreed by two model families independently.
+
+**Verification:** `npx tsc --noEmit` clean; `npm test` at **450** (443 after A3, 432 at the last
+checkpoint). A full signup form was submitted with real clicks in a browser and landed on a working
+dashboard with a valid session.
+
+**All of this ran on a Neon branch, `a4-verify` off project `withered-lab-66603855`, not the pilot
+database**, which remains at 0 students / 0 enrollments / 0 roster rows. The branch is being kept
+rather than dropped because A5 needs the same fixtures it already has: course id `8`, join code
+`DT-2026`, and roster rolls G25111, G25112, G25113, GM24007, 25118 — of which G25111, 25118 and
+GM24007 are now claimed by test students from this session's verification. `.env.a4verify`
+(gitignored) points at it.
