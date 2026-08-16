@@ -9,7 +9,18 @@ import PdfUploader from './pdf-uploader'
 
 export const dynamic = 'force-dynamic'
 
-export default async function CourseManagementPage({ params }: { params: Promise<{ id: string }> }) {
+// Only alphanumerics and underscore -- matches the `src_` + hex ids
+// createUploadSession mints (upload-actions.ts:23). Anything else is treated
+// as absent, never as an error.
+const SOURCE_ID_RE = /^[A-Za-z0-9_]{1,64}$/
+
+export default async function CourseManagementPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>
+  searchParams: Promise<{ source?: string | string[] }>
+}) {
   const instructor = await getCurrentInstructor()
   if (!instructor) redirect('/login')
 
@@ -21,20 +32,54 @@ export default async function CourseManagementPage({ params }: { params: Promise
   if (isNaN(courseId)) redirect('/instructor')
 
   const [course] = await sql`
-    select id, name, join_code from courses 
+    select id, name, join_code from courses
     where id = ${courseId} and instructor_id = ${instructor.id}
   `
   if (!course) redirect('/instructor')
 
-  // Fetch active content items for review. 
+  // `?source=` scopes the queue to one upload. `source` arrives as a string
+  // normally but as string[] when the query string repeats the key
+  // (?source=a&source=b) -- Next 16 does not collapse that for us. Any shape
+  // other than a single plain string is treated as absent, not an error: a
+  // stale or tampered tab must fall back to the unfiltered queue, never throw.
+  const rawSource = (await searchParams).source
+  const sourceParamPresent = rawSource !== undefined
+  const sourceCandidate = typeof rawSource === 'string' ? rawSource : undefined
+  const sourceSyntaxValid = sourceCandidate !== undefined && SOURCE_ID_RE.test(sourceCandidate)
+
+  let filterSource: { id: string; title: string } | null = null
+  if (sourceSyntaxValid) {
+    // Ownership check -- without this, `?source=` is a straight IDOR into
+    // another instructor's unreviewed items, with live approve/reject
+    // buttons attached to them.
+    const [owned] = await sql`
+      select id, title from sources
+      where id = ${sourceCandidate} and uploaded_by = ${instructor.id}
+    `
+    if (owned) filterSource = { id: owned.id, title: owned.title }
+  }
+
+  // A `source` param was supplied but did not survive validation/ownership --
+  // note it, but never throw, redirect, or 404 for a stale tab.
+  const sourceFilterIgnored = sourceParamPresent && !filterSource
+
+  // Fetch active content items for review.
   // We limit to 50 for the review queue to avoid overwhelming the UI.
-  const items = await sql`
-    select id, kind, stem, options, answer, term, clue, retired_at, retired_reason 
-    from content_items 
-    where retired_at is null and reviewed_at is null
-    order by created_at desc
-    limit 50
-  `
+  const items = filterSource
+    ? await sql`
+        select id, kind, stem, options, answer, term, clue, retired_at, retired_reason, source_id
+        from content_items
+        where retired_at is null and reviewed_at is null and source_id = ${filterSource.id}
+        order by created_at desc
+        limit 50
+      `
+    : await sql`
+        select id, kind, stem, options, answer, term, clue, retired_at, retired_reason, source_id
+        from content_items
+        where retired_at is null and reviewed_at is null
+        order by created_at desc
+        limit 50
+      `
 
   const [stats] = await sql`
     select 
@@ -108,6 +153,26 @@ export default async function CourseManagementPage({ params }: { params: Promise
                 Review Generated Questions
               </h2>
             </div>
+
+            {filterSource && (
+              <div className="flex items-center justify-between gap-4 mb-4 rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm">
+                <span className="text-emerald-300">
+                  Showing questions from <span className="font-semibold">{filterSource.title}</span> only.
+                </span>
+                <Link
+                  href={`/instructor/courses/${courseId}`}
+                  className="font-semibold text-emerald-400 underline hover:text-emerald-300"
+                >
+                  Show all
+                </Link>
+              </div>
+            )}
+
+            {sourceFilterIgnored && (
+              <div className="mb-4 rounded-lg border border-slate-700 bg-slate-900/50 px-4 py-3 text-sm text-slate-400">
+                The link's source filter could not be applied, so this shows the full queue.
+              </div>
+            )}
 
             <ReviewQueue items={items} courseId={courseId} />
           </div>
