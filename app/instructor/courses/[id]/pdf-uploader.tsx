@@ -1,14 +1,87 @@
 'use client'
 
-import { useState, useRef } from 'react'
-import { Upload, FileText, Loader2, X, CheckCircle2 } from 'lucide-react'
+import { useState, useRef, useEffect } from 'react'
+import { Upload, FileText, Loader2, X, CheckCircle2, AlertCircle } from 'lucide-react'
 import { createUploadSession, confirmUpload } from './upload-actions'
+import { getSourceStatuses } from './status-actions'
+import { JobState, deriveJobState, getJobMessage, isJobTerminal } from '@/lib/instructor/upload-status'
+import Link from 'next/link'
+
+type TrackedJob = {
+  fileName: string
+  sourceId: string | null
+  state: JobState
+  itemCount: number
+}
 
 export default function PdfUploader({ courseId, courseJoinCode }: { courseId: number, courseJoinCode: string }) {
   const [stagedFiles, setStagedFiles] = useState<File[]>([])
   const [isUploading, setIsUploading] = useState(false)
   const [progress, setProgress] = useState(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  
+  const [jobs, setJobs] = useState<TrackedJob[]>([])
+  const resetTimeoutRef = useRef<NodeJS.Timeout | null>(null)
+
+  // B2/B3 Polling logic
+  useEffect(() => {
+    let timeoutId: NodeJS.Timeout
+    let mounted = true
+    let currentReq: Promise<any> | null = null
+
+    const poll = async () => {
+      if (!mounted || document.hidden) return
+      
+      const activeJobs = jobs.filter(j => j.sourceId && !isJobTerminal(j.state))
+      if (activeJobs.length === 0) return
+
+      const sourceIds = activeJobs.map(j => j.sourceId!)
+      const req = getSourceStatuses(courseId, sourceIds)
+      currentReq = req
+      const res = await req
+      
+      // Cancelled guard on late responses
+      if (!mounted || currentReq !== req) return
+
+      if (res.success && res.sources) {
+        setJobs(prev => prev.map(job => {
+          if (!job.sourceId) return job
+          const updated = res.sources!.find(s => s.sourceId === job.sourceId)
+          if (!updated) return job
+
+          const newState = deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now())
+          return { ...job, state: newState, itemCount: updated.itemCount || 0 }
+        }))
+      }
+    }
+
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        clearTimeout(timeoutId)
+        poll()
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+
+    const hasActive = jobs.some(j => j.sourceId && !isJobTerminal(j.state))
+    if (hasActive) {
+      timeoutId = setTimeout(poll, 5000)
+    }
+
+    return () => {
+      mounted = false
+      currentReq = null
+      clearTimeout(timeoutId)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
+  }, [jobs, courseId])
+
+  useEffect(() => {
+    return () => {
+      if (resetTimeoutRef.current) clearTimeout(resetTimeoutRef.current)
+    }
+  }, [])
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || [])
@@ -19,7 +92,6 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
       alert('Only PDF files are allowed.')
     }
 
-    // Add to staged files, avoiding duplicates by name
     setStagedFiles(prev => {
       const newFiles = [...prev]
       for (const f of validFiles) {
@@ -30,7 +102,6 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
       return newFiles
     })
     
-    // Clear input
     if (fileInputRef.current) fileInputRef.current.value = ''
   }
 
@@ -38,57 +109,86 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
     setStagedFiles(prev => prev.filter((_, i) => i !== index))
   }
 
+  const forceCheck = async (sourceId: string) => {
+    const res = await getSourceStatuses(courseId, [sourceId])
+    if (res.success && res.sources) {
+      setJobs(prev => prev.map(job => {
+        if (job.sourceId === sourceId) {
+          const updated = res.sources!.find(s => s.sourceId === sourceId)
+          if (updated) {
+            return { 
+              ...job, 
+              state: deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now()), 
+              itemCount: updated.itemCount || 0 
+            }
+          }
+        }
+        return job
+      }))
+    }
+  }
+
   const handleUploadSubmit = async () => {
     if (stagedFiles.length === 0) return
 
     try {
       setIsUploading(true)
-      setProgress(5) // Starting
+      setProgress(5)
 
       for (let i = 0; i < stagedFiles.length; i++) {
         const file = stagedFiles[i]
         
-        // 1. Get presigned URL and DB record ID
-        const { sourceId, uploadUrl } = await createUploadSession(
-          courseId, 
-          courseJoinCode, 
-          file.name, 
-          file.name.replace('.pdf', '')
-        )
-        
-        // 2. Upload directly to Neon Object Storage
-        const uploadRes = await fetch(uploadUrl, {
-          method: 'PUT',
-          body: file,
-          headers: {
-            'Content-Type': 'application/pdf',
-          },
+        // Mark as uploading in jobs list
+        setJobs(prev => {
+          const existing = prev.find(j => j.fileName === file.name)
+          if (existing) {
+            return prev.map(j => j.fileName === file.name ? { ...j, state: 'uploading', sourceId: null } : j)
+          }
+          return [...prev, { fileName: file.name, sourceId: null, state: 'uploading', itemCount: 0 }]
         })
+        
+        try {
+          const { sourceId, uploadUrl } = await createUploadSession(
+            courseId, 
+            courseJoinCode, 
+            file.name, 
+            file.name.replace('.pdf', '')
+          )
+          
+          const uploadRes = await fetch(uploadUrl, {
+            method: 'PUT',
+            body: file,
+            headers: {
+              'Content-Type': 'application/pdf',
+            },
+          })
 
-        if (!uploadRes.ok) {
-          throw new Error(`Failed to upload ${file.name}`)
+          if (!uploadRes.ok) {
+            throw new Error(`Failed to upload ${file.name}`)
+          }
+
+          await confirmUpload(sourceId, courseId)
+          
+          setJobs(prev => prev.map(j => j.fileName === file.name ? { ...j, sourceId, state: 'queued' } : j))
+          
+          // Remove from stagedFiles on success
+          setStagedFiles(prev => prev.filter(f => f.name !== file.name))
+        } catch (err) {
+          setJobs(prev => prev.map(j => j.fileName === file.name ? { ...j, state: 'failed' } : j))
         }
 
-        // 3. Confirm upload with our DB
-        await confirmUpload(sourceId, courseId)
-        
-        // Update progress based on how many files we've completed
         const currentProgress = 5 + Math.floor(((i + 1) / stagedFiles.length) * 95)
         setProgress(currentProgress)
       }
       
-      // Reset after success
-      setTimeout(() => {
-        setIsUploading(false)
-        setProgress(0)
-        setStagedFiles([])
-      }, 1000)
-
     } catch (err) {
       console.error(err)
       alert('An error occurred during upload. Please try again.')
-      setIsUploading(false)
-      setProgress(0)
+    } finally {
+      resetTimeoutRef.current = setTimeout(() => {
+        setIsUploading(false)
+        setProgress(0)
+      }, 1000)
     }
   }
 
@@ -167,6 +267,43 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
               Submit {stagedFiles.length} File{stagedFiles.length !== 1 ? 's' : ''}
             </button>
           )}
+        </div>
+      )}
+
+      {/* Jobs Tracker */}
+      {jobs.length > 0 && (
+        <div className="flex flex-col gap-3 mt-4">
+          <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">Upload Jobs</h4>
+          {jobs.map((job, i) => (
+            <div key={i} className="flex flex-col p-4 bg-slate-900/60 rounded-xl border border-slate-700/50 shadow-inner">
+              <div className="flex justify-between items-center mb-3">
+                <span className="font-semibold text-slate-200 truncate pr-4">{job.fileName}</span>
+                {job.state === 'ready' && job.sourceId && (
+                  <Link href={`/instructor/courses/${courseId}?source=${job.sourceId}`} className="shrink-0 text-emerald-400 font-bold text-sm hover:underline hover:text-emerald-300 transition-colors">
+                    Move to approvals →
+                  </Link>
+                )}
+                {(job.state === 'failed' || job.state === 'queued_stale') && stagedFiles.some(f => f.name === job.fileName) && (
+                  <button onClick={handleUploadSubmit} disabled={isUploading} className="shrink-0 text-blue-400 hover:underline hover:text-blue-300 text-sm font-semibold transition-colors disabled:opacity-50">
+                    Try again
+                  </button>
+                )}
+                {job.state === 'stalled' && job.sourceId && (
+                  <button onClick={() => forceCheck(job.sourceId!)} className="shrink-0 text-blue-400 hover:underline hover:text-blue-300 text-sm font-semibold transition-colors">
+                    Check again
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2.5 text-sm">
+                {!isJobTerminal(job.state) && <Loader2 className="w-4 h-4 animate-spin text-emerald-400 shrink-0" />}
+                {job.state === 'failed' && <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />}
+                {job.state === 'ready' && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
+                <span className={job.state === 'failed' || job.state === 'queued_stale' ? 'text-red-400' : 'text-slate-400'}>
+                  {getJobMessage(job.state, job.itemCount)}
+                </span>
+              </div>
+            </div>
+          ))}
         </div>
       )}
     </div>

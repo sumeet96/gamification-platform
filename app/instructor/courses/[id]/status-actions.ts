@@ -1,0 +1,52 @@
+import { getSql } from '@/lib/db/client'
+import { getCurrentInstructor } from '@/lib/auth/current-instructor'
+
+export async function getSourceStatuses(courseId: number, sourceIds: string[]) {
+  const instructor = await getCurrentInstructor()
+  if (!instructor) return { success: false, error: 'Unauthorized' }
+
+  if (!sourceIds || sourceIds.length === 0) {
+    return { success: true, sources: [] }
+  }
+
+  const sql = getSql()
+  if (!sql) return { success: false, error: 'DB not configured' }
+
+  try {
+    // SEC FIX: Verify course ownership
+    const [course] = await sql`select id from courses where id = ${courseId} and instructor_id = ${instructor.id}`
+    if (!course) return { success: false, error: 'Forbidden' }
+
+    // Query for sources matching the IDs and owned by the current instructor
+    const rows = await sql`
+      with item_counts as (
+        select source_id, count(*) as count
+        from content_items
+        where source_id = any(${sourceIds}::text[])
+        group by source_id
+      )
+      select 
+        s.id as "sourceId", 
+        s.status as "dbStatus", 
+        s.created_at as "createdAt",
+        coalesce(c.count, 0)::int as "itemCount"
+      from sources s
+      left join item_counts c on c.source_id = s.id
+      where s.id = any(${sourceIds}::text[])
+        and s.uploaded_by = ${instructor.id}
+    `
+
+    return { 
+      success: true, 
+      sources: rows.map(r => ({
+        sourceId: r.sourceId,
+        dbStatus: r.dbStatus,
+        createdAt: r.createdAt.toISOString(),
+        itemCount: r.itemCount
+      }))
+    }
+  } catch (err: any) {
+    console.error('Failed to get source statuses:', err)
+    return { success: false, error: 'Failed to fetch status' }
+  }
+}
