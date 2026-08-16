@@ -10,6 +10,28 @@ export default function ReviewQueue({ items, courseId }: { items: any[], courseI
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [isSubmitting, setIsSubmitting] = useState(false)
 
+  // `items` (from the server) is keyed by each row's id at the time this page
+  // was rendered. A ReviewItem's edit can retire-and-replace that row, which
+  // mints a new id -- `liveIds` maps the ORIGINAL id (the stable React key,
+  // used as the map's key here too) to the CURRENT live id, so selection,
+  // approve, and reject all act on the row that is actually still servable,
+  // even before the next revalidated fetch replaces `items` itself.
+  const [liveIds, setLiveIds] = useState<Record<string, string>>({})
+  const getLiveId = (originalId: string) => liveIds[originalId] ?? originalId
+
+  const handleIdChange = (originalId: string, newId: string) => {
+    const oldLiveId = getLiveId(originalId)
+    if (oldLiveId === newId) return
+    setLiveIds(prev => ({ ...prev, [originalId]: newId }))
+    setSelectedIds(prev => {
+      if (!prev.has(oldLiveId)) return prev
+      const next = new Set(prev)
+      next.delete(oldLiveId)
+      next.add(newId)
+      return next
+    })
+  }
+
   const handleToggle = (id: string) => {
     setSelectedIds(prev => {
       const newSet = new Set(prev)
@@ -26,11 +48,12 @@ export default function ReviewQueue({ items, courseId }: { items: any[], courseI
 
   const filteredItems = items.filter(item => item.kind === activeTab)
   const totalCount = filteredItems.length
-  
-  // Only count selected items that are in the current tab
-  const filteredItemIds = new Set(filteredItems.map(item => item.id))
+
+  // Only count selected items that are in the current tab -- keyed by the
+  // LIVE id, not the original prop id, so a selection survives an in-tab edit.
+  const filteredLiveIds = new Set(filteredItems.map(item => getLiveId(item.id)))
   const currentTabSelectedIds = new Set(
-    Array.from(selectedIds).filter(id => filteredItemIds.has(id))
+    Array.from(selectedIds).filter(id => filteredLiveIds.has(id))
   )
   const selectedCount = currentTabSelectedIds.size
   const remainingCount = totalCount - selectedCount
@@ -40,14 +63,14 @@ export default function ReviewQueue({ items, courseId }: { items: any[], courseI
       // Deselect all in current tab
       setSelectedIds(prev => {
         const next = new Set(prev)
-        filteredItems.forEach(item => next.delete(item.id))
+        filteredItems.forEach(item => next.delete(getLiveId(item.id)))
         return next
       })
     } else {
       // Select all in current tab
       setSelectedIds(prev => {
         const next = new Set(prev)
-        filteredItems.forEach(item => next.add(item.id))
+        filteredItems.forEach(item => next.add(getLiveId(item.id)))
         return next
       })
     }
@@ -72,10 +95,11 @@ export default function ReviewQueue({ items, courseId }: { items: any[], courseI
   }
 
   const handleRejectRemaining = async () => {
-    // Everything currently on screen (in this tab) that is NOT selected
+    // Everything currently on screen (in this tab) that is NOT selected,
+    // resolved to each item's live id.
     const unselectedIds = filteredItems
-      .filter(item => !currentTabSelectedIds.has(item.id))
-      .map(item => item.id)
+      .filter(item => !currentTabSelectedIds.has(getLiveId(item.id)))
+      .map(item => getLiveId(item.id))
 
     if (unselectedIds.length === 0) return
 
@@ -173,15 +197,20 @@ export default function ReviewQueue({ items, courseId }: { items: any[], courseI
       </div>
 
       <div className="space-y-4">
-        {filteredItems.map((item) => (
-          <ReviewItem 
-            key={item.id} 
-            item={item} 
-            isSelected={selectedIds.has(item.id)} 
-            onToggle={() => handleToggle(item.id)}
-            disabled={isSubmitting}
-          />
-        ))}
+        {filteredItems.map((item) => {
+          const liveId = getLiveId(item.id)
+          return (
+            <ReviewItem
+              key={item.id}
+              item={item}
+              isSelected={selectedIds.has(liveId)}
+              onToggle={() => handleToggle(liveId)}
+              disabled={isSubmitting}
+              courseId={courseId}
+              onIdChange={(newId) => handleIdChange(item.id, newId)}
+            />
+          )
+        })}
       </div>
       </>
       )}

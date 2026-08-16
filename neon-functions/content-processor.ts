@@ -7,6 +7,12 @@ import { writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { randomBytes } from 'crypto'
+// esbuild bundles this function from its entry file, following relative imports anywhere on
+// disk and inlining them into the uploaded bundle (docs/deployment -- Neon Functions bundling
+// notes) -- so importing a plain .mjs module from outside neon-functions/ works at deploy time
+// the same way it works locally. Shared with scripts/generate-questions.mjs rather than
+// duplicated, so the source-leak pattern list cannot drift between the two pipelines.
+import { validateQuestions } from '../scripts/lib/questions-validate.mjs'
 
 // Initialize services at module scope
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 })
@@ -120,7 +126,8 @@ async function processSource(sourceId: string) {
   
   const mcqPrompt = `
     Analyze this presentation and generate 5 multiple choice questions.
-    For each question, also identify the slide number it came from (1-indexed).
+    Each question must stand alone: the student answering it will not have the deck in front of
+    them, so never refer to the slide, deck, document, presentation, chart, or figure it came from.
     Output as JSON array matching this schema:
     [
       {
@@ -129,7 +136,6 @@ async function processSource(sourceId: string) {
         "prompt": "The question text",
         "options": ["Option A", "Option B", "Option C", "Option D"],
         "answer": 0,
-        "slide": 1,
         "why_this_difficulty": "Why this is a 3"
       }
     ]
@@ -237,14 +243,31 @@ Output as JSON array matching this schema:
     }
   }
 
+  // 6b. Validate MCQs before they ever reach the DB. `passed` is shuffled and reindexed by
+  // validateQuestions, so it is the array actually inserted below -- `questions` itself is not.
+  // Rejects are logged with rule + quote rather than silently dropped, so a yield collapse from
+  // a future prompt change is visible in the function's logs rather than discovered later as a
+  // gap in the bank.
+  // Cast needed because questions-validate.mjs's JSDoc types `passed` as `object[]` -- accurate
+  // but too loose for property access here. This file already treats generated content as `any`
+  // throughout (questions/terms/concepts above), so this matches the existing style.
+  const { passed: validQuestions, rejected } = validateQuestions(questions) as {
+    passed: any[]
+    rejected: { index: number; rule: string; quote: string }[]
+  }
+  if (rejected.length > 0) {
+    console.warn(`Rejected ${rejected.length} of ${questions.length} MCQs before insert:`)
+    for (const r of rejected) console.warn(`  [${r.index}] ${r.rule}: ${r.quote}`)
+  }
+
   // 7. Insert into Database (content_items)
-  console.log(`Inserting ${questions.length} MCQs and ${terms.length} Terms into DB...`)
-  
+  console.log(`Inserting ${validQuestions.length} MCQs and ${terms.length} Terms into DB...`)
+
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
-    
-    for (const q of questions) {
+
+    for (const q of validQuestions) {
       const contentId = 'itm_' + randomBytes(8).toString('hex')
       await client.query(
         `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, created_at)

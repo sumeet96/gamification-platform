@@ -333,8 +333,9 @@ end $$;
 
 -- db/010_widen_retirement_reasons.sql widened this from ('chart-title-term')
 -- to four values via drop-and-re-add (Postgres has no `alter constraint`);
--- db/023_add_pre_pilot_reset_reason.sql added the fifth. See those files for
--- why each reason was added.
+-- db/023_add_pre_pilot_reset_reason.sql added the fifth; db/026_add_corrected_
+-- retirement_reason.sql added the sixth. See those files for why each reason
+-- was added.
 do $$
 begin
   if exists (
@@ -355,7 +356,8 @@ begin
         'superseded',
         'under-determined',
         'trivia',
-        'pre-pilot-reset'
+        'pre-pilot-reset',
+        'corrected'
       )
     );
 end $$;

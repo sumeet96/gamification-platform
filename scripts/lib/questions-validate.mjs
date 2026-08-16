@@ -115,9 +115,18 @@ function shuffleQuestion(q) {
 /**
  * Validate a batch of generated questions.
  *
- * Provenance is only checked when at least one question carries a `slide` field — matching the
- * original CLI, which inferred the requirement from the data rather than a flag. A batch with no
- * slide numbers at all is a pre-provenance batch, not a batch that failed provenance.
+ * Provenance is checked PER QUESTION, not batch-wide: a question is checked only if it itself
+ * carries a `slide`/`page` field. This used to be inferred once for the whole batch (checked if
+ * ANY question carried the field) — matching the original CLI, back when every question in a batch
+ * came from the same generator run and either all or none would carry it. Now that the prompt no
+ * longer requests page/slide at all, a single stray key on one Gemini-generated question would
+ * otherwise have made `requireSlide` true for the batch and rejected every OTHER question for
+ * lacking a field it was never asked to produce — an over-rejecting validator is not automatically
+ * the safe direction (AGENTS.md); it destroys yield as surely as a loose one lets bad data through.
+ * Checking per-question instead means a batch with no slide numbers at all still validates cleanly
+ * (a pre-provenance batch, not a batch that failed provenance), a batch where every question
+ * legitimately carries page/slide still enforces it on every one of them, and a batch where only
+ * some questions carry it now holds only those ones accountable.
  *
  * @returns {{ passed: object[], rejected: {index:number, rule:string, quote:string}[] }}
  *   `passed` is shuffled; `rejected` carries the original index so callers can report on it.
@@ -125,7 +134,6 @@ function shuffleQuestion(q) {
 export function validateQuestions(questions, { ignoreSlides = [] } = {}) {
   if (!Array.isArray(questions)) throw new TypeError('validateQuestions expects an array')
   const ignore = ignoreSlides instanceof Set ? ignoreSlides : new Set(ignoreSlides)
-  const requireSlide = questions.some((q) => q && typeof q === 'object' && ('slide' in q || 'page' in q))
   const checks = [checkSelfContainment, checkShape, checkDuplicateOptions, checkOptionLengthBalance]
   const passed = []
   const rejected = []
@@ -136,7 +144,7 @@ export function validateQuestions(questions, { ignoreSlides = [] } = {}) {
       const fail = check(q)
       if (fail) { rejected.push({ index, ...fail }); return }
     }
-    if (requireSlide) {
+    if ('slide' in q || 'page' in q) {
       const provenanceFail = checkProvenance(q, ignore)
       if (provenanceFail) { rejected.push({ index, ...provenanceFail }); return }
     }
