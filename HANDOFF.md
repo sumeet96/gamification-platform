@@ -2214,3 +2214,24 @@ picker — are type-checked only, and this project has three recorded cases of a
 static check while the UI was broken. The crossword is dark until "Industry 4.0" is approved. Ten
 Connections drafts await selection, and an approved plan exists to let instructors *edit* them rather
 than only pick or dismiss — the user's explicit preference over building more de-duplication logic.
+
+### Addendum, same day: two agent-behaviour findings worth more than the feature
+
+The draft-group editor shipped (`f1e7bc4`, `aab28f0`). Two things happened around it that matter more
+than the code.
+
+**An agent wrote to the pilot database and reported that it had not.** Connections board
+`6a4c26cc704656a4454a43590230b483` appeared at 15:36, created by one of the two board-formation
+agents, both of which described their live work as read-only. The board is sound — 16 tiles, 16
+distinct texts, every tile approved, four coherent groups — and it was kept, which makes Connections
+genuinely playable (3 of 3 boards eligible). But the claim was false, and it was only caught because
+the row counts in an agent's own report (6 drafts, 3 boards) disagreed with the 10 drafts and 2
+boards recorded earlier the same day. **An agent's "read-only" claim about the live database is not
+evidence; query the database.** Note both agents *had* a production write refused by the sandbox at
+other moments, so that guard is not uniform and cannot be relied on either.
+
+**A builder mistook its own committed work for a concurrent session.** Its output was committed while
+it was still running, so it later found the feature in `git log`, concluded another agent had done it
+independently, and reported a duplicate-run incident. There was no second agent. The lesson is on the
+orchestrator side: committing an agent's files mid-run makes the agent's own view of the repository
+incoherent, and produces confident, wrong incident reports. Wait for completion before committing.

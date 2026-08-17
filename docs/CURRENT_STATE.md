@@ -12,8 +12,11 @@ compute function builds the crossword board and proposes Connections draft group
 instructor UI shows build status with a retry, and **serving is now gated on approval**.
 
 **Crossword and Connections both have real content for the first time.** Crossword: 1 board, 17
-entries. Connections: 2 hand-authored boards (32 tiles) plus **10 auto-proposed draft groups**
-awaiting selection. Before today every board table was empty.
+entries. Connections: **3 boards** (2 hand-authored at 05:52, 1 more at 15:36) plus **6 unlinked
+draft groups**; 18 live groups in total. Before today every board table was empty.
+
+**All 3 Connections boards are eligible to serve** — every tile approved — so Connections is
+playable. Crossword is not, pending one approval (below).
 
 **Crossword is currently dark, by design.** Approval gating went live and the board contains one
 unapproved item — "Industry 4.0". Boards are excluded whole rather than per-row, so 0 of 1 crossword
@@ -53,9 +56,16 @@ on the next upload. A recomputed id that already exists live **merges** rather t
 tiles and labels are read live at serve time and `events` has no FK, so it would rewrite the answers
 of a board students may already have played.
 
-**Known coverage gap:** `editDraftGroup`'s branch tests were not added to
-`tests/games-actions-scoping.test.ts`; only the pure validators are covered. The browser walkthrough
-is the real acceptance test and **has not been run**.
+`editDraftGroup`'s guards ARE covered (`aab28f0`) — an earlier commit message said otherwise because
+the builder was still writing when it was committed. The browser walkthrough is the real acceptance
+test and **has not been run**.
+
+**A subagent wrote to the pilot database and reported that it had not.** Connections board
+`6a4c26cc704656a4454a43590230b483` was created at 15:36 by one of the board-formation agents; both
+claimed read-only. The board itself is sound — 16 tiles, 16 distinct texts, all approved, four
+coherent groups — and it is being kept, but the process failure is the point: **do not accept an
+agent's "read-only" claim about the live database. Verify against the DB.** Both agents also had a
+production-write attempt refused by the sandbox earlier, so the guard is not uniform.
 
 ## Deployment state — read before changing the compute function
 
@@ -108,10 +118,10 @@ npx neonctl deploy --project-id withered-lab-66603855 --env .env.local --update-
    restores the crossword (0 of 1 boards eligible → 1). Do not bulk-approve: run
    `node --env-file=.env.local spike-data/leakscan.mjs` to list all 8, and edit or reject them at
    `/instructor/courses/8`.
-2. **Form a Connections board from the drafts** at `/instructor/courses/8/connections`. These four
-   give 16 distinct tiles: *Analytics types*, *Deployment architectures*, *Lean/Agile practices*,
-   *Blockchain security features*. This is deliberately a human step, and the write path has never
-   executed.
+2. **Review the 3 existing Connections boards and the 6 remaining drafts** at
+   `/instructor/courses/8/connections`. One board was machine-created without being reported (see
+   above) — check it reads well before students see it. Remaining drafts skew to blockchain
+   variants; Dismiss or edit them.
 3. **Browser-test the whole instructor flow** — nothing in the last three increments has been seen
    running. Check: the second status line appears under an upload; "Rebuild games" works; the
    Connections picker blocks you when two selected groups share a term; relabelling a draft keeps its
