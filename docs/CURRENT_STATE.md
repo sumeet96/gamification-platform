@@ -24,13 +24,31 @@ live DB on 17 Aug (`spike-data/verify-crossword-eligibility.mjs`): the board's b
 is already approved. `app/api/crossword/board/route.ts:87` excludes a board when any entry is
 `retired_at is not null OR reviewed_at is null`, so retirement is the gate here.
 
-**Approving content will therefore NOT relight the crossword.** Worse: both Industry 4.0 items
-(`itm_323b2d3d5236a97e`, `itm_d84d450ec8da1979`) are retired as `superseded` and **no live successor
-exists** — they are the only two retired items in the database, and they superseded each other into
-oblivion. So the term is currently absent from the term pool entirely, not just from the board.
-Remedy is either un-retiring the better-clued one (the retirement looks erroneous — nothing
-supersedes them) or rebuilding the board without it, which mints a new board id by design. Both are
-content decisions for the instructor.
+**Approving content will therefore NOT relight the crossword.** Both Industry 4.0 items
+(`itm_323b2d3d5236a97e`, `itm_d84d450ec8da1979`) are retired, so the term is absent from the live
+term pool entirely — word and match as well as crossword.
+
+**They were rejected, not lost to a bug.** `submitReviews` in
+`app/instructor/courses/[id]/actions.ts:68-76` stamps every rejection with
+`reviewed_at = now(), retired_at = now(), retired_reason = 'superseded'`. Both items carry the
+identical timestamp `2026-08-17T15:34:42.911Z`, i.e. one Reject submission covering both. So this is
+a deliberate review decision unless whoever made it expected rejecting both to leave one standing.
+
+Two consequences worth separating:
+
+- **`retired_reason` is hardcoded to `'superseded'` for every rejection**, whatever the actual cause.
+  `db/009` describes the column as "a growable allowlist, not free text, so the paper's methods
+  section can `group by` it" — the hardcoding defeats that. Rejected-as-trivia, rejected-as-duplicate
+  and genuinely-superseded are indistinguishable in the data. This is a real defect against the
+  research deliverable, not cosmetic.
+- **There is no un-retire path, by design.** `unapproveItems` carries `retired_at is null` precisely
+  so it cannot resurrect a retired item. Restoring Industry 4.0 therefore means either a deliberate
+  out-of-UI SQL update, or minting a fresh item — a content decision for the instructor either way.
+
+The crossword board still references a rejected item, so it needs rebuilding regardless of which
+route is taken. Five further duplicate term pairs are live with both members intact (agile software
+development, minimum viable product, user story, waterfall software development, extreme
+programming) — rejecting both members of any of those would reproduce this exactly.
 
 All 3 Connections boards are 16/16 approved and still serve.
 
