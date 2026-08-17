@@ -208,6 +208,36 @@ begin
   end if;
 end $$;
 
+-- sources.games_* is added further down by db/028_add_source_games_status.sql
+-- (folded in here so the canonical file stays true) -- tracks the second
+-- pipeline stage (board building: crossword + Connections) separately from
+-- sources.status above, which keeps meaning content-generation state only.
+-- null games_status means "never attempted"; the 9 pre-existing sources and
+-- any source whose build was never triggered read this way, deliberately not
+-- backfilled. games_lease_id is the token a board-building worker must
+-- include on every conditional-UPDATE status write (with a 15-minute
+-- staleness escape hatch), so a stalled worker that finishes late cannot
+-- clobber a newer run's status.
+alter table sources add column if not exists games_status text;
+alter table sources add column if not exists games_built_at timestamptz;
+alter table sources add column if not exists games_lease_id text;
+alter table sources add column if not exists games_report jsonb;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'sources_games_status_check'
+      and conrelid = 'sources'::regclass
+  ) then
+    alter table sources
+      add constraint sources_games_status_check
+      check (games_status is null or games_status in (
+        'pending', 'building', 'ready', 'partial', 'failed'
+      ));
+  end if;
+end $$;
+
 -- The normalized content-primitive layer every game reads and every generator
 -- writes (db/003_add_content_items.sql, PROJECT_MAP §3 K-1). Two kinds for the
 -- pilot roster: mcq (quiz) and term_definition (match, fill, choose, Wordle).

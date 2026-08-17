@@ -50,3 +50,80 @@ export function getJobMessage(state: JobState, itemCount: number = 0): string {
 export function isJobTerminal(state: JobState): boolean {
   return state === 'ready' || state === 'failed' || state === 'stalled' || state === 'queued_stale'
 }
+
+// --- Games (board-building) pipeline stage --------------------------------
+//
+// A second stage, tracked on sources.games_status/games_built_at (db/028),
+// separate from the content-generation state above. null means "never
+// attempted" -- the 9 pilot sources that predate this stage, and any source
+// whose build was never triggered, read this way permanently; that must
+// count as terminal (see isPipelineTerminal) or the dashboard would poll
+// forever waiting for a stage nobody asked to run.
+
+export type GamesState =
+  | 'not_attempted'
+  | 'building'
+  | 'games_ready'
+  | 'games_partial'
+  | 'games_failed'
+  | 'games_stalled'
+
+// gamesBuiltAt doubles as "last transitioned at" for staleness purposes: the
+// worker stamps it when it claims the row (games_status -> 'building'), not
+// only on success, so a currently-building row does carry a timestamp to
+// measure elapsed time against -- mirroring how deriveJobState above uses
+// sources.created_at (set once, at insert, not re-stamped per transition)
+// as its single reference point. If a 'building' row somehow has no
+// timestamp yet, this treats it as not-yet-stale rather than guessing.
+export function deriveGamesState(
+  gamesStatus: 'pending' | 'building' | 'ready' | 'partial' | 'failed' | null | undefined,
+  gamesBuiltAt: string | null | undefined,
+  nowMs: number
+): GamesState {
+  if (gamesStatus === null || gamesStatus === undefined) return 'not_attempted'
+  if (gamesStatus === 'ready') return 'games_ready'
+  if (gamesStatus === 'partial') return 'games_partial'
+  if (gamesStatus === 'failed') return 'games_failed'
+
+  if (gamesStatus === 'building') {
+    if (gamesBuiltAt) {
+      const startedMs = new Date(gamesBuiltAt).getTime()
+      const elapsedMs = nowMs - startedMs
+      if (elapsedMs >= 10 * 60 * 1000) return 'games_stalled'
+    }
+    return 'building'
+  }
+
+  // 'pending' -- queued but not yet claimed by a worker.
+  return 'building'
+}
+
+export function getGamesMessage(state: GamesState): string {
+  switch (state) {
+    case 'not_attempted':
+      return ''
+    case 'building':
+      return 'Building game boards…'
+    case 'games_ready':
+      return 'Game boards ready.'
+    case 'games_partial':
+      return 'Some game boards built; others could not be generated from this material.'
+    case 'games_failed':
+      return 'Building game boards failed. Content questions are unaffected.'
+    case 'games_stalled':
+      return 'Still building game boards after 10 minutes. Nothing is lost -- content questions are unaffected.'
+    default:
+      return ''
+  }
+}
+
+export function isPipelineTerminal(jobState: JobState, gamesState: GamesState): boolean {
+  return (
+    isJobTerminal(jobState) &&
+    (gamesState === 'not_attempted' ||
+      gamesState === 'games_ready' ||
+      gamesState === 'games_partial' ||
+      gamesState === 'games_failed' ||
+      gamesState === 'games_stalled')
+  )
+}

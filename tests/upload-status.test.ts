@@ -1,6 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { deriveJobState, getJobMessage, isJobTerminal } from '../lib/instructor/upload-status.ts'
+import {
+  deriveJobState,
+  getJobMessage,
+  isJobTerminal,
+  deriveGamesState,
+  getGamesMessage,
+  isPipelineTerminal,
+} from '../lib/instructor/upload-status.ts'
 
 test('deriveJobState - ready', () => {
   assert.equal(deriveJobState('ready', new Date().toISOString(), Date.now()), 'ready')
@@ -44,4 +51,88 @@ test('isJobTerminal', () => {
   assert.equal(isJobTerminal('working'), false)
   assert.equal(isJobTerminal('queued'), false)
   assert.equal(isJobTerminal('uploading'), false)
+})
+
+// --- deriveGamesState -------------------------------------------------
+
+test('deriveGamesState - null status is not_attempted', () => {
+  assert.equal(deriveGamesState(null, null, Date.now()), 'not_attempted')
+})
+
+test('deriveGamesState - undefined status is not_attempted', () => {
+  assert.equal(deriveGamesState(undefined, undefined, Date.now()), 'not_attempted')
+})
+
+test('deriveGamesState - pending is building', () => {
+  assert.equal(deriveGamesState('pending', null, Date.now()), 'building')
+})
+
+test('deriveGamesState - building, no timestamp yet, is not stale', () => {
+  assert.equal(deriveGamesState('building', null, Date.now()), 'building')
+  assert.equal(deriveGamesState('building', undefined, Date.now()), 'building')
+})
+
+test('deriveGamesState - building < 10m', () => {
+  const started = Date.now() - 9 * 60 * 1000
+  assert.equal(deriveGamesState('building', new Date(started).toISOString(), Date.now()), 'building')
+})
+
+test('deriveGamesState - building >= 10m is games_stalled', () => {
+  const started = Date.now() - 10 * 60 * 1000
+  assert.equal(deriveGamesState('building', new Date(started).toISOString(), Date.now()), 'games_stalled')
+})
+
+test('deriveGamesState - building just under the 10m boundary', () => {
+  const started = Date.now() - (10 * 60 * 1000 - 1)
+  assert.equal(deriveGamesState('building', new Date(started).toISOString(), Date.now()), 'building')
+})
+
+test('deriveGamesState - ready', () => {
+  const started = Date.now() - 20 * 60 * 1000
+  assert.equal(deriveGamesState('ready', new Date(started).toISOString(), Date.now()), 'games_ready')
+})
+
+test('deriveGamesState - partial', () => {
+  assert.equal(deriveGamesState('partial', new Date().toISOString(), Date.now()), 'games_partial')
+})
+
+test('deriveGamesState - failed', () => {
+  assert.equal(deriveGamesState('failed', new Date().toISOString(), Date.now()), 'games_failed')
+})
+
+// --- getGamesMessage ----------------------------------------------------
+
+test('getGamesMessage - covers every state with non-empty copy except not_attempted', () => {
+  assert.equal(getGamesMessage('not_attempted'), '')
+  assert.notEqual(getGamesMessage('building'), '')
+  assert.notEqual(getGamesMessage('games_ready'), '')
+  assert.notEqual(getGamesMessage('games_partial'), '')
+  assert.notEqual(getGamesMessage('games_failed'), '')
+  assert.notEqual(getGamesMessage('games_stalled'), '')
+})
+
+// --- isPipelineTerminal ---------------------------------------------------
+
+test('isPipelineTerminal - not_attempted counts as terminal when job is terminal', () => {
+  assert.equal(isPipelineTerminal('ready', 'not_attempted'), true)
+  assert.equal(isPipelineTerminal('failed', 'not_attempted'), true)
+  assert.equal(isPipelineTerminal('stalled', 'not_attempted'), true)
+  assert.equal(isPipelineTerminal('queued_stale', 'not_attempted'), true)
+})
+
+test('isPipelineTerminal - job not yet terminal blocks overall terminal regardless of games state', () => {
+  assert.equal(isPipelineTerminal('working', 'not_attempted'), false)
+  assert.equal(isPipelineTerminal('working', 'games_ready'), false)
+  assert.equal(isPipelineTerminal('queued', 'games_failed'), false)
+})
+
+test('isPipelineTerminal - job terminal but games stage still active blocks overall terminal', () => {
+  assert.equal(isPipelineTerminal('ready', 'building'), false)
+})
+
+test('isPipelineTerminal - job terminal and games terminal (ready/partial/failed/stalled)', () => {
+  assert.equal(isPipelineTerminal('ready', 'games_ready'), true)
+  assert.equal(isPipelineTerminal('ready', 'games_partial'), true)
+  assert.equal(isPipelineTerminal('ready', 'games_failed'), true)
+  assert.equal(isPipelineTerminal('ready', 'games_stalled'), true)
 })
