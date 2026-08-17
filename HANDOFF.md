@@ -2104,3 +2104,113 @@ rows, and the app is deny-by-default, so there is no way to log in without eithe
 research dataset with a test enrollment or standing up a Neon dev branch. Given A1, A3 and A5 all
 passed their static checks while broken, **the board is not "done" until someone solves an entry.**
 Connections remains at zero rows and is untouched by any of this.
+
+## 36. One upload, six tiles — and four bugs that only a live run could find (17 Aug 2026)
+
+§35 ended with crossword's first board and Connections still dead. This session shipped an
+eight-increment plan that makes **one upload produce content for every enabled tile**, deployed it,
+and then gated serving on approval. Nine commits, `f8d3b0d` through `45b6c95`, 482 → 547 tests.
+
+The shape: `neon-functions/content-processor.ts` gained `POST /boards` beside `POST /process`, which
+self-triggers it once the content transaction commits. Crossword is authored headlessly; Connections
+proposes **draft groups** that a human assembles into a board.
+
+### Three rulings, one of them a reversal
+
+**Crossword collisions may now be auto-resolved**, superseding the 7 Aug rule that demanded a human
+"always, no algorithmic tie-break, ever". That rule made board authoring un-runnable without a
+person, which is incompatible with automation. The policy — first claimant not already placed, else
+drop — composes two mechanisms the script already had, so it adds a *selection* rule where only
+*validation* existed. What is given up, and stated in `DECISIONS.md` rather than glossed: claimant
+order is arbitrary with respect to pedagogy. The term that wins `ANALYTICS` is the first unplaced
+one, not the most important one.
+
+The strongest evidence it was safe came later: run headlessly against the same deck, `--auto-resolve`
+produced **the identical `boardId`** as the board a human had adjudicated that morning. Same four
+assignments, same three drops.
+
+**Connections groups are proposed from `content_items`, not the PDF.** The earlier harvest spike read
+decks and invented groups; about half failed as rhetorical bullet lists, company-specific lists, or
+parent/child pairs. Two of those three classes are *strings that are not terms* — and every tile must
+resolve to a live `term_definition` row anyway. Proposing from the existing bank, with the model
+returning **indices into a supplied list**, makes them impossible by construction rather than caught
+by a validator. Deliberately not implemented: shared-head-noun rejection, which would have thrown out
+Descriptive/Diagnostic/Predictive/Prescriptive Analytics — correct siblings.
+
+**Serving is gated on approval.** Until today no serve route filtered `reviewed_at`; approving an
+item changed only the instructor's queue while students were served unreviewed content either way.
+
+### The near-miss that would have destroyed yield
+
+The forward fix looked trivial — ask for two more fields, store them. Review found that adding `page`
+to the MCQ prompt **activates a dormant branch** at `scripts/lib/questions-validate.mjs:147`
+(`'page' in q`) which rejects the *entire item* when the page is a numeric string, a float, zero,
+negative or null. A deck where the model answered `"page": "4"` would have yielded **zero MCQs where
+it previously yielded five**. Fixed by normalising upstream of the validator, never by loosening it,
+and the fix was required to be demonstrated against each failing input rather than asserted. This is
+the fifth instance of the over-rejecting-validator failure mode `AGENTS.md` warns about, and the
+first where the project would have introduced it while fixing something else.
+
+### Four defects that unit tests could not have caught
+
+Everything below passed `tsc` and 500-plus tests before it ran.
+
+1. **`type: ['string','null']` is invalid for Gemini.** Its `response_schema` follows the OpenAPI 3.0
+   subset: nullability is `nullable: true`, and a type *array* is rejected outright. Crossword clue
+   minting failed **17/17** on the deployed function with an opaque proto error. Invisible until then
+   because the CLI always ran on OpenAI. Fixed in `toGeminiSchema` — in the adapter, not in the one
+   schema that happened to break, because the adapter exists so a caller writes one schema and either
+   provider works.
+2. **`games_status='pending'` was a permanent non-terminal state.** `deriveGamesState` maps it to
+   `building`, but the 10-minute stall check only fired for literal `building`. A 401 or a dead
+   process left the instructor's dashboard polling forever with no diagnostic.
+3. **The self-trigger would have 401'd silently.** TLS terminates upstream, so the in-process URL is
+   `http://`; the fetch follows a redirect to `https://` and undici **strips `Authorization` across
+   an origin change**. The SSRF concern about deriving the URL from the request was checked and is
+   *not* exploitable — both routes sit behind the same token, so anyone who could redirect it already
+   holds the credential.
+4. **The lease guarded `sources` but not the board writes.** A worker finishing after its 15-minute
+   lease expired could retire a newer, correct board and install its own stale one, while the report
+   described the other run.
+
+Against those, one design decision earned its place on first contact: when all 17 clue mints failed,
+the "commit only if at least 6 entries survive" gate **wrote nothing**, leaving the existing good
+board live and un-retired.
+
+### Corrections to the record
+
+- **`neon.ts`'s env list is not incomplete.** `DATABASE_URL` and the four `AWS_*` are injected by the
+  platform; only genuine secrets are declared. An earlier review flagged this as a risk; it is not.
+- **The crossword board route already fails closed on partial retirement** (`:171-198` compares live
+  rows to placed count). An earlier claim that a row-level filter would "silently leave a hole in the
+  grid" was wrong — it would 500. The conclusion (gate whole boards) is unchanged; the reason was not.
+- **`docs/deployment/vercel-setup.md` named the wrong content model** — `gemini-3.5-flash` at a line
+  that no longer exists. It is `gemini-3.7-flash` at `content-processor.ts:221`.
+- **An external review (GPT-5.6 Sol) claimed Connections had zero boards.** It read
+  `docs/CURRENT_STATE.md`, written at 11:15, and missed commit `60bacd9` at 11:23 which authored two.
+  A stale doc beat git history. Everything else Sol raised held up, including the seed-bank hole.
+
+### The seed-bank hole — the most valuable finding of the day
+
+`app/api/questions/route.ts` returned DB rows only `if (rows.length > 0)` and otherwise served a
+hardcoded 20-item generic bank. Harmless while the table was full; **under approval gating it becomes
+data corruption.** A course with nothing approved would have served students questions unrelated to
+their course and logged events against seed ids absent from `content_items` — polluting the exact
+dataset this project exists to produce. Closed in the same commit as the gating.
+
+### Two subagents stalled mid-task, again
+
+The agent implementing `--from-artifact` died on a session limit having written **only the flag
+parsing**, so `--from-artifact --commit` would have been accepted and silently ignored — a flag that
+lies is worse than no flag. It was made to fail closed immediately, then finished by hand. Later the
+approval-gating agent stalled having done **4 of 7 call sites**, leaving serve gated and submit
+ungated — precisely the serve/grade mismatch the plan called a correctness bug. Also finished by
+hand. The standing rule holds: **check what an interrupted agent actually wrote.**
+
+### Left open
+
+Nothing has been opened in a browser. Increments 6 and 7 — the build-status UI and the Connections
+picker — are type-checked only, and this project has three recorded cases of a package passing every
+static check while the UI was broken. The crossword is dark until "Industry 4.0" is approved. Ten
+Connections drafts await selection, and an approved plan exists to let instructors *edit* them rather
+than only pick or dismiss — the user's explicit preference over building more de-duplication logic.

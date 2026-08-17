@@ -1,4 +1,4 @@
-# Current state — 17 August 2026
+# Current state — 17 August 2026 (late)
 
 > **Handoff note:** this checkpoint is written so the repo can be dropped into *any* coding agent
 > (not just Claude Code) and work can continue. `AGENTS.md` is the tool-agnostic contract — read it
@@ -6,175 +6,166 @@
 
 ## Where we are
 
-**Crossword now has a real board in the pilot database — the first one ever.** 1 board (14×21), 17
-entries, 17 distinct terms, every entry with a minted clue. Clue minting went from **0/13 to 17/17**.
-The chain that unblocked it: the upload pipeline now stores provenance, a new backfill script filled
-`page` on the existing items, and the crossword authoring script then had the positive-integer `page`
-its `checkProvenance` backstop demands.
+**One upload now produces content for all six enabled game tiles.** An eight-increment plan shipped
+end to end today: the upload pipeline stores provenance, a new `POST /boards` route in the Neon
+compute function builds the crossword board and proposes Connections draft groups automatically, the
+instructor UI shows build status with a retry, and **serving is now gated on approval**.
 
-**What is NOT verified: that the crossword actually plays in a browser.** Nobody has opened it. This
-project has three recorded cases of a package passing every API/DB check while the UI was broken
-(A1, A3, A5 — `AGENTS.md`), so treat "the rows are correct" as necessary and not sufficient.
+**Crossword and Connections both have real content for the first time.** Crossword: 1 board, 17
+entries. Connections: 2 hand-authored boards (32 tiles) plus **10 auto-proposed draft groups**
+awaiting selection. Before today every board table was empty.
 
-**Connections is untouched and still dead** — 0 rows in every `connection_*` table. Nothing this
-session moved it, and provenance does not help it. It needs authored four-of-four groupings.
+**Crossword is currently dark, by design.** Approval gating went live and the board contains one
+unapproved item — "Industry 4.0". Boards are excluded whole rather than per-row, so 0 of 1 crossword
+boards are eligible until that item is approved. Both Connections boards are 16/16 approved and
+still serve.
 
-**Only one of nine sources has been backfilled.** `src_68e293780ea1874e` (Session 3 - BigData) has
-23 rows filled; the other 58 items in the bank are still `page IS NULL`.
+**Instructors can now edit those drafts** (`f1e7bc4`) — relabel, or swap a member term — rather than
+only select or dismiss. That was chosen deliberately over building more automated de-duplication.
 
 ## Working tree
 
-- Branch `main`. Clean except the deliberate untracked `docs/meeting/Aug 11 at 4-03 PM.m4a`.
-- Last three commits (all pushed):
-  - `fcf38c7` feat: backfill page and source_excerpt onto existing content items
-  - `e9da669` feat: store page and source_excerpt on uploaded content items
-  - `7a830c8` docs: point AGENTS.md at the live 16 Aug contrast brief
-- **482 tests pass. `npx tsc --noEmit` clean.** `npm run build` is NOT a type gate.
-- `.env.local` gained `CONTENTPROCESSOR_TOKEN` (pulled from Vercel, see below) and now has 13 vars.
-  `.env.local.bak-predeploy` is a pre-deploy backup, safe to delete.
-- **A real secret is sitting in the session scratchpad**: `scratchpad/vercel-prod.env`. Delete it.
-- `spike-data/` (gitignored) holds `leakscan.mjs`, `resolve-collisions.mjs`, and the backfill/board
-  artifacts. Throwaway, but `resolve-collisions.mjs` documents how the board's collisions were
-  resolved and is worth keeping until the board is confirmed good.
+- Branch `main`, in sync with `origin/main`. **Clean** apart from the deliberate untracked
+  `docs/meeting/Aug 11 at 4-03 PM.m4a`.
+- Last three commits:
+  - `45b6c95` feat: gate serving on approval, and stop the seed bank masking an empty pool
+  - `6ad3a0e` feat: let instructors form a Connections board from draft groups
+  - `a07dc9d` feat: show board-building status to instructors, with a retry
+- Earlier today, same sequence: `f8d3b0d` (DECISIONS), `a52dd15` (Gemini `ref:null`), `373a7ca`
+  (`db/028`), `ed26b03` (crossword module + `--auto-resolve`), `89a6979` (Connections proposer),
+  `b9c7cb3` (`/boards` route), `17b9677` (Gemini schema dialect fix).
+- **547 tests pass. `npx tsc --noEmit` clean.** `npm run build` is NOT a type gate.
+- `.env.local` gained `GEMINI_MODEL=gemini-3.7-flash` and `CONTENTPROCESSOR_TOKEN`. Backups
+  `.env.local.bak-predeploy` and `.env.local.bak-deploy2` are redundant; delete them.
+- **A real secret sits in the session scratchpad**: `scratchpad/vercel-prod.env`. Delete it.
 
 ## In progress right now
 
-**Nothing is mid-edit.** The session ended on a clean commit with the board written.
+**Nothing is mid-edit.** The draft-group editor shipped as `f1e7bc4`; the working tree is clean apart
+from docs. Everything planned has been implemented.
 
-The immediate open task is **browser verification of the crossword**, which is blocked on there being
-no way to log in: the pilot course has **0 students and 0 roster rows** and the app is deny-by-default
-in `proxy.ts`. Two options were put to the user and neither was chosen:
+The editor's design, for anyone changing it: `computeDraftGroupId` hashes
+`subject::connections-draft-group::<sorted member ids>`, so a **label** edit updates in place while a
+**member** swap retires the old draft as `'superseded'` and writes a new one — which keeps
+`id = hash(members)` true, and that invariant is what stops the proposer's upsert minting duplicates
+on the next upload. A recomputed id that already exists live **merges** rather than duplicating
+(nothing constrains member sets to be unique). Editing a group attached to a board is **refused**:
+tiles and labels are read live at serve time and `events` has no FK, so it would rewrite the answers
+of a board students may already have played.
 
-1. Add a roster row + test student on the pilot DB — fastest, but pollutes the deliverable dataset
-   with one enrollment (carrying a randomised `experimental_arm`) and its events.
-2. Create a Neon dev branch, point local dev at it, test there — clean, more setup, board data must
-   be copied or re-authored on the branch.
+**Known coverage gap:** `editDraftGroup`'s branch tests were not added to
+`tests/games-actions-scoping.test.ts`; only the pure validators are covered. The browser walkthrough
+is the real acceptance test and **has not been run**.
 
-## What was deployed (and how, because it is not obvious)
+## Deployment state — read before changing the compute function
 
-`neon-functions/content-processor.ts` runs as a **Neon compute function**. **Pushing to `main` does
-NOT ship it.** It was deployed this session with:
+`neon-functions/content-processor.ts` is deployed and **current** as of `17b9677`. Deploy with:
 
 ```
 npx neonctl deploy --project-id withered-lab-66603855 --env .env.local --update-existing
 ```
 
-- `--env .env.local` is **required** — neonctl does not read `.env.local` on its own and fails with
-  "Environment variable GEMINI_API_KEY … is undefined" without it.
-- `CONTENTPROCESSOR_TOKEN` is not in the repo. It lives in Vercel and — unlike almost everything else
-  there — was deliberately stored `--no-sensitive` so it can be read back
-  (`docs/deployment/vercel-setup.md:31-41`). Recover it with
-  `npx vercel env pull --environment=production <somewhere-outside-the-repo> --yes`.
-- **Claude Code cannot copy that value between files** — the permission classifier blocks reading a
-  secret out of one file and writing it into another. A human must do it (`! grep '^CONTENTPROCESSOR_TOKEN=' <pulled file> >> .env.local`).
-- Post-deploy check passed: `DATABASE_URL` byte-identical and still the **pooled** host, no keys lost.
+- `--env .env.local` is **required**; neonctl does not read that file on its own.
+- It rewrites 7 variables in `.env.local`. Back it up and confirm `DATABASE_URL` is still the
+  **pooled** host afterwards. Verified fine both times today.
+- `neon.ts` declares only `CONTENTPROCESSOR_TOKEN`, `GEMINI_API_KEY`, `GEMINI_MODEL`. `DATABASE_URL`
+  and the four `AWS_*` are **injected by the platform** — the earlier "the env list looks incomplete"
+  worry was wrong; do not add them.
 
 ## Decisions made this session
 
-- **Gate `page` and `source_excerpt` independently** — because they have different consumers and
-  different risk profiles. `scripts/author-crossword-boards.mjs:97-101` never loads `source_excerpt`
-  at all; it mints clues from `content_items.clue` and needs only `page`. Only
-  `scripts/calibrate-difficulty.mjs:116` needs the excerpt, and there a fabricated sentence would
-  corrupt analysis. Gating them together held crossword hostage to a bar it does not need.
-- **Verify excerpts against the PDF's own extracted text, not against shape heuristics** — a verbatim
-  substring check actually detects invention. Shape checks (`too_short`, `caption`) are secondary.
-- **Do not add `validateTerms` to the term-insert path** even though the term prompt had no
-  slide-reference prohibition. Adding a rejection gate where none existed carries its own yield risk
-  and needs a yield measurement first. The prompt prohibition was added instead. Still outstanding.
-- **Resolve crossword collisions by "first claimant not already placed, else drop"** — a term can
-  only fill one entry (`unique(board_id, content_item_id)`). 4 assigned, 3 dropped, 17 entries.
+- **Crossword collisions may be auto-resolved** — supersedes the 7 Aug "FULLY human-reviewed, no
+  algorithmic tie-break, ever" ruling, which made board authoring un-runnable without a person.
+  Recorded in `DECISIONS.md`. What is given up: claimant order is arbitrary w.r.t. pedagogy.
+- **Connections groups are proposed from `content_items`, not the PDF**, with the model returning
+  *indices* into a supplied term list. Two of the harvest spike's three failure classes were strings
+  that are not terms, so this makes them impossible by construction rather than caught by a validator.
+- **Serving is gated on approval**, pool routes at row level and board routes at **board** level.
+- **Author boards permissively, gate at serve time.** Authoring only from approved items would mean a
+  fresh upload produces nothing, and would be blind to approval being withdrawn later.
+- **Boards are never updated in place.** `boardId` derives from the item set, not the layout, so a
+  re-run with different placement would keep the id and rebind which item each position means.
+- **Give the instructor an editor rather than more de-duplication code** (the user's call).
 
 ## Open questions / blocked on
 
-- **Browser verification of the crossword** — blocked on the login problem above. Needs the user's
-  call on test-student-on-pilot vs Neon dev branch.
-- **The other 8 sources are un-backfilled.** Only `src_68e293780ea1874e` was committed. Slide decks
-  yield much worse than prose: excerpt acceptance was 4/18 on the BigData deck vs 9/12 on the
-  case-study PDF, because decks average ~62 extractable chars/page with the real content in images.
-  Page coverage was 100% on both, so **crossword is unblocked on every source; calibration is not**.
-- **8 content items reference their source in the visible text**, not the 5 the previous checkpoint
-  recorded. `stem ilike '%slide%'` **misses three of them**: one says "Exhibit 8", two say "the case".
-  **Two of the eight are already approved** (`reviewed_at` set) — editing approved content is the
-  user's call. Re-scan with `spike-data/leakscan.mjs`, which checks slide/exhibit/case/figure/table.
-- **The off-by-one on derived pages.** On the case-study source, 4 of 9 derived pages disagreed with
-  the model's claim, all by exactly 1 in the same direction (cover page). Zero disagreements on the
-  BigData deck. Spot-check before trusting derived pages on a new source.
+- **`OPENAI_API_KEY` for the compute function.** The deployed function runs Gemini and proposed **1**
+  Connections group per run; the CLI on OpenAI averaged 4-5 from the same 44 candidates. Adding the
+  key would close the gap at OpenAI cost per upload, and needs a redeploy. Undecided.
+- **Nothing has been seen in a browser.** Increments 6 and 7 (status UI, Connections picker) are
+  type-checked only. The user said they would do browser checks.
+- **The 8 source-leaking items are unfixed** — 5 "According to Slide N", 1 "Exhibit 8", 2 "the case".
+  **Two are already approved.** `stem ilike '%slide%'` finds only 5 of 8; `spike-data/leakscan.mjs`
+  finds all.
 - **The independent variable is still undecided.** `docs/meeting/2026-08-16_between-arm-contrast-brief.md`
-  is finished and **unsent**. Longest-lead item on the project. The 10 Aug draft is superseded.
-- Carried forward: content bank partial (4 of 9 uploads failed on Gemini quota; Prof. Singh's paid key
-  needs the user's approval as a paid service); no roster on the pilot course; no change-password
-  route; ToS links are `href="#"`; pilot DB is us-east-2 (~200 ms for an Indian cohort in a *timed*
-  manipulation).
+  is finished and **unsent**. Longest-lead item on the project.
+- Carried forward: no roster on the pilot course; no change-password route; ToS links are `href="#"`;
+  pilot DB is us-east-2 (~200 ms for an Indian cohort inside a *timed* manipulation).
 
 ## Next 3 actions
 
-1. **Verify the crossword plays.** Decide test-student-vs-dev-branch first. Then open
-   `/dashboard` → crossword tile and actually solve an entry. `AGENTS.md` forbids calling this done
-   on API evidence. **Do not use the Claude-in-Chrome extension to fill forms in this app** — it
-   reports success while nothing lands. Use the Playwright CLI.
-2. **Backfill the remaining sources**, two commands per source, dry-run first then replay:
-   ```
-   node --env-file=.env.local scripts/backfill-provenance.mjs --source-id <id> --dry-run
-   node --env-file=.env.local scripts/backfill-provenance.mjs --source-id <id> \
-     --from-artifact spike-data/backfill-provenance-<id>.json --commit
-   ```
-   **Always commit via `--from-artifact`.** A bare `--commit` re-queries the model at temperature 1
-   and writes a different sample than the one reviewed — see "Do not redo".
-   Then author each board: `scripts/author-crossword-boards.mjs --source-id <id> --dry-run`, resolve
-   collisions into a review file, re-run with `--review-file`, then `--commit`.
-3. **Fix the 8 source-leaking items** at `/instructor/courses/8`, after deciding what to do about the
-   two approved ones.
+1. **Approve content — but fix the 8 leakers first.** Approving unblocks quiz (14 → 25 items) and
+   restores the crossword (0 of 1 boards eligible → 1). Do not bulk-approve: run
+   `node --env-file=.env.local spike-data/leakscan.mjs` to list all 8, and edit or reject them at
+   `/instructor/courses/8`.
+2. **Form a Connections board from the drafts** at `/instructor/courses/8/connections`. These four
+   give 16 distinct tiles: *Analytics types*, *Deployment architectures*, *Lean/Agile practices*,
+   *Blockchain security features*. This is deliberately a human step, and the write path has never
+   executed.
+3. **Browser-test the whole instructor flow** — nothing in the last three increments has been seen
+   running. Check: the second status line appears under an upload; "Rebuild games" works; the
+   Connections picker blocks you when two selected groups share a term; relabelling a draft keeps its
+   id while swapping a member replaces it; and editing two drafts to be identical merges rather than
+   duplicating. Use Playwright CLI, **not** the Claude-in-Chrome extension.
 
 ## Do not redo
 
 **From this session:**
 
-- **Never run `backfill-provenance.mjs --commit` without `--from-artifact`.** The commit path used to
-  take the same route as the dry-run through `client.generateJSON`, and `gpt-5-mini` runs at
-  temperature 1 — so `--commit` wrote a *fresh sample*, not the reviewed proposals, and overwrote the
-  approval artifact in the same run. Found by review, fixed in `fcf38c7`. The replay re-runs every
-  gate against the live PDF and writes to its own `-replay-committed.json` path.
-- **Do not gate `page` behind the excerpt gates.** See the decision above. `checkProvenance`
-  (`scripts/lib/terms-validate.mjs:249-254`) wants only a positive integer `page`.
-- **Do not "fix" crossword by loosening the provenance backstop** — still true, and now moot.
-- **Do not assume a partial backfill helps crossword.** `author-crossword-boards.mjs:465-471` refuses
-  the **entire run** if any entry is `clueStatus !== 'ok'`. Page coverage must be effectively total.
-- **`--from-artifact` was left half-built by a subagent that died on a session limit.** The flag was
-  parsed but the replay path did not exist, so it would have silently re-queried the model. It is
-  fully implemented now, but this is the second time a subagent has died mid-edit here — **check what
-  an interrupted agent actually wrote.**
-- **Do not re-derive why the upload path stored no provenance**: neither prompt asked for it and
-  neither insert wrote it. Both now do (`e9da669`).
-- **Do not re-add a `page` field to the MCQ prompt without normalising first.** Requesting `page`
-  activates a dormant branch at `scripts/lib/questions-validate.mjs:147` (`'page' in q`) that
-  REJECTS the whole item for a numeric-string, float, zero, negative or null page. A deck answering
-  `"page": "4"` would have yielded zero MCQs. `normalizePage()` in `content-processor.ts` fixes this
-  upstream of the validator — do not "simplify" it away, and do not loosen `questions-validate.mjs`.
-- **`content-processor.ts` uses a `pg` `Pool`, not the Neon HTTP driver** — bare `null` binds as SQL
-  NULL with no cast needed. The "keep the four column lists identical" note applies to `page.tsx`.
-- **`content-processor.ts` has no test coverage** and no exported pure functions; do not invent a
-  route-level execution test for it. Its real verification is an upload.
-- **The upload pipeline has no structured-output schema enforcement** (unlike `generateJSON` in the
-  CLI scripts) — provenance fidelity from uploads is inherently shakier than from the CLI path.
-- **Do not re-investigate where `CONTENTPROCESSOR_TOKEN` lives** — see the deploy section above.
+- **Do not add `page` to the MCQ prompt without normalising first.** Requesting it activates a
+  dormant branch at `scripts/lib/questions-validate.mjs:147` (`'page' in q`) that REJECTS the whole
+  item for a numeric-string, float, zero, negative or null page — a deck answering `"page": "4"`
+  would have yielded zero MCQs. `normalizePage()` in `content-processor.ts` fixes it upstream.
+- **Do not send a `type: [T, 'null']` schema to Gemini.** Its `response_schema` is the OpenAPI 3.0
+  subset: `nullable: true`, no type arrays. `toGeminiSchema` now converts this. Found only by a live
+  call — 17/17 clue mints failed with an opaque proto error while every unit test passed.
+- **Do not trust the `/boards` route's type-checking as evidence.** Two defects (the schema dialect,
+  and `games_status='pending'` being a permanent non-terminal state) were invisible until it ran
+  against the live endpoint.
+- **Do not derive the self-trigger URL without forcing https.** TLS terminates upstream, so the
+  in-process URL is `http://`, and undici strips `Authorization` across an origin change → silent
+  401. The SSRF worry about deriving it from the request was checked and is NOT exploitable — both
+  routes sit behind the same token.
+- **Do not run `backfill-provenance.mjs --commit` without `--from-artifact`** — a bare `--commit`
+  re-samples the model at temperature 1 and writes values nobody reviewed.
+- **Do not gate `page` behind the excerpt gates.** `checkProvenance` wants only a positive integer
+  `page`; the crossword minter never reads `source_excerpt` at all.
+- **Do not add a row-level `reviewed_at` filter to the board routes.** Crossword compares live rows
+  to placed count and 500s on a mismatch; Connections requires exactly 16. Gate whole boards.
+- **Do not "fix" `IN_SCOPE_BOARD_IDS`** in `author-connections-boards.mjs` — it gates the curated-file
+  path only, which the UI path does not use.
+- **Do not extract a shared candidate-terms query module.** The query exists in three places; unifying
+  them means touching the deployed compute function, which is out of proportion to the benefit.
+- **Do not implement shared-head-noun rejection** for Connections groups — it would reject
+  Descriptive/Diagnostic/Predictive/Prescriptive Analytics, which are correct siblings.
+- **`docs/deployment/vercel-setup.md` said the content model was `gemini-3.5-flash`** — it is
+  `gemini-3.7-flash` at `content-processor.ts:221`. Corrected today.
+- **Claude Code cannot copy a secret between files** — the permission classifier blocks it. A human
+  must do that one step.
 - **Do not use the Claude-in-Chrome extension to fill forms in this app.** Use Playwright CLI.
-- **Do not name a variable `URL` in a `node -e` one-liner**; single-quote `node -e '…'`. A script
-  placed in the scratchpad **cannot resolve the project's `node_modules`** — put throwaway scripts in
-  `spike-data/` (gitignored) instead. The Neon serverless driver needs `sql.query(text, params)` for
-  a dynamic table name; the tagged-template form rejects it.
+- **Scratch scripts must live in `spike-data/`, not the scratchpad** — the scratchpad cannot resolve
+  the project's `node_modules`. The Neon serverless driver needs `sql.query(text, params)` for
+  dynamic SQL; the tagged-template form rejects it.
+- **A Neon `ENOTFOUND` / `fetch failed` is transient.** It hit repeatedly today; retry with backoff.
 
 **Carried forward:**
 
 - Do not make the arm a client choice; do not read `lever`/`time_limit` from the request body.
 - Do not put `experimental_arm` on `students`; do not write `students.roll_number` from the body.
-- Do not tighten the roll-number validator.
-- Do not treat a Neon `ENOTFOUND` / `fetch failed` as real. Re-run; it resolves.
 - Do not add a test framework. Do not write route-level execution tests.
-- Do not re-apply `db/026` or `db/027`; do not remove the `uploaded_by is not null` guard.
-- Do not fix the `sources.subject` join-code collision here — separate ticket. Related: the S3 key is
-  independently reconstructed in two places (`upload-actions.ts:37-46` uses `safeJoinCode`,
-  `content-processor.ts:82-89` uses `source.subject`); they agree only because `subject` is seeded
-  with the join code.
-- Do not carry `empirical_p` / `p_responses` onto a replacement row.
-- Do not re-run the five-model crossword-vs-Connections RFC; do not rebuild Connections.
+- Do not re-apply `db/026`, `db/027` or `db/028`; all applied and idempotent.
+- Do not fix the `sources.subject` join-code collision here — separate ticket. Note the sanitiser
+  strips characters, so two *unique* join codes can collapse to the same subject and merge two
+  courses' content.
+- Do not re-run the five-model crossword-vs-Connections RFC.
 - **Do not `git add -A`** — course-material PDFs sit in the working tree.

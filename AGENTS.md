@@ -12,11 +12,14 @@ named below and is read on demand — do not inline it here, and do not convert 
 A gamified adaptive-learning dashboard for a Design Science Research artifact. The dashboard is the
 spine; the quiz is one tile in it. `app/dashboard/page.tsx` renders one tile per entry in
 `GAME_REGISTRY` (`lib/games/registry.ts`), the single source of truth for what games exist and how
-each scores. Six tiles are enabled. **Connections still 409s** — every `connection_*` table is empty
-and it needs authored four-of-four groupings the upload pipeline cannot produce. **Crossword has one
-board** (17 entries, 17 Aug) but **has never been opened in a browser**; boards come from a separate
-authoring script, not from upload (`HANDOFF.md` §34–35). A "keep going → next round" loop drives
-persistence. **Per-question event logging is the research dataset** — the deliverable, not a byproduct.
+each scores. Six tiles are enabled and **one upload now builds content for all six** — `POST /boards`
+in the Neon compute function is self-triggered after content generation (`HANDOFF.md` §36).
+**Serving is gated on approval**: pool routes filter `reviewed_at` per row, board routes exclude a
+whole board if any tile is unapproved. So **crossword is currently dark** — 1 board, 17 entries, one
+of them ("Industry 4.0") unapproved. Connections has 2 boards plus 10 auto-proposed **draft groups**
+a human must assemble; drafts are `connection_groups` rows unlinked to any board. **Nothing has been
+opened in a browser.** A "keep going → next round" loop drives persistence. **Per-question event
+logging is the research dataset** — the deliverable, not a byproduct.
 
 Pilot: Prof. Singh's Digital Transformation course (~20 sessions), 110 students (confirmed 11 Aug 2026), from
 mid-Sept 2026. Budget is ~400–450 hours over six months and near-zero cash. Resist scope creep.
