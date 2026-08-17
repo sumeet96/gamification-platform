@@ -60,8 +60,11 @@ generous is a 2× time dilation of tight. Until 15 Aug there was **no assignment
 picked their own lever per round in client state, and `experimental_arm` was a hardcoded `'none'`
 that nothing read. Design and rationale: `DECISIONS.md` § "The experimental contrast".
 
-**The pilot database has content but no students as of 16 Aug 2026** — 1 instructor, 1 course (id `8`,
-`DT-2026`), 9 sources, 81 items, **0 students, 0 roster rows**. Vercel runs on it. `HANDOFF.md` §33.
+**The pilot database has content and pre-pilot test data as of 17 Aug 2026** — 1 instructor, 1 course
+(id `8`, `DT-2026`), 9 sources, 81 items. Also **110 dummy roster rows, 1 dummy student (Aarav
+Sharma, roll G25001, arm `time-generous`) and ~95 events from the developer's own testing** — all
+deliberate, none of it real. **No real student has signed up; the point of no return has NOT passed.**
+Do not read the roster or the enrolled arm as live research data. Vercel runs on it. `HANDOFF.md` §33.
 
 **Three things still need Prof. Singh**, because they shape what the paper can claim: dose rather
 than timer-vs-no-timer, the 2× magnitude, and that crossword's net score is arm-confounded so
