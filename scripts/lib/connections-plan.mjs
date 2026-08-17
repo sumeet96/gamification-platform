@@ -114,6 +114,7 @@ export function validateBoardFromGroups(groups) {
 
   const seenGroupIds = new Set()
   const memberOwner = new Map() // content_item_id -> the group label first claiming it
+  const textOwner = new Map() // lower-trimmed tile term -> the group label first claiming it
 
   for (const g of groups) {
     if (!g || typeof g !== 'object') { problems.push('a selected group is not an object'); continue }
@@ -143,6 +144,24 @@ export function validateBoardFromGroups(groups) {
         problems.push(`content item "${m.contentItemId}" appears in both "${priorLabel}" and "${label}" -- a tile may only belong to one group per board`)
       } else if (!priorLabel) {
         memberOwner.set(m.contentItemId, label)
+      }
+
+      // Distinct tile TEXT, separate from the distinct-id check above: two different content_items
+      // rows (two different ids) can carry the identical `term` string -- e.g. the instructor's
+      // group editor (editDraftGroup, app/instructor/courses/[id]/games-actions.ts) lets a member
+      // be swapped from any live term in the course, and nothing stops two selected groups from
+      // each carrying a row for the same word. Distinct ids alone would let that through and render
+      // a board with two visually identical tiles. Only checked when `term` is actually a string --
+      // a caller that doesn't resolve/pass it (there was none before the editor) sees no new
+      // problems, so this stays additive to every existing caller and test.
+      if (typeof m.term === 'string') {
+        const textKey = m.term.trim().toLowerCase()
+        const priorTextLabel = textOwner.get(textKey)
+        if (priorTextLabel && priorTextLabel !== label) {
+          problems.push(`tile "${m.term}" appears in both "${priorTextLabel}" and "${label}" -- a tile may only belong to one group per board`)
+        } else if (!priorTextLabel) {
+          textOwner.set(textKey, label)
+        }
       }
     }
   }

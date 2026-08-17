@@ -228,3 +228,45 @@ test('validateBoardFromGroups reports every problem in one pass, not just the fi
   const problems = validateBoardFromGroups(groups)
   assert.ok(problems.length >= 2)
 })
+
+// --- distinct-tile-TEXT check: added for the "Edit Connections draft groups" editor, which lets an
+// instructor swap a group's members freely -- so two selected groups can now carry two different
+// content_item ids for the identical term, which the pre-existing distinct-id check alone would
+// not catch.
+
+test('validateBoardFromGroups passes when every member also carries distinct term text', () => {
+  const groups = fourGoodGroups().map((g) => ({
+    ...g,
+    members: g.members.map((m, i) => ({ ...m, term: `${g.label} term ${i}` })),
+  }))
+  assert.deepEqual(validateBoardFromGroups(groups), [])
+})
+
+test('validateBoardFromGroups rejects two different content items carrying the identical term', () => {
+  const groups = fourGoodGroups().map((g) => ({
+    ...g,
+    members: g.members.map((m, i) => ({ ...m, term: `${g.label} term ${i}` })),
+  }))
+  // Different content_item_id (so the pre-existing id check stays silent), identical term text.
+  groups[1].members[0] = { contentItemId: 'g1-ci1-alias', retiredAt: null, term: groups[0].members[0].term }
+  const problems = validateBoardFromGroups(groups)
+  assert.ok(problems.some((p) => new RegExp(`tile "${groups[0].members[0].term}" appears in both "Group 1" and "Group 2"`).test(p)))
+  // The distinct-id check must not also fire for this case -- the ids genuinely differ.
+  assert.ok(!problems.some((p) => /content item .* appears in both/.test(p)))
+})
+
+test('validateBoardFromGroups is case- and whitespace-insensitive for the distinct-tile-text check', () => {
+  const groups = fourGoodGroups().map((g) => ({
+    ...g,
+    members: g.members.map((m, i) => ({ ...m, term: `${g.label} term ${i}` })),
+  }))
+  groups[1].members[0] = { contentItemId: 'g1-ci1-alias', retiredAt: null, term: `  ${groups[0].members[0].term.toUpperCase()}  ` }
+  const problems = validateBoardFromGroups(groups)
+  assert.ok(problems.some((p) => /appears in both "Group 1" and "Group 2"/.test(p)))
+})
+
+test('validateBoardFromGroups skips the distinct-tile-text check for callers that never resolve term (backward compatible)', () => {
+  // No member here carries a `term` field at all -- the pre-existing fourGoodGroups() shape, used
+  // by every test above this one. Must report zero NEW problems from the text check.
+  assert.deepEqual(validateBoardFromGroups(fourGoodGroups()), [])
+})

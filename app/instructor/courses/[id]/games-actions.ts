@@ -8,6 +8,7 @@ import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 import { revalidatePath } from 'next/cache'
 import { createHash } from 'node:crypto'
 import { validateBoardFromGroups } from '@/scripts/lib/connections-plan.mjs'
+import { computeDraftGroupId } from '@/scripts/lib/connections-propose.mjs'
 
 // "Rebuild games" (increment 6 of the six-tiles plan) -- retries the
 // board-building stage (crossword + Connections drafts) for one source. The
@@ -127,7 +128,7 @@ type ResolvedGroup = {
   label: string
   retiredAt: string | null
   linkedToBoard: boolean
-  members: Array<{ contentItemId: string; retiredAt: string | null }>
+  members: Array<{ contentItemId: string; term: string; retiredAt: string | null }>
 }
 
 export async function formConnectionsBoard(courseId: number, groupIds: string[]) {
@@ -169,17 +170,22 @@ export async function formConnectionsBoard(courseId: number, groupIds: string[])
     return { success: false, error: 'One or more selected groups no longer exist.' }
   }
 
+  // `ci.term` is selected so validateBoardFromGroups' distinct-tile-TEXT check (added alongside
+  // its distinct-id check) actually has something to compare here -- the editor below
+  // (editDraftGroup) lets an instructor swap a group's members freely, so two selected groups can
+  // now carry two different content_items rows for the identical term in a way the old
+  // proposal-only flow couldn't produce.
   const memberRows = await sql`
-    select gm.group_id as "groupId", gm.ordinal, ci.id as "contentItemId", ci.retired_at as "retiredAt"
+    select gm.group_id as "groupId", gm.ordinal, ci.id as "contentItemId", ci.term, ci.retired_at as "retiredAt"
     from connection_group_members gm
     join content_items ci on ci.id = gm.content_item_id
     where gm.group_id = any(${ids})
     order by gm.group_id, gm.ordinal
   `
-  const membersByGroup = new Map<string, Array<{ contentItemId: string; retiredAt: string | null }>>()
+  const membersByGroup = new Map<string, Array<{ contentItemId: string; term: string; retiredAt: string | null }>>()
   for (const m of memberRows) {
     const list = membersByGroup.get(m.groupId) ?? []
-    list.push({ contentItemId: m.contentItemId, retiredAt: m.retiredAt })
+    list.push({ contentItemId: m.contentItemId, term: m.term, retiredAt: m.retiredAt })
     membersByGroup.set(m.groupId, list)
   }
 
@@ -270,4 +276,161 @@ export async function retireDraftGroup(groupId: string, courseId: number) {
 
   revalidatePath(`/instructor/courses/${courseId}/connections`)
   return { success: true }
+}
+
+// Edit a draft group in place: relabel, swap members, or both. The instructor's alternative to
+// dismiss-and-hope-a-later-upload-proposes-something-better -- the drafts are repetitive (six of
+// ten in the pilot database are blockchain variants), and a human distinguishing "redundant" from
+// "useful alternative" is faster and more reliable than a similarity threshold would be. See the
+// plan's "Edit Connections draft groups" for the full design; deliberately NO automatic duplicate
+// detection is added anywhere in this function -- retireDraftGroup above stays the answer for that.
+//
+// computeDraftGroupId (scripts/lib/connections-propose.mjs) hashes subject::...::sorted-member-ids,
+// so the id depends ONLY on the member set:
+//   - label-only change (member ids unchanged) -> id unchanged -> plain in-place UPDATE.
+//   - member change -> id changes -> insert the new group + members, retire the old as
+//     'superseded', in one transaction. Retire-and-replace (never rewriting members under the old
+//     id) is what keeps id = hash(members) true, which is what makes the proposer's own upsert
+//     (propose-connections-groups.mjs) idempotent -- a group whose id no longer matched its
+//     members would just get re-proposed as a duplicate on the next upload.
+export async function editDraftGroup(
+  courseId: number,
+  groupId: string,
+  fields: { label?: string; memberIds?: string[] }
+): Promise<{ success: boolean; groupId?: string; mergedInto?: string; error?: string }> {
+  const instructor = await getCurrentInstructor()
+  if (!instructor) return { success: false, error: 'Unauthorized' }
+
+  const sql = getSql()
+  if (!sql) return { success: false, error: 'DB not configured' }
+
+  // Ownership check FIRST, same rigour as formConnectionsBoard above.
+  const [course] = await sql`
+    select id, join_code from courses
+    where id = ${courseId} and instructor_id = ${instructor.id}
+  `
+  if (!course) return { success: false, error: 'Forbidden' }
+
+  const subject = (course.join_code as string).replace(/[^a-zA-Z0-9_-]/g, '')
+
+  // SAFETY BOUNDARY: only a live, UNLINKED group may be edited -- the same `not exists (select 1
+  // from connection_board_groups ...)` guard retireDraftGroup uses above. A group already attached
+  // to a board is read live at serve time (app/api/connections/board/route.ts), so editing it would
+  // change the tiles and revealed category of a board students may already have played, and
+  // `events` has no FK to catch that after the fact. This is the one genuinely destructive path in
+  // this function -- do not weaken this guard.
+  const [group] = await sql`
+    select cg.id, cg.subject, cg.label
+    from connection_groups cg
+    where cg.id = ${groupId}
+      and cg.subject = ${subject}
+      and cg.retired_at is null
+      and not exists (select 1 from connection_board_groups bg where bg.group_id = cg.id)
+  `
+  if (!group) {
+    return { success: false, error: 'Group not found, already retired, or already used on a board.' }
+  }
+
+  const label = fields.label !== undefined ? fields.label.trim() : (group.label as string)
+  if (!label) return { success: false, error: 'Label cannot be empty' }
+
+  // No member change requested at all: relabel only, id can't have moved.
+  if (fields.memberIds === undefined) {
+    if (label !== group.label) {
+      await sql`update connection_groups set label = ${label} where id = ${group.id}`
+      revalidatePath(`/instructor/courses/${courseId}/connections`)
+    }
+    return { success: true, groupId: group.id }
+  }
+
+  // Validate: exactly 4 distinct member ids.
+  const memberIds = Array.from(new Set(fields.memberIds))
+  if (memberIds.length !== 4) {
+    return { success: false, error: `Select exactly 4 members (got ${memberIds.length} distinct).` }
+  }
+
+  // Every member must resolve to a live term_definition row in this course's subject -- never
+  // trust the client's claim about a candidate id. Same course-or-subject-fallback scoping as the
+  // candidate query in connections/page.tsx (course_id match, or a course_id-less CLI-authored row
+  // in the same subject).
+  const memberRows = await sql`
+    select ci.id, ci.term
+    from content_items ci
+    join sources s on s.id = ci.source_id
+    where ci.id = any(${memberIds})
+      and ci.kind = 'term_definition'
+      and ci.retired_at is null
+      and (s.course_id = ${courseId} or (s.course_id is null and ci.subject = ${subject}))
+  `
+  if (memberRows.length !== 4) {
+    return { success: false, error: 'One or more selected members are not live terms in this course.' }
+  }
+
+  // Distinct tile TEXT, not just distinct ids -- two different content_items rows carrying the same
+  // term would render a board with two identical tiles (the same gap validateBoardFromGroups now
+  // also closes at board-formation time).
+  const termKeys = new Set(memberRows.map((r: any) => (r.term as string).trim().toLowerCase()))
+  if (termKeys.size !== 4) {
+    return { success: false, error: 'The 4 members must have 4 distinct terms.' }
+  }
+
+  const sortedIds = [...memberIds].sort()
+  const newId = computeDraftGroupId(subject, sortedIds)
+
+  // Members unchanged (a relabel that happened to resubmit the same 4 ids, or a reorder of the
+  // same set) -- id can't have moved, so this is still just a label update.
+  if (newId === group.id) {
+    if (label !== group.label) {
+      await sql`update connection_groups set label = ${label} where id = ${group.id}`
+    }
+    revalidatePath(`/instructor/courses/${courseId}/connections`)
+    return { success: true, groupId: group.id }
+  }
+
+  // Collision: the recomputed id already exists as a LIVE group (there is no UNIQUE constraint on
+  // member sets, so two different-id rows CAN carry the identical 4 members). Do not insert a
+  // second row for the same member set -- retire the one being edited and report the merge so the
+  // UI can say so, rather than silently duplicating.
+  const [existingLive] = await sql`
+    select id from connection_groups where id = ${newId} and retired_at is null
+  `
+  if (existingLive) {
+    await sql`
+      update connection_groups set retired_at = now(), retired_reason = 'superseded'
+      where id = ${group.id}
+    `
+    revalidatePath(`/instructor/courses/${courseId}/connections`)
+    return { success: true, mergedInto: existingLive.id }
+  }
+
+  // Retire-and-replace, one transaction -- the old group either stays live with its old members, or
+  // both the retire and the new group + its 4 members land together. `on conflict` on the insert is
+  // defensive idempotency (same convention as formConnectionsBoard's board/board-group upserts
+  // above): the recomputed id could already exist as a RETIRED row (e.g. this exact member set was
+  // proposed, edited away, and is now being edited back to), and a bare insert would hit that row's
+  // primary key instead of reviving it.
+  try {
+    await sql.transaction([
+      sql`
+        update connection_groups set retired_at = now(), retired_reason = 'superseded'
+        where id = ${group.id}
+      `,
+      sql`
+        insert into connection_groups (id, subject, label) values (${newId}, ${subject}, ${label})
+        on conflict (id) do update set subject = excluded.subject, label = excluded.label,
+          retired_at = null, retired_reason = null
+      `,
+      ...sortedIds.map((contentItemId, ordinal) => sql`
+        insert into connection_group_members (group_id, content_item_id, ordinal)
+        values (${newId}, ${contentItemId}, ${ordinal})
+        on conflict (group_id, ordinal) do update set content_item_id = excluded.content_item_id
+      `),
+    ])
+  } catch (err) {
+    console.error('editDraftGroup: transaction failed', err)
+    return { success: false, error: 'Failed to save changes' }
+  }
+
+  revalidatePath(`/instructor/courses/${courseId}/connections`)
+  return { success: true, groupId: newId }
 }

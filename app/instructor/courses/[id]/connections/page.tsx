@@ -84,6 +84,42 @@ export default async function ConnectionsPage({ params }: { params: Promise<{ id
     members: membersByGroup.get(g.id as string) ?? [],
   }))
 
+  // Candidate terms for the member-swap dropdowns in the inline editor below (GroupPicker). This
+  // deliberately mirrors scripts/propose-connections-groups.mjs:78-101's candidate query rather
+  // than sharing a module with it -- see that script's header and DECISIONS.md "Connections groups
+  // are proposed from content_items, not from the PDF" for why this course-scoped,
+  // subject-fallback shape exists. The same query already lives a third time in
+  // neon-functions/content-processor.ts:880-915 (the deployed compute function); unifying all
+  // three would mean touching a deployed function, a bigger, riskier change than an inline editor
+  // warrants.
+  const candidateRows = await sql`
+    select ci.id, ci.term, ci.reviewed_at as "reviewedAt"
+    from content_items ci
+    join sources s on s.id = ci.source_id
+    where ci.kind = 'term_definition'
+      and ci.retired_at is null
+      and ci.term is not null and trim(ci.term) <> ''
+      and ci.clue is not null and trim(ci.clue) <> ''
+      and ci.recipe is distinct from 'connections-tile-v1'
+      and (s.course_id = ${courseId} or (s.course_id is null and ci.subject = ${subject}))
+    order by ci.term
+  `
+  // A term that resolves to more than one live row is unusable as a swap-in member -- the same
+  // ambiguity exclusion propose-connections-groups.mjs applies before ever offering a term as a
+  // candidate.
+  const termKeyCounts = new Map<string, number>()
+  for (const r of candidateRows) {
+    const key = (r.term as string).trim().toLowerCase()
+    termKeyCounts.set(key, (termKeyCounts.get(key) ?? 0) + 1)
+  }
+  const candidates = candidateRows
+    .filter((r) => termKeyCounts.get((r.term as string).trim().toLowerCase()) === 1)
+    .map((r) => ({
+      contentItemId: r.id as string,
+      term: r.term as string,
+      approved: r.reviewedAt !== null,
+    }))
+
   // Existing live boards for this subject, so the instructor can see what already exists before
   // forming another one -- the plan's requirement, and the natural place to notice a duplicate.
   const boardRows = await sql`
@@ -145,7 +181,7 @@ export default async function ConnectionsPage({ params }: { params: Promise<{ id
           {draftGroups.length === 0 ? (
             <p className="text-sm text-slate-500">No draft groups awaiting selection right now.</p>
           ) : (
-            <GroupPicker courseId={courseId} groups={draftGroups} />
+            <GroupPicker courseId={courseId} groups={draftGroups} candidates={candidates} />
           )}
         </GlassPanel>
       </div>
