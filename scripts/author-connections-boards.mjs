@@ -55,7 +55,13 @@ const flag = (name, fallback = null) => {
 // come from B_5_Agentic_AI_Presentation, which has no row in `sources` -- its tiles would carry no
 // provenance. This is not a flag the caller can override; the fix is minting a sources row for that
 // deck first, which is a separate, explicit decision.
-const IN_SCOPE_BOARD_IDS = new Set(['b1-data-ai', 'b2-change-process'])
+//
+// b4/b5 added 17 Aug 2026 (spike-data/connections-boards-v2.json). They satisfy the same bar rather
+// than bypassing it: every tile is the exact `term` of a live term_definition row whose source has a
+// `sources` row, so nothing here carries the missing-provenance defect the gate exists to catch. The
+// v1 boards are left listed but are NOT authorable in practice -- they were curated against the
+// pre-purge bank and all 32 of their tiles fail to resolve against the current one.
+const IN_SCOPE_BOARD_IDS = new Set(['b1-data-ai', 'b2-change-process', 'b4-data-foundations', 'b5-public-private'])
 
 const boardsFile = flag('--boards-file', 'spike-data/connections-boards-v1.json')
 const boardsArg = flag('--boards')

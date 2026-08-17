@@ -1,0 +1,92 @@
+{
+  "subject": "DT-2026",
+  "_note": "v2, authored 17 Aug 2026 against the CURRENT content bank. v1 was authored against the pre-purge bank and all 32 of its tiles fail to resolve. Every member string below is the exact `term` of a live term_definition row -- resolution is lower(trim(term)) = lower(trim(member)) with NO variants matching, so acronyms (IaaS/PaaS/SaaS/SNA) must be spelled out. Terms with two content_items rows in this subject are avoided entirely: agile software development, extreme programming, industry 4.0, minimum viable product, user story, waterfall software development.",
+  "boards": [
+    {
+      "id": "b4-data-foundations",
+      "source_decks": ["Session 3 - BigData"],
+      "_source_ids": ["src_68e293780ea1874e"],
+      "groups": [
+        {
+          "label": "Forms of data",
+          "members": [
+            "Structured Data",
+            "Semi-Structured Data",
+            "Unstructured Data",
+            "Big Data"
+          ]
+        },
+        {
+          "label": "The four types of analytics",
+          "members": [
+            "Descriptive Analytics",
+            "Diagnostic Analytics",
+            "Predictive Analytics",
+            "Prescriptive Analytics"
+          ]
+        },
+        {
+          "label": "Mining the web and its text",
+          "members": [
+            "Web Content Mining",
+            "Web Structure Mining",
+            "Web Usage Mining",
+            "Sentiment Analysis"
+          ]
+        },
+        {
+          "label": "Social network analysis and its measures",
+          "members": [
+            "Social Network Analysis",
+            "Degree Centrality",
+            "Closeness Centrality",
+            "Betweenness Centrality"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "b5-public-private",
+      "source_decks": ["Session 2 - Cloud", "Session 4 - Blockchain"],
+      "_source_ids": ["src_550de07765f4f9a7", "src_cf9ae290f3fd60a9"],
+      "groups": [
+        {
+          "label": "Blockchain and its network types",
+          "members": [
+            "Blockchain",
+            "Public Blockchain",
+            "Private Blockchain",
+            "Consortium Blockchain"
+          ]
+        },
+        {
+          "label": "How a blockchain agrees and connects",
+          "members": [
+            "Consensus Mechanism",
+            "Proof of Work",
+            "Proof of Stake",
+            "Node"
+          ]
+        },
+        {
+          "label": "Cloud computing and its deployment models",
+          "members": [
+            "Cloud Computing",
+            "Public Cloud",
+            "Private Cloud",
+            "Hybrid Cloud"
+          ]
+        },
+        {
+          "label": "Cloud service models",
+          "members": [
+            "Infrastructure as a Service",
+            "Platform as a Service",
+            "Software as a Service",
+            "Application Programming Interface"
+          ]
+        }
+      ]
+    }
+  ]
+}
