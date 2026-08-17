@@ -47,10 +47,23 @@ export async function GET(req: Request) {
 
   let allBoards: EligibleConnectionsBoard[]
   try {
+    // Approval gating is BOARD-level here, not row-level, because this route
+    // requires exactly 16 tiles below and fails closed otherwise -- a row-level
+    // `reviewed_at` filter would turn one unapproved tile into a 500 that reads
+    // like data corruption. Excluding the whole board instead makes it simply
+    // ineligible, and the existing empty-pool 409 handles that cleanly.
+    // See DECISIONS.md "Serving is gated on approval, 17 Aug 2026".
     allBoards = (await sql`
       select id, subject, difficulty
-      from connection_boards
+      from connection_boards b
       where retired_at is null
+        and not exists (
+          select 1 from connection_board_groups cbg
+          join connection_group_members gm on gm.group_id = cbg.group_id
+          join content_items ci on ci.id = gm.content_item_id
+          where cbg.board_id = b.id
+            and (ci.retired_at is not null or ci.reviewed_at is null)
+        )
     `) as EligibleConnectionsBoard[]
   } catch (err) {
     console.error('connections/board: connection_boards query failed', err)
@@ -116,6 +129,7 @@ export async function GET(req: Request) {
       join content_items ci on ci.id = gm.content_item_id
       where cbg.board_id = ${selection.boardId}
         and ci.retired_at is null
+        and ci.reviewed_at is not null
       order by cbg.ordinal, gm.ordinal
     `) as typeof rows
   } catch (err) {

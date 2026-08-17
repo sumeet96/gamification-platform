@@ -107,6 +107,11 @@ export async function GET(req: Request) {
   // term/definition pairs. The row is never deleted (events may already
   // reference it), it just stops being eligible for a new board.
   //
+  // `reviewed_at is not null` -- approval gating (DECISIONS.md "Serving is
+  // gated on approval, 17 Aug 2026"): a row the instructor hasn't approved
+  // yet must not reach a student, row-level here because this pool has no
+  // board-cardinality invariant to protect.
+  //
   // `recipe is distinct from 'connections-tile-v1'` excludes Connections
   // tiles (scripts/mint-connections-tiles.mjs, package A5) from this pool.
   // Some of those rows were minted under a deliberately loosened
@@ -127,6 +132,7 @@ export async function GET(req: Request) {
         and term is not null and trim(term) <> ''
         and clue is not null and trim(clue) <> ''
         and retired_at is null
+        and reviewed_at is not null
         and recipe is distinct from 'connections-tile-v1'
     `) as EligibleRow[]
   } catch (err) {

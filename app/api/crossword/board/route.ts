@@ -78,8 +78,14 @@ export async function GET(req: Request) {
   try {
     allBoardRows = (await sql`
       select id, subject, width, height
-      from crossword_boards
+      from crossword_boards b
       where retired_at is null
+        and not exists (
+          select 1 from crossword_entries ce
+          join content_items ci on ci.id = ce.content_item_id
+          where ce.board_id = b.id
+            and (ci.retired_at is not null or ci.reviewed_at is null)
+        )
     `) as typeof allBoardRows
   } catch (err) {
     console.error('crossword/board: crossword_boards query failed', err)
@@ -152,6 +158,7 @@ export async function GET(req: Request) {
       join content_items ci on ci.id = ce.content_item_id
       where ce.board_id = ${selection.boardId}
         and ci.retired_at is null
+        and ci.reviewed_at is not null
       order by ce.ordinal
     `) as typeof rows
   } catch (err) {

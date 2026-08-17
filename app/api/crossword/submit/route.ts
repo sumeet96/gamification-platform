@@ -531,6 +531,11 @@ export async function POST(req: Request) {
       join crossword_boards cb on cb.id = ce.board_id
       where ce.board_id = ${tokenPayload.boardId}
         and ci.retired_at is null
+        -- Must match the serve route's predicate exactly. If serve and grade
+        -- disagree, a board served a second before an item was un-approved
+        -- grades against a different row set -- a correctness bug, not a policy
+        -- gap. See DECISIONS.md "Serving is gated on approval, 17 Aug 2026".
+        and ci.reviewed_at is not null
       order by ce.ordinal
     `) as BoardRow[]
   } catch (err) {

@@ -44,6 +44,11 @@ import { itemOptions } from '@/lib/games/word'
 // The row is never deleted (events may already reference it), it just stops
 // being served.
 //
+// `reviewed_at is not null` -- approval gating (DECISIONS.md "Serving is
+// gated on approval, 17 Aug 2026"): a row the instructor hasn't approved yet
+// must not reach a student, row-level here because this pool has no
+// board-cardinality invariant to protect.
+//
 // `recipe is distinct from 'connections-tile-v1'` excludes Connections tiles
 // (scripts/mint-connections-tiles.mjs, package A5) from this pool. Some of
 // those rows were minted under a deliberately loosened "--clue-bar=provenance"
@@ -119,6 +124,7 @@ export async function GET(req: Request) {
         and clue is not null and trim(clue) <> ''
         and jsonb_array_length(distractors) >= 3
         and retired_at is null
+        and reviewed_at is not null
         and recipe is distinct from 'connections-tile-v1'
     `) as Array<{ id: string; clue: string; term: string; distractors: unknown; difficulty: number | null }>
     allRows = rows.map((r) => ({
