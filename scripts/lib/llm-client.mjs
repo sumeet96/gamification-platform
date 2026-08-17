@@ -116,12 +116,19 @@ const PROVIDERS = {
     async uploadPdf(path) { return readFileSync(path).toString('base64') },
     async deleteFile() { /* nothing uploaded */ },
     async generateJSON({ ref, prompt, schema, model, key, temperature }) {
+      // `ref` is OPTIONAL as of 17 Aug 2026 (see the matching comment on the OpenAI branch above):
+      // scripts/author-crossword-boards.mjs's clue-minting pass grounds in `content_items.clue`
+      // text already in the prompt, not a PDF, so there is nothing to attach. Every existing caller
+      // still passes a real `ref` and gets the exact same request shape as before; only a caller
+      // that passes `ref: null` (or omits it) gets the file-free path.
+      const parts = [{ text: prompt }]
+      if (ref) parts.unshift({ inline_data: { mime_type: 'application/pdf', data: ref } })
       const res = await withRetry('Gemini', () => fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            contents: [{ parts: [{ inline_data: { mime_type: 'application/pdf', data: ref } }, { text: prompt }] }],
+            contents: [{ parts }],
             generationConfig: {
               temperature,
               responseMimeType: 'application/json',
