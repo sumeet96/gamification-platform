@@ -18,10 +18,21 @@ draft groups**; 18 live groups in total. Before today every board table was empt
 **All 3 Connections boards are eligible to serve** — every tile approved — so Connections is
 playable. Crossword is not, pending one approval (below).
 
-**Crossword is currently dark, by design.** Approval gating went live and the board contains one
-unapproved item — "Industry 4.0". Boards are excluded whole rather than per-row, so 0 of 1 crossword
-boards are eligible until that item is approved. Both Connections boards are 16/16 approved and
-still serve.
+**Crossword is currently dark — and NOT for the reason first recorded here.** Verified against the
+live DB on 17 Aug (`spike-data/verify-crossword-eligibility.mjs`): the board's blocking entry
+"Industry 4.0" (`itm_323b2d3d5236a97e`) is **retired with reason `superseded`, not unapproved**. It
+is already approved. `app/api/crossword/board/route.ts:87` excludes a board when any entry is
+`retired_at is not null OR reviewed_at is null`, so retirement is the gate here.
+
+**Approving content will therefore NOT relight the crossword.** Worse: both Industry 4.0 items
+(`itm_323b2d3d5236a97e`, `itm_d84d450ec8da1979`) are retired as `superseded` and **no live successor
+exists** — they are the only two retired items in the database, and they superseded each other into
+oblivion. So the term is currently absent from the term pool entirely, not just from the board.
+Remedy is either un-retiring the better-clued one (the retirement looks erroneous — nothing
+supersedes them) or rebuilding the board without it, which mints a new board id by design. Both are
+content decisions for the instructor.
+
+All 3 Connections boards are 16/16 approved and still serve.
 
 **Instructors can now edit those drafts** (`f1e7bc4`) — relabel, or swap a member term — rather than
 only select or dismiss. That was chosen deliberately over building more automated de-duplication.
@@ -114,10 +125,13 @@ npx neonctl deploy --project-id withered-lab-66603855 --env .env.local --update-
 
 ## Next 3 actions
 
-1. **Approve content — but fix the 8 leakers first.** Approving unblocks quiz (14 → 25 items) and
-   restores the crossword (0 of 1 boards eligible → 1). Do not bulk-approve: run
+1. **Approve content — but fix the 8 leakers first.** Approving unblocks quiz items. It does **not**
+   restore the crossword; see the corrected crossword entry above — that needs a retirement decision,
+   not an approval. Do not bulk-approve: run
    `node --env-file=.env.local spike-data/leakscan.mjs` to list all 8, and edit or reject them at
-   `/instructor/courses/8`.
+   `/instructor/courses/8`. Drafted replacement stems for all 8 exist in the 17 Aug session report;
+   1 of the 8 (the Exhibit 8 timeline item) is unfixable by rewording and should be retired, and the
+   two approved "the case" items are near-duplicates of each other — keep one, retire the other.
 2. **Review the 3 existing Connections boards and the 6 remaining drafts** at
    `/instructor/courses/8/connections`. One board was machine-created without being reported (see
    above) — check it reads well before students see it. Remaining drafts skew to blockchain
