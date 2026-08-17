@@ -1,0 +1,154 @@
+import { redirect } from 'next/navigation'
+import { getSql } from '@/lib/db/client'
+import { getCurrentInstructor } from '@/lib/auth/current-instructor'
+import GlassPanel from '@/components/GlassPanel'
+import { ChevronLeft, Layers } from 'lucide-react'
+import Link from 'next/link'
+import GroupPicker from './group-picker'
+
+export const dynamic = 'force-dynamic'
+
+// Increment 7 of the "one upload, all six tiles" plan: lets an instructor turn Connections DRAFT
+// groups (proposed automatically from content_items, increment 5) into a playable board. A draft is
+// a connection_groups row with no connection_board_groups link -- see the `not exists` query below,
+// which is the same one games-actions.ts's retireDraftGroup and formConnectionsBoard re-check
+// server-side rather than trust from this render.
+export default async function ConnectionsPage({ params }: { params: Promise<{ id: string }> }) {
+  const instructor = await getCurrentInstructor()
+  if (!instructor) redirect('/login')
+
+  const sql = getSql()
+  if (!sql) throw new Error('DB not configured')
+
+  const { id } = await params
+  const courseId = parseInt(id, 10)
+  if (isNaN(courseId)) redirect('/instructor')
+
+  // Ownership check first -- same pattern as page.tsx:44-48.
+  const [course] = await sql`
+    select id, name, join_code from courses
+    where id = ${courseId} and instructor_id = ${instructor.id}
+  `
+  if (!course) redirect('/instructor')
+
+  // connection_groups carries no course_id (db/011's known limitation) -- course scoping rides on
+  // `subject`, which equals this exact sanitisation of the join code (upload-actions.ts's
+  // safeJoinCode, and the same value the automated proposal path writes into connection_groups.subject).
+  const subject = (course.join_code as string).replace(/[^a-zA-Z0-9_-]/g, '')
+
+  const draftGroupRows = await sql`
+    select cg.id, cg.label, cg.created_at as "createdAt"
+    from connection_groups cg
+    where cg.subject = ${subject}
+      and cg.retired_at is null
+      and not exists (select 1 from connection_board_groups bg where bg.group_id = cg.id)
+    order by cg.created_at desc
+  `
+
+  const draftGroupIds = draftGroupRows.map((g) => g.id as string)
+
+  // Members + provenance + approval state, for every draft group at once. Empty when there are no
+  // drafts -- `= any([])` is legal but pointless, so this is skipped entirely in that case.
+  const memberRows = draftGroupIds.length
+    ? await sql`
+        select gm.group_id as "groupId", gm.ordinal, ci.id as "contentItemId", ci.term,
+          ci.reviewed_at as "reviewedAt", s.title as "sourceTitle"
+        from connection_group_members gm
+        join content_items ci on ci.id = gm.content_item_id
+        join sources s on s.id = ci.source_id
+        where gm.group_id = any(${draftGroupIds})
+        order by gm.group_id, gm.ordinal
+      `
+    : []
+
+  const membersByGroup = new Map<string, Array<{
+    contentItemId: string
+    term: string
+    reviewedAt: string | null
+    sourceTitle: string
+  }>>()
+  for (const m of memberRows) {
+    const list = membersByGroup.get(m.groupId) ?? []
+    list.push({
+      contentItemId: m.contentItemId,
+      term: m.term,
+      reviewedAt: m.reviewedAt ? new Date(m.reviewedAt).toISOString() : null,
+      sourceTitle: m.sourceTitle,
+    })
+    membersByGroup.set(m.groupId, list)
+  }
+
+  const draftGroups = draftGroupRows.map((g) => ({
+    id: g.id as string,
+    label: g.label as string,
+    members: membersByGroup.get(g.id as string) ?? [],
+  }))
+
+  // Existing live boards for this subject, so the instructor can see what already exists before
+  // forming another one -- the plan's requirement, and the natural place to notice a duplicate.
+  const boardRows = await sql`
+    select cb.id, cb.created_at as "createdAt",
+      array_agg(cg.label order by cbg.ordinal) as "groupLabels"
+    from connection_boards cb
+    join connection_board_groups cbg on cbg.board_id = cb.id
+    join connection_groups cg on cg.id = cbg.group_id
+    where cb.subject = ${subject} and cb.retired_at is null
+    group by cb.id, cb.created_at
+    order by cb.created_at desc
+  `
+
+  return (
+    <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
+      <div className="mx-auto max-w-5xl">
+        <div className="flex items-center gap-4 mb-8">
+          <Link
+            href={`/instructor/courses/${courseId}`}
+            className="p-2 hover:bg-slate-800/50 rounded-lg transition-colors"
+          >
+            <ChevronLeft className="w-5 h-5 text-slate-400" />
+          </Link>
+          <div>
+            <h1 className="text-3xl font-black text-white flex items-center gap-2">
+              <Layers className="w-7 h-7 text-emerald-400" />
+              Connections Boards
+            </h1>
+            <p className="text-slate-400 text-sm">{course.name}</p>
+          </div>
+        </div>
+
+        {/* Existing live boards, so the instructor sees what already exists before forming
+            another one -- board-level approval gating (increment 8, not this pass) is what
+            actually decides whether students can see it. */}
+        <GlassPanel className="p-6 mb-8">
+          <h2 className="text-lg font-bold text-white mb-4">Existing Boards ({boardRows.length})</h2>
+          {boardRows.length === 0 ? (
+            <p className="text-sm text-slate-500">No Connections boards exist for this course yet.</p>
+          ) : (
+            <ul className="space-y-2">
+              {boardRows.map((b) => (
+                <li key={b.id as string} className="text-sm text-slate-300 border-b border-slate-800/50 last:border-0 py-2">
+                  <span className="font-mono text-xs text-slate-500 mr-2">{(b.id as string).slice(0, 12)}…</span>
+                  {(b.groupLabels as string[]).join(' · ')}
+                </li>
+              ))}
+            </ul>
+          )}
+        </GlassPanel>
+
+        <GlassPanel className="p-6">
+          <h2 className="text-lg font-bold text-white mb-2">Draft Groups ({draftGroups.length})</h2>
+          <p className="text-sm text-slate-400 mb-6">
+            Proposed automatically from uploaded material. Pick exactly 4 to form a new board.
+            Uploading a later session can produce groups spanning earlier sessions too, since drafts
+            are proposed across the whole course, not just one upload.
+          </p>
+          {draftGroups.length === 0 ? (
+            <p className="text-sm text-slate-500">No draft groups awaiting selection right now.</p>
+          ) : (
+            <GroupPicker courseId={courseId} groups={draftGroups} />
+          )}
+        </GlassPanel>
+      </div>
+    </main>
+  )
+}

@@ -10,6 +10,7 @@ import {
   computeGroupId,
   validateCuratedBoardShape,
   planGroups,
+  validateBoardFromGroups,
 } from '../scripts/lib/connections-plan.mjs'
 
 const goodBoard = {
@@ -126,4 +127,104 @@ test('planGroups flattens a board in authored order and tags deterministic group
   assert.deepEqual(planned[0].members, ['Volume', 'Velocity', 'Variety', 'Veracity'])
   assert.equal(planned[0].groupId, computeGroupId('Digital Transformation', 'b1-data-ai', 'Dimensions of big data'))
   assert.equal(planned[3].ordinal, 3)
+})
+
+// --- validateBoardFromGroups: increment 7's instructor board-formation flow. Same invariant set
+// as validateCuratedBoardShape above, but over already-resolved group/member rows rather than
+// curated JSON member strings -- see the function's own doc comment for the two invariants that
+// only exist on this path (linkedToBoard, retiredAt).
+
+type ResolvedGroup = {
+  id: string
+  subject: string
+  label: string
+  retiredAt: string | null
+  linkedToBoard: boolean
+  members: Array<{ contentItemId: string; retiredAt: string | null }>
+}
+
+function resolvedGroup(overrides: Partial<ResolvedGroup> = {}): ResolvedGroup {
+  return {
+    id: 'g1',
+    subject: 'DT2026',
+    label: 'Group 1',
+    retiredAt: null,
+    linkedToBoard: false,
+    members: [
+      { contentItemId: 'ci1', retiredAt: null },
+      { contentItemId: 'ci2', retiredAt: null },
+      { contentItemId: 'ci3', retiredAt: null },
+      { contentItemId: 'ci4', retiredAt: null },
+    ],
+    ...overrides,
+  }
+}
+
+function fourGoodGroups() {
+  return [1, 2, 3, 4].map((n) =>
+    resolvedGroup({
+      id: `g${n}`,
+      label: `Group ${n}`,
+      members: [1, 2, 3, 4].map((m) => ({ contentItemId: `g${n}-ci${m}`, retiredAt: null })),
+    })
+  )
+}
+
+test('validateBoardFromGroups passes 4 live, unlinked, same-subject groups with 16 distinct live members', () => {
+  assert.deepEqual(validateBoardFromGroups(fourGoodGroups()), [])
+})
+
+test('validateBoardFromGroups rejects anything other than exactly 4 groups', () => {
+  const problems = validateBoardFromGroups(fourGoodGroups().slice(0, 3))
+  assert.ok(problems.some((p) => /expected exactly 4 groups, got 3/.test(p)))
+})
+
+test('validateBoardFromGroups rejects a group already linked to a board', () => {
+  const groups = fourGoodGroups()
+  groups[1] = resolvedGroup({ ...groups[1], linkedToBoard: true })
+  const problems = validateBoardFromGroups(groups)
+  assert.ok(problems.some((p) => /"Group 2" is already linked to a board/.test(p)))
+})
+
+test('validateBoardFromGroups rejects a retired group', () => {
+  const groups = fourGoodGroups()
+  groups[0] = resolvedGroup({ ...groups[0], retiredAt: '2026-08-17T00:00:00Z' })
+  const problems = validateBoardFromGroups(groups)
+  assert.ok(problems.some((p) => /"Group 1" is retired/.test(p)))
+})
+
+test('validateBoardFromGroups rejects a retired member', () => {
+  const groups = fourGoodGroups()
+  groups[0].members[0] = { contentItemId: 'g1-ci1', retiredAt: '2026-08-17T00:00:00Z' }
+  const problems = validateBoardFromGroups(groups)
+  assert.ok(problems.some((p) => /content item "g1-ci1" is retired/.test(p)))
+})
+
+test('validateBoardFromGroups rejects a content item shared across two selected groups', () => {
+  const groups = fourGoodGroups()
+  groups[1].members[0] = { contentItemId: 'g1-ci1', retiredAt: null } // stolen from group 1
+  const problems = validateBoardFromGroups(groups)
+  assert.ok(problems.some((p) => /content item "g1-ci1" appears in both "Group 1" and "Group 2"/.test(p)))
+})
+
+test('validateBoardFromGroups rejects groups spanning more than one subject', () => {
+  const groups = fourGoodGroups()
+  groups[2] = resolvedGroup({ ...groups[2], subject: 'IM2026' })
+  const problems = validateBoardFromGroups(groups)
+  assert.ok(problems.some((p) => /span more than one subject/.test(p)))
+})
+
+test('validateBoardFromGroups rejects a group with the wrong member count', () => {
+  const groups = fourGoodGroups()
+  groups[3] = resolvedGroup({ ...groups[3], members: groups[3].members.slice(0, 3) })
+  const problems = validateBoardFromGroups(groups)
+  assert.ok(problems.some((p) => /"Group 4" has 3 member\(s\), expected exactly 4/.test(p)))
+})
+
+test('validateBoardFromGroups reports every problem in one pass, not just the first', () => {
+  const groups = fourGoodGroups()
+  groups[0] = resolvedGroup({ ...groups[0], retiredAt: '2026-08-17T00:00:00Z' })
+  groups[1] = resolvedGroup({ ...groups[1], linkedToBoard: true })
+  const problems = validateBoardFromGroups(groups)
+  assert.ok(problems.length >= 2)
 })
