@@ -45,15 +45,41 @@ async function withRetry(label, fn, attempts = 6) {
 }
 
 /** Gemini wants uppercase type names and rejects `additionalProperties`; OpenAI strict mode
- *  requires it. Author schemas once in OpenAI form and translate here. */
-function toGeminiSchema(node) {
-  if (Array.isArray(node)) return node.map(toGeminiSchema)
+ *  requires it. Author schemas once in OpenAI form and translate here.
+ *
+ *  Second gap, hit for the first time by crossword clue minting on 17 Aug 2026: OpenAI's JSON
+ *  Schema strict mode accepts `type: [T, 'null']` for a nullable field (CLUE_SCHEMA in
+ *  crossword-author.mjs uses it on `clue` and `reason`); Gemini's `response_schema` follows the
+ *  OpenAPI 3.0 subset, which has no `type` array at all -- it 400s with "Proto field is not
+ *  repeating, cannot start list." Convert `type: [T, 'null']` (either order) into `type: T` plus
+ *  `nullable: true`, at any depth, so a caller writes one schema and both providers work -- the
+ *  fix belongs here, not in whichever schema happens to hit it first, or the next optional field
+ *  in the next caller repeats this outage. A genuine union (more than one non-null type) can't be
+ *  expressed this way; throw a clear error naming the property rather than send a request that
+ *  will 400 with an opaque proto message. `path` is for that error message only. */
+export function toGeminiSchema(node, path = '(root)') {
+  if (Array.isArray(node)) return node.map((v) => toGeminiSchema(v, path))
   if (!node || typeof node !== 'object') return node
   const out = {}
   for (const [k, v] of Object.entries(node)) {
     if (k === 'additionalProperties') continue
+    if (k === 'type' && Array.isArray(v)) {
+      const nonNull = v.filter((t) => t !== 'null')
+      if (nonNull.length !== 1) {
+        throw new Error(`Gemini schema: "${path}" has type union [${v.join(', ')}] -- Gemini's response_schema can express a single type plus optional null, not a genuine union.`)
+      }
+      out.type = nonNull[0].toUpperCase()
+      if (nonNull.length !== v.length) out.nullable = true
+      continue
+    }
     if (k === 'type' && typeof v === 'string') { out.type = v.toUpperCase(); continue }
-    out[k] = toGeminiSchema(v)
+    if (k === 'properties' && v && typeof v === 'object') {
+      const props = {}
+      for (const [propName, propSchema] of Object.entries(v)) props[propName] = toGeminiSchema(propSchema, propName)
+      out.properties = props
+      continue
+    }
+    out[k] = toGeminiSchema(v, path)
   }
   return out
 }
