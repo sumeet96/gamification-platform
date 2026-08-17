@@ -9,18 +9,22 @@
 // second token type: `boardId` (below) is the only addition, and it is
 // optional so every existing match token/test is unaffected.
 //
-// Same HMAC pattern as lib/auth/session.ts: base64url JSON payload + '.' +
-// HMAC-SHA256 signature, verified with timingSafeEqual, never trusted
-// decoded-but-unverified. Deliberately reuses SESSION_SECRET (via the exported
-// `secret()`) instead of minting a second secret -- one key to rotate, not two.
+// Shares the envelope with lib/auth/session.ts rather than restating it:
+// base64url JSON payload + '.' + HMAC-SHA256 signature, verified with
+// timingSafeEqual, never trusted decoded-but-unverified. Both halves come from
+// signPayload/verifySignedPayload there (extracted 18 Aug 2026 -- this module
+// and session.ts previously carried byte-identical private copies), which also
+// means board tokens are signed with SESSION_SECRET rather than a second
+// secret: one key to rotate, not two. What stays local here is what actually
+// differs -- the payload shape and the iat+TTL expiry rule below.
 
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 // Explicit .ts extension (legal only because tsconfig.json sets
 // allowImportingTsExtensions + noEmit, see that file's comment): this module
 // is imported directly by tests/board-token.test.ts under node's native TS
 // loader, which -- unlike webpack/Next's bundler resolution -- requires the
 // real file extension.
-import { secret } from './session.ts'
+import { signPayload, verifySignedPayload } from './session.ts'
 
 // 30 minutes: long enough that a student who genuinely takes their time filling
 // six slots by hand never hits a spurious expiry, short enough that a token
@@ -57,10 +61,6 @@ export interface BoardTokenPayload {
   boardId?: string
 }
 
-function sign(payloadB64: string): string {
-  return createHmac('sha256', secret()).update(payloadB64).digest('base64url')
-}
-
 /** Issue a signed token binding a board to the item ids actually served, the
  *  issuing student, and an issued-at timestamp. `itemIds` is sorted so the
  *  same board always produces the same claim regardless of serving order. */
@@ -82,32 +82,15 @@ export function issueBoardToken(
     // existed.
     boardId,
   }
-  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url')
-  return `${payloadB64}.${sign(payloadB64)}`
+  return signPayload(payload)
 }
 
 /** Verify signature and expiry, and sanity-check the payload shape. Returns
  *  null on ANY failure -- bad signature, expired, malformed, tampered -- never
  *  throws on untrusted input. Same contract as readSession. */
 export function readBoardToken(token: string | undefined | null): BoardTokenPayload | null {
-  if (!token) return null
-  const dot = token.lastIndexOf('.')
-  if (dot < 0) return null
-  const payloadB64 = token.slice(0, dot)
-  const sig = token.slice(dot + 1)
-  if (!payloadB64 || !sig) return null
-
-  const expected = sign(payloadB64)
-  const a = Buffer.from(sig)
-  const b = Buffer.from(expected)
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return null
-
-  let payload: BoardTokenPayload
-  try {
-    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
-  } catch {
-    return null
-  }
+  const payload = verifySignedPayload(token) as BoardTokenPayload | null
+  if (payload === null) return null
   if (
     !Array.isArray(payload?.itemIds) ||
     !payload.itemIds.every((id) => typeof id === 'string') ||
