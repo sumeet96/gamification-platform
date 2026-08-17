@@ -85,7 +85,13 @@ export function deriveGamesState(
   if (gamesStatus === 'partial') return 'games_partial'
   if (gamesStatus === 'failed') return 'games_failed'
 
-  if (gamesStatus === 'building') {
+  // 'pending' shares 'building's staleness branch (review fix, HIGH 1b): the content-processor
+  // stamps games_built_at when it writes 'pending', right before the self-trigger fetch that hands
+  // the row off to a /boards worker. If that fetch never lands or the worker dies before its own
+  // claim UPDATE runs, the row was stuck at 'pending' forever -- never stalled, never terminal,
+  // because only literal 'building' reached this branch. Folding 'pending' in here means a dead
+  // self-trigger surfaces as games_stalled after 10 minutes exactly like a dead worker does.
+  if (gamesStatus === 'building' || gamesStatus === 'pending') {
     if (gamesBuiltAt) {
       const startedMs = new Date(gamesBuiltAt).getTime()
       const elapsedMs = nowMs - startedMs
@@ -94,18 +100,26 @@ export function deriveGamesState(
     return 'building'
   }
 
-  // 'pending' -- queued but not yet claimed by a worker.
+  // Defensive fallback -- every value sources_games_status_check admits is handled above.
   return 'building'
 }
 
-export function getGamesMessage(state: GamesState): string {
+// connectionsDrafted (review fix, MED :501-503): the crossword stage commits a playable board, but
+// the Connections stage only ever proposes DRAFT groups -- turning them into a playable board is a
+// separate instructor step (the review queue), so 'games_ready' must never read as "everything is
+// playable." Callers pass the drafted-group count straight from sources.games_report.connections's
+// `drafted` field (buildConnectionsStage in neon-functions/content-processor.ts); default 0 keeps
+// every other call site (and every other state) working unchanged.
+export function getGamesMessage(state: GamesState, connectionsDrafted: number = 0): string {
   switch (state) {
     case 'not_attempted':
       return ''
     case 'building':
       return 'Building game boards…'
     case 'games_ready':
-      return 'Game boards ready.'
+      return connectionsDrafted > 0
+        ? `Crossword ready. ${connectionsDrafted} Connections group${connectionsDrafted === 1 ? '' : 's'} drafted and awaiting selection -- not yet playable.`
+        : 'Crossword ready.'
     case 'games_partial':
       return 'Some game boards built; others could not be generated from this material.'
     case 'games_failed':

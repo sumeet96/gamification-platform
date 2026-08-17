@@ -87,6 +87,23 @@ test('deriveGamesState - building just under the 10m boundary', () => {
   assert.equal(deriveGamesState('building', new Date(started).toISOString(), Date.now()), 'building')
 })
 
+// HIGH 1b (review fix): 'pending' must share 'building's staleness branch, or a dead self-trigger
+// leaves the row at 'pending' forever -- never stalled, never terminal.
+test('deriveGamesState - pending, no timestamp yet, is not stale', () => {
+  assert.equal(deriveGamesState('pending', null, Date.now()), 'building')
+  assert.equal(deriveGamesState('pending', undefined, Date.now()), 'building')
+})
+
+test('deriveGamesState - pending < 10m', () => {
+  const started = Date.now() - 9 * 60 * 1000
+  assert.equal(deriveGamesState('pending', new Date(started).toISOString(), Date.now()), 'building')
+})
+
+test('deriveGamesState - pending >= 10m is games_stalled', () => {
+  const started = Date.now() - 10 * 60 * 1000
+  assert.equal(deriveGamesState('pending', new Date(started).toISOString(), Date.now()), 'games_stalled')
+})
+
 test('deriveGamesState - ready', () => {
   const started = Date.now() - 20 * 60 * 1000
   assert.equal(deriveGamesState('ready', new Date(started).toISOString(), Date.now()), 'games_ready')
@@ -109,6 +126,25 @@ test('getGamesMessage - covers every state with non-empty copy except not_attemp
   assert.notEqual(getGamesMessage('games_partial'), '')
   assert.notEqual(getGamesMessage('games_failed'), '')
   assert.notEqual(getGamesMessage('games_stalled'), '')
+})
+
+// MED :501-503 (review fix): 'games_ready' means the crossword committed -- Connections only ever
+// proposes drafts, so the copy must say so and must never claim Connections itself is playable.
+test('getGamesMessage - games_ready with no Connections groups drafted', () => {
+  assert.equal(getGamesMessage('games_ready'), 'Crossword ready.')
+  assert.equal(getGamesMessage('games_ready', 0), 'Crossword ready.')
+})
+
+test('getGamesMessage - games_ready with Connections groups drafted names the count and says not yet playable', () => {
+  const msg = getGamesMessage('games_ready', 3)
+  assert.match(msg, /3 Connections groups/)
+  assert.match(msg, /not yet playable/)
+})
+
+test('getGamesMessage - games_ready singular group wording', () => {
+  const msg = getGamesMessage('games_ready', 1)
+  assert.match(msg, /1 Connections group /)
+  assert.doesNotMatch(msg, /1 Connections groups/)
 })
 
 // --- isPipelineTerminal ---------------------------------------------------

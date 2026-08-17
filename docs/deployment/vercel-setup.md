@@ -84,12 +84,20 @@ npx vercel env add <NAME> production
 | `CONTENTPROCESSOR_TOKEN` | generate | **Must match the value set on the Neon function.** Must differ from `SESSION_SECRET` |
 | `GEMINI_API_KEY` | from Google AI Studio | A supervisor offered a personal Pro key on 11 Aug — decide whose key this is before setting it |
 
-**`GEMINI_MODEL` is deliberately not in this list.** It is read only by the local `scripts/*.mjs`
-tooling (`scripts/lib/llm-client.mjs`, `extract-slide-text.mjs`, `spike-simulate-difficulty.mjs`) —
-nothing under `app/`, `lib/` or `neon-functions/` reads it. The deployed pipeline hardcodes its
-model at `neon-functions/content-processor.ts:113`.
+**`GEMINI_MODEL` is set, but the deployed pipeline is not uniform about reading it.** MCQ/glossary/term
+generation (`processSource` in `neon-functions/content-processor.ts`) hardcodes its model and never
+reads the env var. Board building (`POST /boards` — the crossword and Connections stages,
+`buildCrosswordStage`/`buildConnectionsStage`) DOES read it, via `createClient('gemini', { model:
+process.env.GEMINI_MODEL })` — so this variable must still be set on the deployed function, or board
+building fails even though content generation keeps working. The local `scripts/*.mjs` tooling
+(`scripts/lib/llm-client.mjs`, `extract-slide-text.mjs`, `spike-simulate-difficulty.mjs`) reads the
+same var for the same reason.
 
-That hardcoding is worth revisiting separately: it pins **`gemini-3.5-flash`**, while
+That hardcoding is worth revisiting separately: it pins **`gemini-3.7-flash`**
+(`neon-functions/content-processor.ts:221` — this doc previously said `gemini-3.5-flash` at a line
+number that no longer exists; corrected 17 Aug 2026 by reading the source). `GEMINI_MODEL` is set to
+that same string so board building and content generation do not silently diverge onto two models.
+Meanwhile
 `.env.local.example` argues for **Flash-Lite** for bulk generation — roughly 5x cheaper on a
 schema-constrained task, and the 11 Aug meeting recorded Gemini rate limits being hit during
 generation. Changing it means editing and redeploying the function, so it is not part of this setup.
