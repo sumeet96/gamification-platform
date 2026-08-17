@@ -206,6 +206,55 @@ carry curriculum. Not a pool-size problem; more decks do not fix it.
 carries an implicit assertion that it names a real concept — so a student who correctly sorts a
 fabricated term learns it as real. Use them offline as a confusability signal only.
 
+**Crossword fragment collisions may be resolved automatically, 17 Aug 2026 — SUPERSEDES the 7 Aug
+ruling recorded at `scripts/author-crossword-boards.mjs:23-27` ("FULLY human-reviewed… No
+algorithmic tie-break, ever").** A collision is one grid fragment claimed by several terms —
+`ANALYTICS` by Descriptive/Diagnostic/Predictive/Prescriptive, `CENTRALITY` by three. The 7 Aug rule
+made board authoring un-runnable without a human, which is incompatible with the 17 Aug decision
+that one upload must produce every tile.
+
+The policy: **take the first claimant not already placed on this board; if every claimant is
+already placed, drop the fragment.** It composes two mechanisms the script already had — the
+winner-not-already-placed check (`:249-254`) and the drop-to-`excluded` path (`:228-239`) — so it
+adds a *selection* rule where only *validation* existed. It is deterministic: claimants come from a
+query ordered by id and placement is seeded (`crossword-plan.mjs:158`), so identical input yields an
+identical board.
+
+What preserves the intent of the old rule: the CLI keeps its full human review path behind
+`--auto-resolve` (**default off**, mutually exclusive with `--review-file`), and every auto-chosen
+entry is tagged `resolution: 'auto-first-claimant'` so a machine's choice is visible in the artifact
+and in `games_report` rather than indistinguishable from a human's.
+
+What is genuinely given up, and accepted: claimant order is arbitrary with respect to pedagogy. The
+term that wins `ANALYTICS` is not the most important one, merely the first unplaced one. A losing
+term keeps no entry unless another of its fragments was placed. This was judged acceptable because a
+crossword entry is a retrieval cue, not a curriculum ranking.
+
+**Connections groups are proposed from `content_items`, not from the PDF, 17 Aug 2026.** The earlier
+harvest spike (`scripts/spike-connections-harvest.mjs`) read the deck and invented groups; roughly
+half its output failed in three classes (`docs/architecture/games-and-content-findings.md:242-253`):
+rhetorical bullet lists, company-specific lists, and mutual-exclusivity violations.
+
+Two of those three are *strings that are not terms*, and every tile must resolve by exact
+`lower(trim(term))` against a live `term_definition` row anyway. So proposing from the existing term
+list — and having the model return **indices into that list** rather than free text — makes both
+failure classes impossible **by construction** rather than catching them with a validator. Only
+mutual exclusivity survives, and it gets structural checks (substring containment, and one member's
+term appearing in another member's clue — a signal available only because rows carry clues).
+
+Deliberately NOT implemented: shared-head-noun rejection. It would reject exactly the good
+taxonomies — Descriptive/Diagnostic/Predictive/Prescriptive Analytics share a head noun and are
+correct siblings.
+
+**Serving is gated on approval, 17 Aug 2026.** Until now no serve route filtered `reviewed_at`;
+approving an item changed only what the instructor saw in their queue, and unreviewed content
+reached students. That was tolerable while uploads were reviewed by hand and is not once uploads
+auto-build every tile. Pool routes filter at row level; **board routes filter at board level** — a
+board with any unapproved tile is never selected — because both board games carry cardinality
+invariants (crossword compares live rows to placed count, Connections requires exactly 16) that a
+row-level filter turns into a 500. Boards are authored permissively and gated at serve time, not
+authored from approved items only, because approval can be withdrawn *after* a board is written.
+
 ## Data and infrastructure
 
 **Scoring inputs are derived server-side, never read from the request body.** 7 Aug 2026. Gating a
