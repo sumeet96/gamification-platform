@@ -4,7 +4,16 @@ import { useState, useRef, useEffect } from 'react'
 import { Upload, FileText, Loader2, X, CheckCircle2, AlertCircle } from 'lucide-react'
 import { createUploadSession, confirmUpload } from './upload-actions'
 import { getSourceStatuses } from './status-actions'
-import { JobState, deriveJobState, getJobMessage, isJobTerminal } from '@/lib/instructor/upload-status'
+import {
+  JobState,
+  deriveJobState,
+  getJobMessage,
+  isJobTerminal,
+  GamesState,
+  deriveGamesState,
+  getGamesMessage,
+  isPipelineTerminal,
+} from '@/lib/instructor/upload-status'
 import Link from 'next/link'
 
 type TrackedJob = {
@@ -12,6 +21,13 @@ type TrackedJob = {
   sourceId: string | null
   state: JobState
   itemCount: number
+  // 'not_attempted' until the first status poll returns a games_status --
+  // that read is correct for a job that hasn't even started uploading yet
+  // (there is no source row to have a games_status), and deriveGamesState
+  // maps a genuinely-never-triggered source to the same value, so this is
+  // never a lie, just sometimes provisional.
+  gamesState: GamesState
+  connectionsDrafted: number
 }
 
 export default function PdfUploader({ courseId, courseJoinCode }: { courseId: number, courseJoinCode: string }) {
@@ -32,7 +48,7 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
     const poll = async () => {
       if (!mounted || document.hidden) return
       
-      const activeJobs = jobs.filter(j => j.sourceId && !isJobTerminal(j.state))
+      const activeJobs = jobs.filter(j => j.sourceId && !isPipelineTerminal(j.state, j.gamesState))
       if (activeJobs.length === 0) return
 
       const sourceIds = activeJobs.map(j => j.sourceId!)
@@ -52,7 +68,9 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
           if (!updated) return job
 
           const newState = deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now())
-          return { ...job, state: newState, itemCount: updated.itemCount || 0 }
+          const newGamesState = deriveGamesState(updated.gamesStatus as any, updated.gamesBuiltAt, Date.now())
+          const drafted = updated.gamesReport?.connections?.drafted ?? 0
+          return { ...job, state: newState, itemCount: updated.itemCount || 0, gamesState: newGamesState, connectionsDrafted: drafted }
         }))
       } else if (mounted) {
         // A failed request must reschedule explicitly. Rescheduling only
@@ -75,7 +93,7 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
 
     document.addEventListener('visibilitychange', handleVisibilityChange)
 
-    const hasActive = jobs.some(j => j.sourceId && !isJobTerminal(j.state))
+    const hasActive = jobs.some(j => j.sourceId && !isPipelineTerminal(j.state, j.gamesState))
     if (hasActive) {
       timeoutId = setTimeout(poll, 5000)
     }
@@ -127,10 +145,12 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
         if (job.sourceId === sourceId) {
           const updated = res.sources!.find(s => s.sourceId === sourceId)
           if (updated) {
-            return { 
-              ...job, 
-              state: deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now()), 
-              itemCount: updated.itemCount || 0 
+            return {
+              ...job,
+              state: deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now()),
+              itemCount: updated.itemCount || 0,
+              gamesState: deriveGamesState(updated.gamesStatus as any, updated.gamesBuiltAt, Date.now()),
+              connectionsDrafted: updated.gamesReport?.connections?.drafted ?? 0
             }
           }
         }
@@ -153,9 +173,9 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
         setJobs(prev => {
           const existing = prev.find(j => j.fileName === file.name)
           if (existing) {
-            return prev.map(j => j.fileName === file.name ? { ...j, state: 'uploading', sourceId: null } : j)
+            return prev.map(j => j.fileName === file.name ? { ...j, state: 'uploading', sourceId: null, gamesState: 'not_attempted', connectionsDrafted: 0 } : j)
           }
-          return [...prev, { fileName: file.name, sourceId: null, state: 'uploading', itemCount: 0 }]
+          return [...prev, { fileName: file.name, sourceId: null, state: 'uploading', itemCount: 0, gamesState: 'not_attempted', connectionsDrafted: 0 }]
         })
         
         try {
@@ -313,6 +333,21 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
                   {getJobMessage(job.state, job.itemCount)}
                 </span>
               </div>
+              {/* Second pipeline stage (board building) -- a separate line, not folded into the
+                  message above, because the two stages can disagree: content can be 'ready' while
+                  games is still 'building', or games can be 'games_failed' while content questions
+                  are fine. getGamesMessage returns '' for 'not_attempted', so this line simply
+                  doesn't render until a build has actually been triggered. */}
+              {getGamesMessage(job.gamesState, job.connectionsDrafted) && (
+                <div className="flex items-center gap-2.5 text-sm mt-1.5">
+                  {job.gamesState === 'building' && <Loader2 className="w-4 h-4 animate-spin text-emerald-400 shrink-0" />}
+                  {(job.gamesState === 'games_failed' || job.gamesState === 'games_stalled') && <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />}
+                  {(job.gamesState === 'games_ready' || job.gamesState === 'games_partial') && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
+                  <span className={job.gamesState === 'games_failed' || job.gamesState === 'games_stalled' ? 'text-red-400' : 'text-slate-400'}>
+                    {getGamesMessage(job.gamesState, job.connectionsDrafted)}
+                  </span>
+                </div>
+              )}
             </div>
           ))}
         </div>

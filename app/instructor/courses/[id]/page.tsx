@@ -2,10 +2,12 @@ import { redirect } from 'next/navigation'
 import { getSql } from '@/lib/db/client'
 import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 import GlassPanel from '@/components/GlassPanel'
-import { ChevronLeft, Upload, Search, Users } from 'lucide-react'
+import { ChevronLeft, Upload, Search, Users, Puzzle } from 'lucide-react'
 import Link from 'next/link'
 import ReviewQueue from './review-queue'
 import PdfUploader from './pdf-uploader'
+import RebuildGamesButton from './rebuild-games-button'
+import { deriveGamesState, getGamesMessage } from '@/lib/instructor/upload-status'
 
 export const dynamic = 'force-dynamic'
 
@@ -162,6 +164,38 @@ export default async function CourseManagementPage({
     where s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
   `
 
+  // Games (board-building) status per source -- increment 6 of the six-tiles
+  // plan. Scoped identically to every other query on this page
+  // (s.uploaded_by AND s.course_id, db/027) so an instructor only ever sees,
+  // and can only ever rebuild, sources they uploaded to a course they own.
+  // deriveGamesState/getGamesMessage are the same functions the upload poller
+  // in pdf-uploader.tsx uses -- this list is not polled (it is a plain server
+  // render, refreshed via router.refresh() after a rebuild), so "now" here is
+  // just the request time, not a live clock.
+  const sourceRows = await sql`
+    select
+      s.id, s.title, s.games_status as "gamesStatus",
+      s.games_built_at as "gamesBuiltAt", s.games_report as "gamesReport"
+    from sources s
+    where s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
+    order by s.created_at desc
+  `
+  const gamesRows = sourceRows.map(s => {
+    const gamesState = deriveGamesState(s.gamesStatus, s.gamesBuiltAt ? s.gamesBuiltAt.toISOString() : null, Date.now())
+    const connectionsDrafted = s.gamesReport?.connections?.drafted ?? 0
+    return {
+      id: s.id as string,
+      title: s.title as string,
+      gamesState,
+      message: getGamesMessage(gamesState, connectionsDrafted),
+      // "Rebuild games" only where a retry is meaningful: never while a build
+      // is actually in flight (that just races the worker's own claim), and
+      // never on 'games_ready' (nothing to fix).
+      canRebuild: gamesState === 'games_failed' || gamesState === 'games_partial' ||
+        gamesState === 'games_stalled' || gamesState === 'not_attempted',
+    }
+  })
+
   return (
     <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
       <div className="mx-auto max-w-5xl">
@@ -218,6 +252,31 @@ export default async function CourseManagementPage({
                 <span className="text-emerald-400 font-bold">{stats.approved_count}</span>
               </div>
             </GlassPanel>
+
+            {/* Game boards (crossword + Connections drafts) per source. A healthy run means the
+                crossword is ready and N Connections groups await selection -- getGamesMessage
+                already encodes that "drafted" is not "playable"; this panel never rewords it. */}
+            {gamesRows.length > 0 && (
+              <GlassPanel className="p-6">
+                <h3 className="font-bold text-white mb-4 flex items-center gap-2">
+                  <Puzzle className="w-5 h-5 text-emerald-400" />
+                  Game Boards
+                </h3>
+                <div className="flex flex-col gap-3">
+                  {gamesRows.map(row => (
+                    <div key={row.id} className="flex flex-col gap-1 py-2 border-b border-slate-800 last:border-b-0">
+                      <div className="flex items-start justify-between gap-3">
+                        <span className="text-sm text-slate-300 truncate">{row.title}</span>
+                        {row.canRebuild && <RebuildGamesButton sourceId={row.id} courseId={courseId} />}
+                      </div>
+                      <span className={`text-xs ${row.gamesState === 'games_failed' || row.gamesState === 'games_stalled' ? 'text-red-400' : 'text-slate-400'}`}>
+                        {row.gamesState === 'not_attempted' ? 'Not built yet.' : row.message}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </GlassPanel>
+            )}
           </div>
 
           {/* Review Section (Right Col) */}

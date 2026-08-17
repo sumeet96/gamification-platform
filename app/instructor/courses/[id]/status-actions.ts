@@ -33,24 +33,30 @@ export async function getSourceStatuses(courseId: number, sourceIds: string[]) {
         where source_id = any(${sourceIds}::text[])
         group by source_id
       )
-      select 
-        s.id as "sourceId", 
-        s.status as "dbStatus", 
+      select
+        s.id as "sourceId",
+        s.status as "dbStatus",
         s.created_at as "createdAt",
-        coalesce(c.count, 0)::int as "itemCount"
+        coalesce(c.count, 0)::int as "itemCount",
+        s.games_status as "gamesStatus",
+        s.games_built_at as "gamesBuiltAt",
+        s.games_report as "gamesReport"
       from sources s
       left join item_counts c on c.source_id = s.id
       where s.id = any(${sourceIds}::text[])
         and s.uploaded_by = ${instructor.id}
     `
 
-    return { 
-      success: true, 
+    return {
+      success: true,
       sources: rows.map(r => ({
         sourceId: r.sourceId,
         dbStatus: r.dbStatus,
         createdAt: r.createdAt.toISOString(),
-        itemCount: r.itemCount
+        itemCount: r.itemCount,
+        gamesStatus: r.gamesStatus,
+        gamesBuiltAt: r.gamesBuiltAt ? r.gamesBuiltAt.toISOString() : null,
+        gamesReport: r.gamesReport
       }))
     }
   } catch (err: any) {
