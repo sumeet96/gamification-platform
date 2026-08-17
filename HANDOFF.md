@@ -1996,3 +1996,111 @@ failing uploads — which is the only true part of the original claim, and not w
 Whether `content-processor.ts` should start writing `page` and `source_excerpt` was proposed and not
 decided. It is contained work — the processor already holds the slide text it would need — and it is
 the single change that would unblock crossword clues and difficulty calibration together.
+
+## 35. Crossword comes alive: provenance stored, backfilled, and a board authored (17 Aug 2026)
+
+§34 ended on a proposal and no decision. This session took it: the upload pipeline now stores
+provenance, the existing bank was backfilled, and **the first crossword board in this project's
+history is in the pilot database** — 14×21, 17 entries, clue minting **0/13 → 17/17**.
+
+Three commits: `e9da669` (processor stores `page`/`source_excerpt`, deployed to the Neon compute
+function), `fcf38c7` (`scripts/backfill-provenance.mjs`), and `7a830c8` (an `AGENTS.md` pointer that
+still named the superseded 10 Aug brief).
+
+### The fix that would have destroyed yield
+
+The forward fix looked trivial: ask for two more fields, store them. Adversarial review found that
+adding `page` to the MCQ prompt **activates a dormant branch** at `scripts/lib/questions-validate.mjs:147`
+(`if ('slide' in q || 'page' in q)`) which *rejects the entire item* when the page is a numeric
+string, a float, zero, negative or null. A deck where the model answered `"page": "4"` would have
+yielded **zero MCQs where it previously yielded five**. This is the fifth instance of the
+over-rejecting-validator failure mode `AGENTS.md` warns about, and the first where the project would
+have introduced it while fixing something else. Fixed by normalising upstream of the validator
+(`normalizePage()`), never by loosening the validator. The fix was required to be demonstrated
+empirically against each failing input rather than asserted — all nine now survive.
+
+Two further defects from the same review: the term prompt was being pointed at page numbers while
+having **no slide-reference prohibition and no validator on that path** (the "According to Slide 2"
+defect had a clear road back in), and `Number.isInteger` admitted `1000000000000`, which hits
+`page int` and rolls back the whole batch — the opposite of the "never fails the item" guarantee the
+code comments claimed.
+
+`validateTerms` was deliberately **not** added to the term-insert path. Introducing a rejection gate
+where none existed has its own yield risk and needs a measurement first; the prompt prohibition was
+taken as the safe half. Still outstanding.
+
+### The decoupling, and the assumption behind it that was wrong
+
+The backfill originally gated `page` and `source_excerpt` together, and the excerpt gate is strict —
+42.6% overall yield, and only **4 of 23** on the very source whose crossword was broken. The worry
+was that backfilling `page` alone would let the minter invent clues with nothing to ground them.
+
+Tracing the consumer showed the opposite. `scripts/author-crossword-boards.mjs:97-101` **does not
+load `source_excerpt` at all**; clues are minted from `content_items.clue` (`:324-339`), which was
+already populated. The excerpt reaches the model at no point, so a NULL excerpt carries no invention
+risk whatsoever. The only crossword blocker was `checkProvenance` wanting a positive-integer `page`.
+
+Worse, `:465-471` refuses the **entire run** if any single entry fails — so 42.6% was not "partial
+progress", it was still zero boards. Decoupling the two columns took page coverage to **18/18** on
+that source while leaving the excerpt gate exactly as strict. Excerpts still matter, for
+`calibrate-difficulty.mjs:116`, where a fabricated sentence would corrupt analysis — which is why
+they get the stricter bar and `page` does not.
+
+A related finding worth keeping: **slide decks may simply not contain groundable prose.** Excerpt
+acceptance was 4/18 on the BigData deck against 9/12 on the case-study PDF, because decks average
+~62 extractable chars/page with the content living in images. No gate tuning creates sentences that
+were never there. It also means the verbatim check is partially blind on image-heavy decks — a
+*correct* excerpt quoted from a slide image is rejected as `not_in_source`, because pdf-parse cannot
+see it. That is a limitation of the gate, not evidence about the data.
+
+### A `--commit` that would not have committed what was approved
+
+The most valuable review finding of the session. `--commit` took the identical path as `--dry-run`
+through `client.generateJSON`, and `gpt-5-mini` runs at **temperature 1** — so committing wrote a
+*fresh sample*, not the proposals a human had reviewed, and overwrote the dry-run artifact in the
+same run. The artifact on disk would have looked exactly like approval evidence for values nobody
+ever saw. Since the never-overwrite guard means a written value is never revisited, a bad draw would
+have been permanent.
+
+`--from-artifact` now replays a reviewed artifact with **no model call**, re-running every gate
+against the live PDF so a replay re-earns each accept rather than trusting the file, and writing to
+its own path so approval evidence survives the run that consumes it. Verified: 23/23 written values
+identical to the approved artifact, 0 tokens spent.
+
+### A subagent died mid-edit, again
+
+The agent implementing `--from-artifact` was killed by a session limit having written **only the flag
+parsing** — the replay path did not exist and the model call was not gated on it. Passing
+`--from-artifact --commit` would have been accepted, silently ignored, and re-sampled the model: a
+flag that actively lies is worse than no flag. It was made to fail closed immediately, then finished
+by hand. This is the second such death (see `CLAUDE.md`); the rule stands — **check what an
+interrupted agent actually wrote.**
+
+### Corrections to the record
+
+- **The upload prompts never requested provenance.** §34 and this session's early framing said the
+  processor asked for `page`/`source_excerpt` and discarded them on insert. Neither prompt asked for
+  either field. The CLI path (`generate-questions.mjs:234-238`) does; the upload path did not.
+- **An empty `CONTENTPROCESSOR_TOKEN` would not have opened the endpoint.** It was suggested during
+  the session that deploying without the real token might leave the function accepting unauthenticated
+  requests. `content-processor.ts:60-64` **fails closed** on `expected.length === 0`.
+- **The source-leak count is 8, not 5.** The 5 recorded in §33 were found with `stem ilike '%slide%'`,
+  which misses three: one "Exhibit 8" and two "the case"/"the case study". These are Harvard-style
+  case PDFs, so the leak vocabulary is wider than "slide". **Two of the eight are already approved.**
+  Zero of the 56 term rows leak, so the term path's missing prohibition had not yet bitten.
+
+### Deployment mechanics worth not rediscovering
+
+`npx neonctl deploy` needs `--env .env.local` (it does not read that file on its own) and
+`CONTENTPROCESSOR_TOKEN`, which is not in the repo — it is in Vercel, stored `--no-sensitive` on
+purpose so a human can read it back, unlike almost everything else there. Claude Code **cannot** copy
+it between files: the permission classifier blocks moving a secret from one file to another, which is
+the correct behaviour and means a human runs that one step.
+
+### Left open
+
+Nobody has opened the crossword in a browser. The pilot course still has 0 students and 0 roster
+rows, and the app is deny-by-default, so there is no way to log in without either polluting the
+research dataset with a test enrollment or standing up a Neon dev branch. Given A1, A3 and A5 all
+passed their static checks while broken, **the board is not "done" until someone solves an entry.**
+Connections remains at zero rows and is untouched by any of this.

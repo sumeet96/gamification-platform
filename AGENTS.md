@@ -12,10 +12,11 @@ named below and is read on demand — do not inline it here, and do not convert 
 A gamified adaptive-learning dashboard for a Design Science Research artifact. The dashboard is the
 spine; the quiz is one tile in it. `app/dashboard/page.tsx` renders one tile per entry in
 `GAME_REGISTRY` (`lib/games/registry.ts`), the single source of truth for what games exist and how
-each scores. Six tiles are enabled; **only four play** — Connections and crossword are clickable but
-every board table is empty, so both 409, and they need an authoring step the upload pipeline does not
-perform (`HANDOFF.md` §34). A "keep going → next round" loop drives persistence. **Per-question event
-logging is the research dataset** — that is the deliverable, not a side effect.
+each scores. Six tiles are enabled. **Connections still 409s** — every `connection_*` table is empty
+and it needs authored four-of-four groupings the upload pipeline cannot produce. **Crossword has one
+board** (17 entries, 17 Aug) but **has never been opened in a browser**; boards come from a separate
+authoring script, not from upload (`HANDOFF.md` §34–35). A "keep going → next round" loop drives
+persistence. **Per-question event logging is the research dataset** — the deliverable, not a byproduct.
 
 Pilot: Prof. Singh's Digital Transformation course (~20 sessions), 110 students (confirmed 11 Aug 2026), from
 mid-Sept 2026. Budget is ~400–450 hours over six months and near-zero cash. Resist scope creep.
