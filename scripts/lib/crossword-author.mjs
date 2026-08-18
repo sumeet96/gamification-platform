@@ -376,11 +376,25 @@ export async function mintClues({ entries, rowsById, rowFragsById, generateJSON,
  * the plain-data rows both callers need to persist -- NO SQL here; the CLI writes with
  * `sql.transaction([...])` over @neondatabase/serverless, the future compute function will write
  * with `pg`. Each caller owns its own upsert/insert statement shape.
+ *
+ * `scope` -- docs/architecture/pooled-crossword-boards.md work package 4/5, db/029 (already applied
+ * live: `crossword_boards.scope` + a CHECK pairing it with `source_id`). Defaults to `'source'`, the
+ * pre-existing per-deck board, whose id computation is UNCHANGED -- `computeBoardId(sourceId, ...)`,
+ * byte-identical to before this param existed (see this file's own test for the live board id this
+ * must keep reproducing, ee971e29014ffa5686c6c071938fbbc9). `scope === 'subject'` is the new pooled
+ * path: `sourceId` must be null (a pooled board has no single deck to point at -- db/029's pairing
+ * CHECK enforces this in the DB too) and the id is keyed off a `${subject}::pooled` scope key instead
+ * of a source id, so every subject-wide rebuild that resolves to the same item set converges on the
+ * same board id regardless of which upload triggered it.
  */
-export function boardRowsFor({ sourceId, subject, width, height, resolvedEntries }) {
-  const boardId = computeBoardId(sourceId, [...resolvedEntries.map((e) => e.contentItemId)].sort())
+export function boardRowsFor({ sourceId, subject, width, height, resolvedEntries, scope = 'source' }) {
+  if (scope === 'subject' && sourceId != null) {
+    throw new Error(`boardRowsFor: scope 'subject' requires sourceId to be null, got "${sourceId}".`)
+  }
+  const scopeKey = scope === 'subject' ? `${subject}::pooled` : sourceId
+  const boardId = computeBoardId(scopeKey, [...resolvedEntries.map((e) => e.contentItemId)].sort())
   return {
-    board: { id: boardId, subject, sourceId, width, height },
+    board: { id: boardId, subject, sourceId, width, height, scope },
     entries: resolvedEntries.map((e) => ({
       contentItemId: e.contentItemId, fragment: e.fragment, x: e.x, y: e.y,
       direction: e.direction, ordinal: e.ordinal, clue: e.clue,

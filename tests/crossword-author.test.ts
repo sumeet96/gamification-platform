@@ -9,7 +9,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { autoResolveCollisions, mintClues } from '../scripts/lib/crossword-author.mjs'
+import { autoResolveCollisions, mintClues, boardRowsFor } from '../scripts/lib/crossword-author.mjs'
 
 function makePlan(collisions: any[], assignedTermIds: string[] = []) {
   return {
@@ -132,4 +132,76 @@ test('mintClues mints through the injected generateJSON when the item has a usab
   assert.equal(entries[0].clueReason, null)
   assert.equal(tokensIn, 10)
   assert.equal(tokensOut, 5)
+})
+
+// boardRowsFor -- docs/architecture/pooled-crossword-boards.md work package 4/5. The 17-entry
+// board id below (ee971e29014ffa5686c6c071938fbbc9) is the LIVE board id for src_68e293780ea1874e
+// as of 18 Aug 2026 (spike-data/crossword-board-src_68e293780ea1874e.json) -- this test is the
+// "existing source-scoped board ids must not change" guard the spec demands.
+const LIVE_SOURCE_ID = 'src_68e293780ea1874e'
+const LIVE_SUBJECT = 'DT-2026'
+const LIVE_CONTENT_ITEM_IDS = [
+  'itm_d7423a349841f0e9', 'itm_e24345294a2704f4', 'itm_af0ee3e1035aa0bb', 'itm_75937f865f88a17f',
+  'itm_cefc64dd6357f02a', 'itm_90eeb8423f820d6b', 'itm_3f8c3eada671d46c', 'itm_d19844ed24e97cae',
+  'itm_b35fc805b0524333', 'itm_b91434fa728371d0', 'itm_bb9dc8e2e3d9e2fd', 'itm_773178c42b4a9153',
+  'itm_c0b76922d3d0dd0e', 'itm_9353efee3cec04f9', 'itm_367abded08411ef5', 'itm_dafd3717eb95fa9f',
+  'itm_323b2d3d5236a97e',
+]
+const LIVE_BOARD_ID = 'ee971e29014ffa5686c6c071938fbbc9'
+
+function makeResolvedEntries(contentItemIds: string[]) {
+  return contentItemIds.map((contentItemId, i) => ({
+    contentItemId, term: `Term ${i}`, fragment: `FRAG${i}`, x: i, y: 0, direction: 'H', ordinal: i, clue: `Clue ${i}`,
+  }))
+}
+
+test('boardRowsFor default scope ("source") reproduces the live board id byte-for-byte', () => {
+  const { board } = boardRowsFor({
+    sourceId: LIVE_SOURCE_ID, subject: LIVE_SUBJECT, width: 14, height: 21,
+    resolvedEntries: makeResolvedEntries(LIVE_CONTENT_ITEM_IDS),
+  })
+  assert.equal(board.id, LIVE_BOARD_ID, 'source-scoped board ids must not move -- students/events may already reference this id')
+  assert.equal(board.sourceId, LIVE_SOURCE_ID)
+  assert.equal(board.scope, 'source')
+})
+
+test('boardRowsFor scope "source" explicit is identical to the default', () => {
+  const args = {
+    sourceId: LIVE_SOURCE_ID, subject: LIVE_SUBJECT, width: 14, height: 21,
+    resolvedEntries: makeResolvedEntries(LIVE_CONTENT_ITEM_IDS),
+  }
+  const withDefault = boardRowsFor(args)
+  const withExplicit = boardRowsFor({ ...args, scope: 'source' })
+  assert.deepEqual(withDefault, withExplicit)
+})
+
+test('boardRowsFor scope "subject" keys the id off `${subject}::pooled`, not a source id, with sourceId null', () => {
+  const entries = makeResolvedEntries(['itm_a', 'itm_b', 'itm_c'])
+  const { board } = boardRowsFor({
+    sourceId: null, subject: 'DT-2026', width: 10, height: 10, resolvedEntries: entries, scope: 'subject',
+  })
+  assert.equal(board.sourceId, null)
+  assert.equal(board.scope, 'subject')
+  assert.notEqual(board.id, LIVE_BOARD_ID)
+})
+
+test('boardRowsFor scope "subject" is idempotent for the same subject and item set regardless of triggering source', () => {
+  const entries = makeResolvedEntries(['itm_a', 'itm_b', 'itm_c'])
+  const first = boardRowsFor({ sourceId: null, subject: 'DT-2026', width: 10, height: 10, resolvedEntries: entries, scope: 'subject' })
+  const second = boardRowsFor({ sourceId: null, subject: 'DT-2026', width: 10, height: 10, resolvedEntries: entries, scope: 'subject' })
+  assert.equal(first.board.id, second.board.id, 'same subject + same resolved item set must converge on the same pooled board id')
+})
+
+test('boardRowsFor scope "subject" produces a DIFFERENT id than scope "source" for the identical item set', () => {
+  const entries = makeResolvedEntries(['itm_a', 'itm_b', 'itm_c'])
+  const sourceScoped = boardRowsFor({ sourceId: 'src_x', subject: 'DT-2026', width: 10, height: 10, resolvedEntries: entries, scope: 'source' })
+  const subjectScoped = boardRowsFor({ sourceId: null, subject: 'DT-2026', width: 10, height: 10, resolvedEntries: entries, scope: 'subject' })
+  assert.notEqual(sourceScoped.board.id, subjectScoped.board.id)
+})
+
+test('boardRowsFor throws if scope "subject" is given a non-null sourceId', () => {
+  const entries = makeResolvedEntries(['itm_a'])
+  assert.throws(() => boardRowsFor({
+    sourceId: 'src_x', subject: 'DT-2026', width: 10, height: 10, resolvedEntries: entries, scope: 'subject',
+  }), /scope 'subject' requires sourceId to be null/)
 })

@@ -18,6 +18,8 @@ import {
   MAX_PER_SOURCE,
   MAX_REPEATS_PER_BOARD,
   MIN_DISTINCT_SOURCES,
+  shouldRetainLiveBoards,
+  RETENTION_FLOOR,
 } from '../scripts/lib/crossword-pool.mjs'
 
 type Candidate = { contentItemId: string; term: string; sourceId: string }
@@ -153,4 +155,40 @@ test('a single-source pool refuses cleanly rather than throwing', () => {
   assert.deepEqual(boards, [])
   assert.equal(refusals.length, 1)
   assert.equal(refusals[0].reason, 'insufficient-distinct-sources')
+})
+
+// shouldRetainLiveBoards / RETENTION_FLOOR -- docs/architecture/pooled-crossword-boards.md work
+// package 5's downgrade-guard fix (FIX 1). Pure, DB-free, so exercised directly here rather than only
+// indirectly through content-processor.ts's buildCrosswordStage.
+
+test('shouldRetainLiveBoards: nothing live yet -> never retains, regardless of incoming total', () => {
+  assert.equal(shouldRetainLiveBoards(0, 0), false)
+  assert.equal(shouldRetainLiveBoards(19, 0), false)
+})
+
+test('shouldRetainLiveBoards: incoming total materially below the floor -> retain', () => {
+  // Spec's own example: two live 20-entry boards (40 total) drop to 7/6/6 = 19 kept under a Gemini
+  // 429 burst. 19 is well under 80% of 40 (32), so the live boards must be kept.
+  assert.equal(shouldRetainLiveBoards(19, 40), true)
+})
+
+test('shouldRetainLiveBoards: incoming total at or above the floor -> do not retain', () => {
+  assert.equal(shouldRetainLiveBoards(32, 40), false) // exactly RETENTION_FLOOR * liveTotal
+  assert.equal(shouldRetainLiveBoards(40, 40), false) // unchanged
+  assert.equal(shouldRetainLiveBoards(60, 40), false) // 2 boards legitimately growing to 3
+})
+
+test('shouldRetainLiveBoards: board-count-agnostic -- 2 live boards growing to 3 is not a downgrade', () => {
+  // 2 live boards x 20 entries = 40 live total. 3 new boards averaging 18 kept entries each = 54,
+  // comfortably above the floor even though the board COUNT changed.
+  assert.equal(shouldRetainLiveBoards(54, 40), false)
+})
+
+test('shouldRetainLiveBoards: a custom floor overrides RETENTION_FLOOR', () => {
+  assert.equal(shouldRetainLiveBoards(20, 40, 0.5), false) // exactly at a 50% floor
+  assert.equal(shouldRetainLiveBoards(19, 40, 0.5), true)
+})
+
+test('RETENTION_FLOOR is the documented 80%', () => {
+  assert.equal(RETENTION_FLOOR, 0.8)
 })

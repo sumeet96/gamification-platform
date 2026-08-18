@@ -6,7 +6,7 @@ import { GoogleAIFileManager } from '@google/generative-ai/server'
 import { writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { randomBytes } from 'crypto'
+import { randomBytes, createHash } from 'crypto'
 // esbuild bundles this function from its entry file, following relative imports anywhere on
 // disk and inlining them into the uploaded bundle (docs/deployment -- Neon Functions bundling
 // notes) -- so importing a plain .mjs module from outside neon-functions/ works at deploy time
@@ -20,6 +20,9 @@ import { validateQuestions } from '../scripts/lib/questions-validate.mjs'
 import {
   buildPlacementPlan, autoResolveCollisions, assignOrdinals, mintClues, boardRowsFor,
 } from '../scripts/lib/crossword-author.mjs'
+// Pooled (subject-wide) board composition -- docs/architecture/pooled-crossword-boards.md work
+// package 5. Pure/no-DB module, already built and unit-tested (tests/crossword-pool.test.ts).
+import { partitionIntoBoards, shouldRetainLiveBoards, RETENTION_FLOOR } from '../scripts/lib/crossword-pool.mjs'
 import {
   buildProposalPrompt, PROPOSAL_SCHEMA, validateProposedGroup, computeDraftGroupId,
 } from '../scripts/lib/connections-propose.mjs'
@@ -572,8 +575,14 @@ export async function buildBoards(
   const connectionsAttempted = stage === 'connections' || stage === 'both'
   const crosswordCommitted = results.crossword?.ok === true
   const connectionsOk = results.connections?.ok === true
+  // FIX 3: a crossword stage reporting 'pending-pool' (not enough distinct decks yet -- see the
+  // 'pending-pool' branch above) refused cleanly; it did not fail, and it must not be treated as an
+  // attempted-and-failed crossword stage for this derivation. Folded into the same branch as
+  // `!crosswordAttempted` below so a pending pool never forces 'partial'/'failed' on its own -- the
+  // aggregate falls back to whatever Connections did, exactly as if crossword had not run at all.
+  const crosswordPendingPool = results.crossword?.report?.status === 'pending-pool'
   const gamesStatus: 'ready' | 'partial' | 'failed' =
-    !crosswordAttempted
+    !crosswordAttempted || crosswordPendingPool
       ? (connectionsOk ? 'partial' : 'failed')
       : crosswordCommitted && (!connectionsAttempted || connectionsOk)
         ? 'ready'
@@ -648,192 +657,384 @@ async function leaseStillHeld(dbClient: import('pg').PoolClient, sourceId: strin
   return (rowCount ?? 0) > 0
 }
 
+// Deterministic per-subject seed for partitionIntoBoards -- docs/architecture/pooled-crossword-
+// boards.md work package 5's "seed must be stable across runs" requirement. sha256 rather than a
+// cheap string hash for the same reason computeBoardId (crossword-plan.mjs) uses it: no accidental
+// collision analysis needed, and it is already the project's convention for "turn a string into a
+// number deterministically". Takes the first 8 hex chars (32 bits) -- partitionIntoBoards' seededRng
+// only ever does `s * 1103515245 + 12345` on it, so more bits would buy nothing.
+function seedFromSubject(subject: string): number {
+  return parseInt(createHash('sha256').update(subject).digest('hex').slice(0, 8), 16)
+}
+
+/**
+ * Pooled crossword boards -- docs/architecture/pooled-crossword-boards.md, work package 5. The
+ * trigger stays per-upload (POST /process fires once per source), but the WORK is subject-wide:
+ * candidates are drawn from every approved, page-bearing term_definition row in the triggering
+ * source's subject, partitioned into as many boards as scripts/lib/crossword-pool.mjs's caps allow,
+ * and each board runs through the SAME placement/collision/clue pipeline buildCrosswordStage always
+ * used -- unchanged, just run once per composed board instead of once for the whole function. This
+ * mirrors how buildConnectionsStage already proposes from the whole subject rather than one source,
+ * and is idempotent the same way: an unchanged candidate pool + the same seed always composes the
+ * same boards, which hash to the same ids, so a re-run of an unchanged subject reports 'unchanged'
+ * for every board rather than reshuffling anything.
+ */
 async function buildCrosswordStage(sourceId: string, leaseId: string | null, opts: { dryRun?: boolean } = {}): Promise<StageReport> {
   const dryRun = opts.dryRun ?? false
 
-  // Mirrors scripts/author-crossword-boards.mjs:108-113's live query exactly.
+  // 1. Resolve the subject the triggering source belongs to.
+  const { rows: sourceRows } = await pool.query(`select subject from sources where id = $1`, [sourceId])
+  if (sourceRows.length === 0) {
+    return { ok: false, report: { status: 'failed', reason: `source ${sourceId} not found` } }
+  }
+  const subject: string = sourceRows[0].subject
+
+  // 2. Candidates are SUBJECT-WIDE, not source-scoped, and narrowed to APPROVED items --
+  // DECISIONS.md "Pooled boards are authored from APPROVED items only, 18 Aug 2026", which departs
+  // from the source-scoped stage above (retired_at is null only, gated at serve time instead) on
+  // purpose: a pooled board's blast radius on one bad item is the whole board, not one deck's worth.
+  // `page is not null` is also required here, up front, rather than left to mintClues' provenance
+  // precheck -- a candidate this query admits should never need that precheck to fire.
   const { rows } = await pool.query(
-    `select id, term, clue, page, subject
+    `select id, term, clue, page, subject, source_id
        from content_items
-      where kind = 'term_definition' and retired_at is null and source_id = $1
+      where kind = 'term_definition' and subject = $1 and retired_at is null
+        and reviewed_at is not null and page is not null
       order by id`,
-    [sourceId]
+    [subject]
   )
   if (rows.length === 0) {
-    return { ok: false, report: { status: 'failed', reason: 'no live term_definition rows for this source' } }
-  }
-  const subject = rows[0].subject
-  for (const r of rows) {
-    if (r.subject !== subject) {
-      return { ok: false, report: { status: 'failed', reason: `content_items rows for source ${sourceId} span more than one subject` } }
+    // Same bucket as the FIX 3 refusal below, and reached EARLIER in a course's life than that one
+    // is: on the very first upload, content generation has produced terms but the instructor has not
+    // approved any yet, so an approval-gated query legitimately returns nothing. Calling that
+    // 'failed' would show a broken-looking crossword on day one of the pilot for a pipeline behaving
+    // exactly as designed. The distinction that matters to the instructor is "nothing to build from
+    // YET" versus "something went wrong", and this is the former.
+    return {
+      ok: false,
+      report: {
+        status: 'pending-pool',
+        reason: `no approved, page-bearing term_definition rows for subject "${subject}" yet -- approve some terms, and check they carry a page (scripts/backfill-provenance.mjs)`,
+      },
     }
   }
   const rowsById = new Map<string, any>(rows.map((r: any) => [r.id, r]))
 
-  // Typed `any` here: buildPlacementPlan's JSDoc return shape (crossword-author.mjs) types
-  // resolvedEntries/collisions/excluded as `object[]`, which is accurate for the pure module's own
-  // callers but too loose for property access on the decorated entries this function reads below --
-  // same cast-for-property-access posture content-processor.ts already takes on generated
-  // questions/terms/concepts throughout this file.
-  let plan: any
-  try {
-    plan = buildPlacementPlan({ rows, log: dryRun ? console.log : () => {} })
-  } catch (err) {
-    return { ok: false, report: { status: 'failed', reason: `buildPlacementPlan: ${(err as Error).message}` } }
+  // 3. Composition -- pure, deterministic (see seedFromSubject above). Zero boards is an EXPECTED
+  // outcome early in a course (crossword-pool.mjs's own header: "refuse, never throw"), not a crash.
+  const candidates = rows.map((r: any) => ({ contentItemId: r.id, term: r.term, sourceId: r.source_id }))
+  const seed = seedFromSubject(subject)
+  const { boards: composedBoards, refusals } = partitionIntoBoards(candidates, { seed })
+
+  if (composedBoards.length === 0) {
+    const reason = refusals[0]?.message ?? 'partitionIntoBoards composed zero boards'
+    // FIX 3: a named refusal here (typically 'insufficient-distinct-sources', MIN_DISTINCT_SOURCES =
+    // 4 in crossword-pool.mjs) is the EXPECTED state for the first weeks of the pilot -- the pool
+    // starts at one deck and grows weekly, so "not deep enough yet" is normal, not a crash. Reporting
+    // 'failed' here made every early upload look broken (games_status could never be 'ready', and the
+    // instructor saw consecutive failed-looking runs with no way to tell "wait for more content" from
+    // a real error). 'pending-pool' keeps `reason` as the refusal's human-readable message ("needs 4
+    // decks, has 2") and is read by the aggregate status logic below, which must not let a pending
+    // pool force 'partial'/'failed' on its own.
+    return { ok: false, report: { status: 'pending-pool', reason, refusals } }
   }
 
-  // Headless -- there is no human to hand an unresolved collision to, so this ALWAYS auto-resolves
-  // (unlike the CLI, where --auto-resolve is opt-in and default off). See DECISIONS.md 17 Aug 2026.
-  autoResolveCollisions(plan, { log: () => {} })
-  assignOrdinals(plan.resolvedEntries)
+  // 5. Run the existing per-board pipeline, unchanged, once per composed board. A board that fails
+  // its own placement or clue-mint gate is skipped and recorded -- it must never abort the others.
+  const skipped: { boardIndex: number; reason: string; [k: string]: unknown }[] = []
+  const prepared: {
+    board: any; entries: any[]; composedCandidateIds: string[];
+    meta: {
+      totalResolved: number; kept: number; excludedByReason: Record<string, number>; zeroCrossingCount: number;
+      width: number; height: number; mintSkipped?: boolean;
+    };
+  }[] = []
+  const dryRunPerBoard: { boardIndex: number; sizeComposed: number; resolvedEntries: number; collisions: number; excluded: number }[] = []
 
-  const totalResolved = plan.resolvedEntries.length
+  const client = dryRun ? null : createClient('gemini', { model: process.env.GEMINI_MODEL })
+
+  for (let i = 0; i < composedBoards.length; i++) {
+    const composed = composedBoards[i]
+    const composedCandidateIds = composed.map((c: any) => c.contentItemId)
+    const boardRowsInput = composed.map((c: any) => rowsById.get(c.contentItemId))
+
+    // FIX 2: idempotency check BEFORE minting. mintClues is one sequential Gemini call per entry (up
+    // to BOARD_SIZE calls per board), and POST /boards is self-triggered after EVERY upload, so a
+    // no-op re-run (subject pool unchanged since the last successful build) used to pay the full mint
+    // bill before the 'unchanged' fast path (further down, at commit time) ever got a chance to fire
+    // -- eight sources rebuilt in one burst on 18 Aug is ~320 wasted model calls at ~9 boards x 20
+    // sessions. boardId is item-set-derived, not layout-derived (boardRowsFor/computeBoardId), so the
+    // id a previous run WOULD have produced if every entry in this composed board survived
+    // clue-minting can be computed straight from the composed candidate set, with no plan and no mint.
+    // If a live row already exists at that id, this composed board is byte-identical to one already
+    // committed, and minting it again would just reproduce the same clues at Gemini's expense.
+    // Honesty check: this only short-circuits the ZERO-ATTRITION case. A board whose previous commit
+    // lost entries to mint failures committed under the KEPT set's id, not the full composed set's --
+    // a different id -- so it will not match here and will still mint below, same as before this fix.
+    // That is fine: the zero-attrition case is the repeated no-op re-trigger this fix targets, not the
+    // rarer partial-attrition one.
+    if (!dryRun) {
+      const { board: prospective } = boardRowsFor({
+        sourceId: null, subject, scope: 'subject', width: 0, height: 0, resolvedEntries: composed,
+      })
+      const { rows: liveMatch } = await pool.query(
+        `select cb.width, cb.height, count(ce.*)::int as entry_count
+           from crossword_boards cb
+           join crossword_entries ce on ce.board_id = cb.id
+          where cb.id = $1 and cb.retired_at is null
+          group by cb.id`,
+        [prospective.id]
+      )
+      if (liveMatch.length > 0) {
+        prepared.push({
+          board: { ...prospective, width: liveMatch[0].width, height: liveMatch[0].height },
+          entries: [], // unused -- the commit loop's exact-id-match branch never inserts
+          composedCandidateIds,
+          meta: {
+            totalResolved: composed.length, kept: liveMatch[0].entry_count, excludedByReason: {},
+            zeroCrossingCount: 0, width: liveMatch[0].width, height: liveMatch[0].height, mintSkipped: true,
+          },
+        })
+        continue
+      }
+    }
+
+    // Typed `any` -- same posture as this file's other cast-for-property-access on generated
+    // questions/terms/concepts (see the source-scoped stage this replaces for the fuller rationale).
+    let plan: any
+    try {
+      plan = buildPlacementPlan({ rows: boardRowsInput, log: () => {} })
+    } catch (err) {
+      skipped.push({ boardIndex: i, reason: `buildPlacementPlan: ${(err as Error).message}` })
+      continue
+    }
+
+    // Headless -- there is no human to hand an unresolved collision to, so this ALWAYS auto-resolves
+    // (unlike the CLI, where --auto-resolve is opt-in and default off). See DECISIONS.md 17 Aug 2026.
+    autoResolveCollisions(plan, { log: () => {} })
+    assignOrdinals(plan.resolvedEntries)
+
+    if (dryRun) {
+      // Dry mode stops here, deliberately, for every board -- before mintClues (a model call) and
+      // before any write, exactly as the source-scoped stage always stopped. spike-data/dry-run-
+      // boards.mjs depends on this staying true.
+      dryRunPerBoard.push({
+        boardIndex: i, sizeComposed: composed.length,
+        resolvedEntries: plan.resolvedEntries.length, collisions: plan.collisions.length, excluded: plan.excluded.length,
+      })
+      continue
+    }
+
+    await mintClues({
+      entries: plan.resolvedEntries,
+      rowsById,
+      rowFragsById: plan.rowFragsById,
+      generateJSON: (args: any) => client!.generateJSON(args),
+      reviewedEntryByItemId: new Map(),
+      log: () => {},
+    })
+
+    // Relaxed headless commit gate: a not-ok entry is dropped to `excluded` (reason
+    // 'clue-mint-failed') and the remainder commits if at least 6 entries survive -- same threshold
+    // and same reasoning as the source-scoped stage, just per composed board now.
+    const kept: typeof plan.resolvedEntries = []
+    for (const e of plan.resolvedEntries) {
+      if (e.clueStatus === 'ok') {
+        kept.push(e)
+      } else {
+        plan.excluded.push({
+          contentItemId: e.contentItemId, term: e.term, fragment: e.fragment, x: e.x, y: e.y, direction: e.direction,
+          reason: 'clue-mint-failed',
+          detail: `clueStatus was "${e.clueStatus}" (${e.clueReason}) -- headless run, no human to fix it, so dropped rather than blocking the whole board.`,
+        })
+      }
+    }
+
+    const excludedByReason: Record<string, number> = {}
+    for (const ex of plan.excluded) excludedByReason[ex.reason] = (excludedByReason[ex.reason] ?? 0) + 1
+
+    if (kept.length < 6) {
+      skipped.push({
+        boardIndex: i, reason: `only ${kept.length} entr(y/ies) survived clue-minting, need >= 6`,
+        totalResolved: plan.resolvedEntries.length, kept: kept.length, excludedByReason,
+      })
+      continue
+    }
+
+    const zeroCrossingCount = countZeroCrossingEntries(kept)
+    const { board, entries: boardEntries } = boardRowsFor({
+      sourceId: null, subject, scope: 'subject', width: plan.width, height: plan.height, resolvedEntries: kept,
+    })
+    prepared.push({
+      board, entries: boardEntries, composedCandidateIds,
+      meta: { totalResolved: plan.resolvedEntries.length, kept: kept.length, excludedByReason, zeroCrossingCount, width: plan.width, height: plan.height },
+    })
+  }
 
   if (dryRun) {
-    // Dry mode stops here, deliberately -- it exists to prove the read/pure-compute path (DB query,
-    // buildPlacementPlan, autoResolveCollisions, assignOrdinals) and the module graph resolve and
-    // bundle, WITHOUT spending a model call or touching the database. mintClues and the commit below
-    // are the only steps this skips.
     return {
-      ok: totalResolved >= 6,
-      report: { status: 'dry-run', subject, resolvedEntries: totalResolved, collisions: plan.collisions.length, excluded: plan.excluded.length },
+      ok: dryRunPerBoard.some((b) => b.resolvedEntries >= 6),
+      report: { status: 'dry-run', subject, boardCount: composedBoards.length, perBoard: dryRunPerBoard, skipped, refusals },
     }
   }
 
-  const client = createClient('gemini', { model: process.env.GEMINI_MODEL })
-  await mintClues({
-    entries: plan.resolvedEntries,
-    rowsById,
-    rowFragsById: plan.rowFragsById,
-    generateJSON: (args: any) => client.generateJSON(args),
-    reviewedEntryByItemId: new Map(),
-    log: () => {},
-  })
-
-  // Relaxed headless commit gate: the CLI refuses the WHOLE run over one bad clue because a human is
-  // about to fix it; headless there is nobody, so a not-ok entry is dropped to `excluded` instead
-  // (reason 'clue-mint-failed') and the remainder commits if at least 6 entries survive.
-  const kept: typeof plan.resolvedEntries = []
-  for (const e of plan.resolvedEntries) {
-    if (e.clueStatus === 'ok') {
-      kept.push(e)
-    } else {
-      plan.excluded.push({
-        contentItemId: e.contentItemId, term: e.term, fragment: e.fragment, x: e.x, y: e.y, direction: e.direction,
-        reason: 'clue-mint-failed',
-        detail: `clueStatus was "${e.clueStatus}" (${e.clueReason}) -- headless run, no human to fix it, so dropped rather than blocking the whole board.`,
-      })
-    }
-  }
-
-  const excludedByReason: Record<string, number> = {}
-  for (const ex of plan.excluded) excludedByReason[ex.reason] = (excludedByReason[ex.reason] ?? 0) + 1
-
-  if (kept.length < 6) {
+  if (prepared.length === 0) {
     return {
       ok: false,
       report: {
-        status: 'failed', reason: `only ${kept.length} entr(y/ies) survived clue-minting, need >= 6`,
-        totalResolved, kept: kept.length, excludedByReason,
+        status: 'failed', reason: 'every composed board failed its placement/clue-mint gate',
+        subject, boardCount: composedBoards.length, skipped, refusals,
       },
     }
   }
 
-  const zeroCrossingCount = countZeroCrossingEntries(kept)
-  const { board, entries: boardEntries } = boardRowsFor({
-    sourceId, subject, width: plan.width, height: plan.height, resolvedEntries: kept,
-  })
-  const boardId: string = board.id
+  // 6. Commit -- one transaction, the same lease re-check as before, right after BEGIN (leaseStillHeld's
+  // own doc comment above explains why this must be re-checked immediately before writing).
+  let perBoardCommit: any[] = []
+  let retiredSubjectBoardIds: string[] = []
+  let retiredSourceScopedBoardIds: string[] = []
+  const liveIds = new Set<string>()
 
   const dbClient = await pool.connect()
   try {
     await dbClient.query('BEGIN')
-    // HIGH 2: re-check the lease immediately -- see leaseStillHeld's doc comment above.
     if (!(await leaseStillHeld(dbClient, sourceId, leaseId))) {
       await dbClient.query('ROLLBACK')
       return { ok: false, report: { status: 'failed', reason: 'lease superseded before commit -- a newer worker claimed this source' } }
     }
-    // Never update an existing board in place (boardId is item-set-derived, not layout-derived --
-    // see the plan's "Board rewrites must not rebind positions in place"). If this exact item set
-    // already has a row, leave its positions alone rather than risk rebinding cells that events may
-    // already reference.
-    const existing = await dbClient.query(`select id, retired_at from crossword_boards where id = $1`, [boardId])
-    if (existing.rows.length > 0 && existing.rows[0].retired_at === null) {
-      await dbClient.query('COMMIT')
-      return {
-        ok: true,
-        report: {
-          status: 'unchanged', boardId, totalResolved, kept: kept.length, excludedByReason, zeroCrossingCount,
-          width: plan.width, height: plan.height,
-        },
-      }
-    }
-    if (existing.rows.length > 0 && existing.rows[0].retired_at !== null) {
-      // MED (:673-682): the same item set recomputed to a board that is retired, not live. Treating
-      // that as 'unchanged' (the old behaviour) reported ok:true / games_status='ready' while
-      // nothing was written and a WRONG board stayed live for students. Un-retire this row instead,
-      // and retire whatever else is currently live for the source (mirrors the "item set changed"
-      // branch below, minus the insert since the row already exists).
-      await dbClient.query(
-        `update crossword_boards set retired_at = now(), retired_reason = 'superseded'
-          where source_id = $1 and retired_at is null and id <> $2`,
-        [sourceId, boardId]
-      )
-      await dbClient.query(
-        `update crossword_boards set retired_at = null, retired_reason = null where id = $1`,
-        [boardId]
-      )
-      await dbClient.query('COMMIT')
-      return {
-        ok: true,
-        report: {
-          status: 'restored', boardId, totalResolved, kept: kept.length, excludedByReason, zeroCrossingCount,
-          width: plan.width, height: plan.height,
-        },
-      }
-    }
-    // LOW (:633-644): a transient mint failure can produce fewer entries than a previous successful
-    // run (e.g. one 429 -> 9 entries instead of 10), which lands on a DIFFERENT boardId (item set
-    // changed) rather than the 'unchanged'/'restored' branches above. Before retiring whatever is
-    // currently live, check whether it already has materially more entries than this run kept -- if
-    // so, keep it rather than downgrade the board students already see.
-    const liveExisting = await dbClient.query(
-      `select cb.id, count(ce.*)::int as entry_count
+
+    // Currently-live pooled boards for this subject, with their entry item-id sets -- used both by
+    // the per-board downgrade guard below and, after the loop, to know which siblings the newly
+    // composed set supersedes.
+    const { rows: liveSubjectBoards } = await dbClient.query(
+      `select cb.id, array_agg(ce.content_item_id) as item_ids, count(ce.*)::int as entry_count
          from crossword_boards cb
-         left join crossword_entries ce on ce.board_id = cb.id
-        where cb.source_id = $1 and cb.retired_at is null
+         join crossword_entries ce on ce.board_id = cb.id
+        where cb.subject = $1 and cb.scope = 'subject' and cb.retired_at is null
         group by cb.id`,
-      [sourceId]
+      [subject]
     )
-    if (liveExisting.rows.length > 0 && liveExisting.rows[0].entry_count > kept.length) {
+
+    // FIX 1: absolute retention floor, alongside the per-board containment/downgrade guard below.
+    // That guard only fires when a newly composed board's full candidate set is a SUPERSET of a live
+    // board's exact entries -- true only when the candidate pool is unchanged. On a real upload the
+    // pool grows and partitionIntoBoards reshuffles which decks land on which board, so containment
+    // is false for essentially every live board even when nothing is wrong: the per-board guard is
+    // dead exactly when it is needed (e.g. two live 20-entry boards; an upload adds terms; a Gemini
+    // 429 burst during minting leaves the new boards at 7/6/6 kept entries -- each clears the >= 6
+    // floor and would otherwise retire two rich boards for three threadbare ones). This is a coarser,
+    // subject-wide circuit breaker: compare TOTAL kept entries this run is prepared to commit against
+    // TOTAL entries currently live for the subject, deliberately board-count-agnostic (2 boards
+    // legitimately becoming 3 must not trip this). shouldRetainLiveBoards/RETENTION_FLOOR are pure
+    // and unit-tested directly in tests/crossword-pool.test.ts.
+    const incomingTotal = prepared.reduce((sum, p) => sum + p.meta.kept, 0)
+    const liveTotal = liveSubjectBoards.reduce((sum: number, l: any) => sum + l.entry_count, 0)
+    if (shouldRetainLiveBoards(incomingTotal, liveTotal)) {
       await dbClient.query('ROLLBACK')
       return {
         ok: true,
         report: {
-          status: 'kept-existing-better',
-          existingBoardId: liveExisting.rows[0].id, existingEntryCount: liveExisting.rows[0].entry_count,
-          attemptedBoardId: boardId, attemptedEntryCount: kept.length, totalResolved, excludedByReason,
+          status: 'retained-existing-boards',
+          subject,
+          reason: `this run's composed boards would total ${incomingTotal} entries across ` +
+            `${prepared.length} board(s), versus ${liveTotal} currently live across ` +
+            `${liveSubjectBoards.length} board(s) -- below the ${Math.round(RETENTION_FLOOR * 100)}% ` +
+            `retention floor, so the live boards were kept unchanged instead of being retired.`,
+          incomingTotal, liveTotal, retentionFloor: RETENTION_FLOOR,
+          boardsComposed: composedBoards.length, boardsSkipped: skipped, refusals,
         },
       }
     }
-    // Item set changed -> boardId changed -> retire whichever board was previously live for this
-    // source (never the same row we're about to insert, since we just proved it doesn't exist yet).
-    await dbClient.query(
-      `update crossword_boards set retired_at = now(), retired_reason = 'superseded'
-        where source_id = $1 and retired_at is null`,
-      [sourceId]
-    )
-    await dbClient.query(
-      `insert into crossword_boards (id, subject, source_id, width, height) values ($1, $2, $3, $4, $5)`,
-      [board.id, board.subject, board.sourceId, board.width, board.height]
-    )
-    for (const e of boardEntries) {
-      await dbClient.query(
-        `insert into crossword_entries (board_id, content_item_id, fragment, x, y, direction, ordinal, clue)
-         values ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [boardId, e.contentItemId, e.fragment, e.x, e.y, e.direction, e.ordinal, e.clue]
+
+    for (let i = 0; i < prepared.length; i++) {
+      const { board, entries: boardEntries, composedCandidateIds, meta } = prepared[i]
+      const boardId: string = board.id
+
+      // Never update an existing board in place (boardId is item-set-derived, not layout-derived --
+      // see the plan's "Board rewrites must not rebind positions in place"). Same as the source-
+      // scoped stage: an exact item-set match leaves positions alone.
+      const existing = await dbClient.query(`select id, retired_at from crossword_boards where id = $1`, [boardId])
+      if (existing.rows.length > 0 && existing.rows[0].retired_at === null) {
+        liveIds.add(boardId)
+        perBoardCommit.push({ boardIndex: i, boardId, status: 'unchanged', ...meta })
+        continue
+      }
+      if (existing.rows.length > 0 && existing.rows[0].retired_at !== null) {
+        // Same item set recomputed to a board that is retired, not live -- un-retire it rather than
+        // report 'unchanged' while nothing is actually live (the MED fix the source-scoped stage
+        // already carries).
+        await dbClient.query(`update crossword_boards set retired_at = null, retired_reason = null where id = $1`, [boardId])
+        liveIds.add(boardId)
+        perBoardCommit.push({ boardIndex: i, boardId, status: 'restored', ...meta })
+        continue
+      }
+
+      // Downgrade guard, adapted from the source-scoped stage's "a transient mint failure can produce
+      // fewer entries than a previous run" protection. There is no persisted per-board "slot" id to
+      // compare against directly (a subject can carry many live boards, unlike one source/one board),
+      // so this matches by CONTENT instead: composition is deterministic for an unchanged candidate
+      // pool, so composed board i's full candidate id set is stable across runs -- only clue-mint
+      // attrition varies which subset survives to `kept`. A currently-live board whose entire entry
+      // set is contained in this board's full composed candidate set is, with high confidence, the
+      // same board from an earlier, higher-yield run (the 20%-repeat cap bounds how much two DIFFERENT
+      // composed boards can overlap, so a false match here is unlikely, not impossible). If that
+      // earlier run kept more entries, keep it live rather than replace it with a thinner board.
+      const fullSet = new Set(composedCandidateIds)
+      const downgrade = liveSubjectBoards.find((l: any) =>
+        l.item_ids.every((id: string) => fullSet.has(id)) && l.entry_count > meta.kept
       )
+      if (downgrade) {
+        liveIds.add(downgrade.id)
+        perBoardCommit.push({
+          boardIndex: i, status: 'kept-existing-better',
+          existingBoardId: downgrade.id, existingEntryCount: downgrade.entry_count,
+          attemptedBoardId: boardId, attemptedEntryCount: meta.kept, ...meta,
+        })
+        continue
+      }
+
+      await dbClient.query(
+        `insert into crossword_boards (id, subject, source_id, width, height, scope) values ($1, $2, $3, $4, $5, $6)`,
+        [board.id, board.subject, board.sourceId, board.width, board.height, board.scope]
+      )
+      for (const e of boardEntries) {
+        await dbClient.query(
+          `insert into crossword_entries (board_id, content_item_id, fragment, x, y, direction, ordinal, clue)
+           values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [boardId, e.contentItemId, e.fragment, e.x, e.y, e.direction, e.ordinal, e.clue]
+        )
+      }
+      liveIds.add(boardId)
+      perBoardCommit.push({ boardIndex: i, boardId, status: 'committed', ...meta })
     }
+
+    // Retire subject-scoped boards the newly composed set no longer includes -- the pooled analog of
+    // the old "item set changed -> retire whatever was previously live for this source" step, scoped
+    // to (subject, scope='subject') rather than a single source_id since a subject can now carry many
+    // live boards at once.
+    const finalIds = [...liveIds]
+    const { rows: retiredSubjectRows } = await dbClient.query(
+      `update crossword_boards set retired_at = now(), retired_reason = 'superseded'
+        where subject = $1 and scope = 'subject' and retired_at is null and id <> all($2)
+        returning id`,
+      [subject, finalIds]
+    )
+    retiredSubjectBoardIds = retiredSubjectRows.map((r: any) => r.id)
+
+    // Replacement step, ordered deliberately AFTER the above: only once at least one pooled board is
+    // actually live for the subject do the legacy per-source boards get retired. Retiring them first,
+    // or unconditionally, could dark the crossword entirely if this run somehow ends with zero live
+    // pooled boards -- the exact failure this whole package exists to fix.
+    if (liveIds.size > 0) {
+      const { rows: retiredSourceRows } = await dbClient.query(
+        `update crossword_boards set retired_at = now(), retired_reason = 'superseded'
+          where subject = $1 and scope = 'source' and retired_at is null
+          returning id`,
+        [subject]
+      )
+      retiredSourceScopedBoardIds = retiredSourceRows.map((r: any) => r.id)
+    }
+
     await dbClient.query('COMMIT')
   } catch (err) {
     await dbClient.query('ROLLBACK')
@@ -843,10 +1044,17 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
   }
 
   return {
-    ok: true,
+    ok: liveIds.size > 0,
     report: {
-      status: 'committed', boardId, totalResolved, kept: kept.length, excludedByReason, zeroCrossingCount,
-      width: plan.width, height: plan.height,
+      status: liveIds.size > 0 ? 'committed' : 'failed',
+      subject,
+      boardsComposed: composedBoards.length,
+      boardsLive: liveIds.size,
+      perBoard: perBoardCommit,
+      boardsSkipped: skipped,
+      refusals,
+      retiredSubjectBoardIds,
+      retiredSourceScopedBoardIds,
     },
   }
 }

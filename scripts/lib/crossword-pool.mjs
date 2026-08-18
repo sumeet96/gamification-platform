@@ -221,3 +221,30 @@ export function partitionIntoBoards(candidates, { seed = 42, log = () => {} } = 
 
   return { boards, refusals }
 }
+
+// Retention floor -- docs/architecture/pooled-crossword-boards.md work package 5 (the
+// content-processor commit stage), factored out here as a pure function purely so it is
+// unit-testable without a DB, same convention as everything else in this module.
+//
+// buildCrosswordStage's per-board downgrade guard only fires when a newly composed board's full
+// candidate set is a SUPERSET of a live board's exact entries -- true only when the candidate POOL
+// is unchanged between runs. On a real upload the pool grows and this function's own
+// partitionIntoBoards reshuffles which decks land on which board, so containment is false for
+// essentially every live board even when nothing is wrong: the per-board guard is dead on any real
+// upload, exactly when it is needed (a Gemini 429 burst mid-mint dropping kept counts across most or
+// all boards in the run). This is a coarser, subject-wide circuit breaker instead: compare TOTAL kept
+// entries the run is prepared to commit against TOTAL entries currently live for the subject,
+// deliberately board-count-agnostic -- 2 live boards legitimately becoming 3 must not trip this.
+export const RETENTION_FLOOR = 0.8
+
+/**
+ * @param {number} incomingTotal total kept entries across the boards this run is prepared to commit
+ * @param {number} liveTotal total entries across the subject's currently-live boards (0 if none)
+ * @param {number} [floor] retain when incomingTotal < floor * liveTotal
+ * @returns {boolean} true when the live set should be RETAINED (this run must not retire it) --
+ *   always false when nothing is live yet (liveTotal <= 0), since there is nothing to protect.
+ */
+export function shouldRetainLiveBoards(incomingTotal, liveTotal, floor = RETENTION_FLOOR) {
+  if (liveTotal <= 0) return false
+  return incomingTotal < floor * liveTotal
+}
