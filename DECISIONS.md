@@ -255,6 +255,48 @@ invariants (crossword compares live rows to placed count, Connections requires e
 row-level filter turns into a 500. Boards are authored permissively and gated at serve time, not
 authored from approved items only, because approval can be withdrawn *after* a board is written.
 
+**Crossword boards are pooled across decks, not scoped to one, 18 Aug 2026 — PROPOSED, build not
+started.** Narrows `db/013`'s "the deck is the board unit" ruling and the "realistic single-deck
+board scale" framing in the 7 Aug density entry above. Plan: `docs/architecture/pooled-crossword-
+boards.md`.
+
+**The justification is density and spacing — explicitly NOT interleaving.** `db/013` scoped boards
+per deck on a spike measuring 9–33 usable terms per deck; the live corpus runs **7–17** (BigData 17,
+Blockchain 14, Cloud 8, case 7, Thoughtworks 0) against a 6-entry floor, so the thin decks yield
+6–7 word crosswords and ~20 sessions would produce ~20 anaemic boards. That is the load-bearing
+reason.
+
+The original pedagogical rationale — that cross-deck mixing is beneficial interleaved practice —
+**was checked and does not hold here**, and this entry records that rather than burying it:
+`docs/literature/interleaving-and-spaced-practice.md` finds interleaving's mechanism needs the mixed
+items to be *confusable* (Rohrer 2012), while our terms are chosen to be topically distinct; and the
+one meta-analysis isolating material type (Brunmair & Richter 2019) found **word-based material is
+the one category where blocking BEAT interleaving**. What survives is spacing: term recurrence
+across separated boards is well supported (Cepeda et al. 2006), and forcing boards to span decks
+keeps earlier sessions in circulation. **The paper must claim spacing, not interleaving.**
+
+User's constants, 18 Aug: 20 terms per board; ≤30% from any one deck; ≤20% of a board's entries
+repeated from another board; pooled boards **replace** per-source boards (existing ones retired as
+`'superseded'`). The 20% and 30% figures are project design choices, not literature-derived
+thresholds, and must be described that way. **Consequence worked out and not to be rediscovered at
+build time:** ≤30% of 20 means ≤6 per deck, so a board needs ≥4 contributing decks — exactly 4
+exist today, so there is zero slack, and the composition module must refuse cleanly rather than
+assert when supply is short. Today's ceiling is 2 boards; a third needs 48 unique terms against 46
+available.
+
+**Open against this entry:** the 30% cross-deck cap was motivated by the interleaving argument that
+did not survive. It is now justified on spacing/coverage grounds instead, which is a weaker and
+different claim — whether to keep 30%, relax it, or drop forced mixing entirely is unresolved.
+
+**Pooled boards are authored from APPROVED items only, 18 Aug 2026** — narrows "boards are authored
+permissively and gated at serve time" directly above, for the pooled path only. That rule's stated
+rationale was that authoring from approved items would mean a fresh upload produces nothing; with a
+pool, a fresh upload need not produce a board immediately because a pool already exists, so the
+rationale does not carry over. The motivating risk is blast radius: whole-board gating means one
+unapproved item darkens an entire board, and a pooled board drawn from the whole corpus is more
+likely to contain one than a single-deck board is. Costs nothing today — all 54 live
+`term_definition` rows are already approved.
+
 ## Data and infrastructure
 
 **Scoring inputs are derived server-side, never read from the request body.** 7 Aug 2026. Gating a

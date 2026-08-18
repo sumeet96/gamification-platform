@@ -26,14 +26,27 @@ That is 7–17, sitting at the bottom of the measured range and below it. A boar
 commit at all, so the thinner decks yield a 6–7 word crossword. Across ~20 sessions that is ~20
 anaemic boards, not 20 good ones.
 
-**The pedagogical argument points the other way.** A board bound to one deck is a lookup exercise
-against material the student has just read. Mixing terms across decks is interleaved rather than
-blocked practice — the effect where practice performance gets *worse* and later retention and
-transfer get *better*. For a revision game that is the desired trade.
+**The pedagogical argument was checked and does NOT hold as originally stated.** The intuition was
+that mixing terms across decks is interleaved rather than blocked practice, so later retention and
+transfer improve. `docs/literature/interleaving-and-spaced-practice.md` (18 Aug 2026) tested that
+against the evidence and found it does not transfer to this case:
 
-> **Unverified.** The interleaving claim above is stated from general knowledge and has NO cited
-> note in `docs/literature/` yet. It will end up as a design justification in the methods section,
-> so it must be replaced by a cited note before it appears in the paper. See §7.
+- Interleaving's mechanism requires the mixed items to be **confusable** (Rohrer 2012). Our terms
+  are drawn from deliberately distinct weekly topics — cloud, blockchain, big data — which is the
+  profile where the mechanism is *not* expected to apply.
+- The one meta-analysis isolating material type (Brunmair & Richter 2019, 59 studies) found
+  **word-based material is the single category where BLOCKING beat interleaving** (g = −0.39).
+  That is our material type, and the finding runs opposite to the original rationale.
+
+**What survives is the density argument and a spacing argument, not an interleaving one.** Allowing
+a term to recur across separated boards is well supported by the distributed-practice literature
+(Cepeda et al. 2006), and forcing boards to draw across decks keeps *earlier* sessions in
+circulation instead of only the most recent — that is distributed practice across the course, which
+is supported, rather than interleaving in the Rohrer/Bjork sense, which is not.
+
+The paper must state this narrowly. Whether cross-topic term pooling constitutes helpful
+interleaving is an open, testable question here — not an established result, and not a
+justification.
 
 **Consistency argument.** `connection_groups` are already proposed from the whole subject's
 candidate terms, not per source — verified 18 Aug 2026, when all 8 sources independently proposed
