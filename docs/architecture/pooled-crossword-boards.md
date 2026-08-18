@@ -168,6 +168,29 @@ This belongs in the same conversation as the still-undecided independent variabl
 Packages 1–2 are cheap and unblock the rest. Package 5 is the only one touching deployed
 infrastructure.
 
+## 6.1 Found in live operation, 18 Aug 2026 — two things to decide
+
+**(a) Composition does not maximise board count.** With 54 usable terms across 5 decks the live run
+produced **2 boards, not the 3 the constraints allow**. `partitionIntoBoards` draws fresh terms
+before reusing any, so it spent 40 unique terms on 2 boards and left 14 — one short of the 16 a
+third board needs. Allocating deliberately (16 unique + 4 repeats per board = 48 unique for 3
+boards, against 54 available) would have fitted a third, using exactly the 20% repeat budget the
+user approved.
+
+Fresh-first is defensible — it minimises repetition, and the 20% figure is a ceiling rather than a
+target. But it was specified as "maximise boards produced without violating any constraint", and it
+does not. Decide which is wanted: fewer boards with less repetition, or more boards spending the
+repeat budget. The effect shrinks proportionally as the pool grows but does not disappear.
+
+**(b) Every rebuild churns every board id.** Board identity is derived from the item set, so a pool
+that changes recomposes everything: the 18 Aug rebuild retired both live boards (`080ecd2d`,
+`9acbcd74`) and minted two new ones. That is correct — boards are never updated in place, precisely
+so positions cannot be rebound under events that already reference them — but the operational
+consequence has not been designed for: **an instructor uploading a deck mid-week replaces every
+crossword board in the course.** A student holding a board token for a board that has just been
+retired is an untested path, and board tokens have a 30-minute TTL. Harmless now (no students), and
+a live concern from the first pilot week. Worth resolving before mid-September.
+
 ## 7. Open questions for the user
 
 **DECIDED 18 Aug 2026 (user):**
