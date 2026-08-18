@@ -625,15 +625,62 @@ create table if not exists crossword_boards (
   -- measurement found source_id (9-33 terms/deck), not subject (125 terms),
   -- is the real board unit, same "a board never spans two subjects" logic
   -- as Connections. See db/013 for the fuller reasoning.
-  source_id      text not null references sources(id),
+  --
+  -- NULLABLE since db/029: that measurement did not survive contact with the
+  -- real corpus, which runs 7-17 terms/deck against a 6-entry floor, so boards
+  -- may now be pooled across every deck in a subject. A pooled board has no
+  -- single deck to name, and inventing a "representative" one would be a lie
+  -- the FK then enforces. Read this column together with `scope` below -- they
+  -- are constrained to agree.
+  source_id      text references sources(id),
   -- Grid bounding box -- informs the mobile pan-and-zoom viewport, computed
   -- once at authoring time rather than re-derived from every entry on render.
   width          int not null check (width > 0),
   height         int not null check (height > 0),
   created_at     timestamptz default now(),
   retired_at     timestamptz,                  -- retire, never delete -- see db/013
-  retired_reason text                          -- 'fragment-collision' | 'member-retired' | 'superseded'
+  retired_reason text,                         -- 'fragment-collision' | 'member-retired' | 'superseded'
+  -- db/029. 'source' = legacy per-deck board, source_id set. 'subject' =
+  -- pooled board spanning the whole subject, source_id null. Defaults to
+  -- 'source' so every pre-029 row classifies correctly without a backfill.
+  -- Pooled boards REPLACE per-source ones in serving; the old rows are
+  -- retired as 'superseded' once a replacement exists, never deleted.
+  -- Composition rules (20 terms, <=30% one deck, <=20% repeated) live in
+  -- scripts/lib/crossword-pool.mjs, not here.
+  scope          text not null default 'source'
 );
+
+-- db/029. Separate do-block rather than inline CHECKs so re-running this file
+-- against a live database is idempotent, same pattern as connection_groups
+-- below. The pairing check is what keeps `scope` and `source_id` from
+-- disagreeing: written as an equality of two booleans so BOTH directions are
+-- one constraint -- a pooled board can never acquire a source, and a per-deck
+-- board can never lose one.
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'crossword_boards_scope_check'
+      and conrelid = 'crossword_boards'::regclass
+  ) then
+    alter table crossword_boards
+      add constraint crossword_boards_scope_check
+      check (scope in ('source', 'subject'));
+  end if;
+
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'crossword_boards_scope_source_pairing_check'
+      and conrelid = 'crossword_boards'::regclass
+  ) then
+    alter table crossword_boards
+      add constraint crossword_boards_scope_source_pairing_check
+      check ((scope = 'source') = (source_id is not null));
+  end if;
+end $$;
+
+create index if not exists crossword_boards_subject_scope_idx
+  on crossword_boards (subject, scope);
 
 create table if not exists crossword_entries (
   board_id        text not null references crossword_boards(id),
