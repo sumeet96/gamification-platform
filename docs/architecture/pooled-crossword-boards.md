@@ -148,8 +148,27 @@ infrastructure.
 
 ## 7. Open questions for the user
 
-1. Composition policy — confirm option (b) and the ≤40% single-deck ratio.
-2. Gating — confirm pooled boards author from approved items only.
-3. Do per-source boards keep being served alongside pooled ones, or do pooled boards replace them?
-4. Board count — how many pooled boards should exist for a ~20-session course?
-5. Does §5 go to Prof. Singh with the between-arm brief, or separately?
+**DECIDED 18 Aug 2026 (user):**
+
+- **Gating: pooled boards author from APPROVED items only.** §2.4's recommended option. Costs
+  nothing today — all 54 live `term_definition` rows are already approved; the binding constraint is
+  page provenance, not approval.
+- **Board size: maximum 20 terms per crossword.**
+
+**Pool size as of 18 Aug 2026:** 56 term rows / 54 live / 54 approved / **46 usable** (approved,
+live, and carrying a `page`). Per deck: BigData 17, Blockchain 14, Cloud 8, case 7, Thoughtworks 0
+(scanned PDF, see §4). At 20 terms per board that is **2 full boards today**, and roughly 9 for a
+20-session course if the ~9-usable-terms-per-deck rate holds.
+
+**STILL OPEN:**
+
+1. **Interleaving ratio.** Board size is settled at 20, but not the mix. Option (b) proposed no
+   single deck exceeding ~40% of a board — that is 8 of 20. Feasible today (BigData, the largest
+   contributor, is 17 of 46 ≈ 37%) but it would bind immediately. Confirm 40%, or pick another
+   number.
+2. **Do per-source boards keep being served alongside pooled ones, or do pooled boards replace
+   them?** Affects the fate of the existing 17-entry board.
+3. **May a term appear on more than one board?** With no reuse, 46 usable terms is a hard ceiling of
+   2 boards. With reuse, board count is a free parameter. This is a pedagogy call (repetition across
+   boards is itself spaced practice), not a technical one.
+4. **Does §5's research impact go to Prof. Singh with the between-arm brief, or separately?**
