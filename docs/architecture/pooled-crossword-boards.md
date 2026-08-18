@@ -182,7 +182,9 @@ live, and carrying a `page`). Per deck: BigData 17, Blockchain 14, Cloud 8, case
 (scanned PDF, see §4). At 20 terms per board that is **2 full boards today**, and roughly 9 for a
 20-session course if the ~9-usable-terms-per-deck rate holds.
 
-- **Interleaving ratio: no single source may supply more than 30% of a board** — 6 of 20.
+- **Cross-deck ratio: no single source may supply more than 30% of a board** — 6 of 20. Confirmed
+  18 Aug after the interleaving rationale failed review (§1); retained on spacing/coverage grounds,
+  and to be described in the paper as a design choice, not a literature-derived threshold.
 - **Pooled boards REPLACE per-source boards.** Existing per-source boards are retired as
   `'superseded'`, not served alongside.
 - **Term repetition across boards: at most 20% — 4 of 20 entries per board.** Interpreted as: pick a

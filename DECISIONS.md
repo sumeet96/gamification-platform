@@ -284,9 +284,14 @@ exist today, so there is zero slack, and the composition module must refuse clea
 assert when supply is short. Today's ceiling is 2 boards; a third needs 48 unique terms against 46
 available.
 
-**Open against this entry:** the 30% cross-deck cap was motivated by the interleaving argument that
-did not survive. It is now justified on spacing/coverage grounds instead, which is a weaker and
-different claim — whether to keep 30%, relax it, or drop forced mixing entirely is unresolved.
+**The 30% cross-deck cap is KEPT, 18 Aug 2026 (user), on the replacement justification.** Its
+original rationale — interleaving — did not survive review, and rather than drop the constraint the
+user retained it on the spacing/coverage ground that survives: forcing a board to span decks keeps
+earlier sessions in circulation instead of only the most recent. What is given up by keeping it:
+the constraint is what creates the zero-slack problem (≥4 contributing decks per board), and for
+word-based material the evidence mildly favours topical coherence, so this is a deliberate choice
+against a weak contrary signal rather than a neutral one. Describe it in the paper as a design
+choice, never as literature-derived.
 
 **Pooled boards are authored from APPROVED items only, 18 Aug 2026** — narrows "boards are authored
 permissively and gated at serve time" directly above, for the pooled path only. That rule's stated
