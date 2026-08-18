@@ -24,6 +24,15 @@
 // Usage:
 //   node scripts/backfill-provenance.mjs --source-id <id> [--provider openai|gemini] [--pdf path] [--limit 20] [--commit]
 //   node scripts/backfill-provenance.mjs --all [--provider openai] [--limit 50] [--commit]
+//
+// --allow-ungated-pages (2026-08-18): a scanned/image-only source has 0 extractable characters, so
+// it is skipped entirely today (see the MIN_EXTRACTABLE_TEXT_CHARS check below) -- its items get no
+// `page`, and crossword clue-minting refuses any item without one. The model still reads the PDF
+// multimodally regardless of local extraction, so a page-only, ceiling-gated proposal is still
+// possible even when neither text-based gate (excerpt-in-source, page derivation) is. This flag
+// opts a single named source into exactly that weaker path; see the flag's own comment below for
+// the full contract. Never applies silently -- the flag must be passed, requires --source-id, and
+// is refused with --all.
 
 import { readFileSync, writeFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -35,7 +44,7 @@ import { loadEnv, createClient } from './lib/llm-client.mjs'
 
 loadEnv()
 
-const USAGE = 'Usage: node scripts/backfill-provenance.mjs (--source-id <id> | --all [--course-id <id>]) ' +
+const USAGE = 'Usage: node scripts/backfill-provenance.mjs (--source-id <id> [--allow-ungated-pages] | --all [--course-id <id>]) ' +
   '[--provider openai|gemini] [--pdf path] [--limit n] [--from-artifact path] [--dry-run|--commit]'
 const die = (msg) => { console.error(`${msg}\n${USAGE}`); process.exit(1) }
 const flag = (name, fallback = null) => {
@@ -70,6 +79,16 @@ const courseIdFlag = flag('--course-id')
 if (courseIdFlag && !ALL) die('--course-id only makes sense with --all, not --source-id.')
 const COURSE_ID = courseIdFlag != null ? Number(courseIdFlag) : null
 if (COURSE_ID != null && (!Number.isInteger(COURSE_ID) || COURSE_ID < 1)) die('--course-id must be a positive integer.')
+
+// --allow-ungated-pages opts ONE named source into page-only, ceiling-gated proposals when local
+// text extraction fails (a scanned/image-only PDF -- see MIN_EXTRACTABLE_TEXT_CHARS below). This is
+// a deliberate reduction in verification: no gate 1 (excerpt-in-source), no page derivation, every
+// excerpt rejected unconditionally. Degrading it across every source at once via --all is exactly
+// the accident to prevent, so it is refused there and requires --source-id, so exactly which source
+// is being weakened is unambiguous on the command line -- never a blanket, never implicit.
+const ALLOW_UNGATED_PAGES = process.argv.includes('--allow-ungated-pages')
+if (ALLOW_UNGATED_PAGES && ALL) die('--allow-ungated-pages is refused with --all -- name the one source being weakened with --source-id.')
+if (ALLOW_UNGATED_PAGES && !sourceIdArg) die('--allow-ungated-pages requires --source-id.')
 
 // --from-artifact replays a previously-written review artifact verbatim instead of calling the
 // model again: --commit under this mode commits exactly what a human reviewed, rather than a fresh
@@ -277,6 +296,13 @@ if (REPLAY) {
   if (!Array.isArray(artifact.proposals) || artifact.proposals.length === 0) {
     die(`Artifact "${fromArtifactPath}" has no proposals to replay.`)
   }
+  // The artifact records the gating mode it was generated under (see the `gating` field written
+  // below). A page-ceiling-only artifact was generated because this source has no extractable text
+  // at all -- re-extraction below will fail the same way again, so replaying it must re-affirm the
+  // same opt-in the original run required, never silently inherit the weaker gate.
+  if (artifact.gating === 'page-ceiling-only' && !ALLOW_UNGATED_PAGES) {
+    die(`Artifact "${fromArtifactPath}" was generated under page-ceiling-only gating (${artifact.gatingReason ?? 'no extractable text'}) -- replaying it requires --allow-ungated-pages to re-affirm the weaker gate.`)
+  }
   replayById = new Map(artifact.proposals.map((p) => [p.id, p]))
   console.log(`Replaying ${replayById.size} reviewed proposal(s) from ${fromArtifactPath} -- no model call will be made.\n`)
 }
@@ -369,8 +395,12 @@ for (const source of sources) {
   // silently accepting its proposals ungated, are both wrong per the brief, so it is skipped here
   // instead, with a message saying why.
   let pageMax = source.page_count
-  let sourceTextNormalized
-  let pageTextsNormalized
+  let sourceTextNormalized = null
+  let pageTextsNormalized = null
+  // true only when --allow-ungated-pages let a source with no extractable text through page-only --
+  // set inside the try block below, once we know whether extraction actually failed that way.
+  let ungatedPages = false
+  let ungatedReason = null
   try {
     const pdfParse = (await import('pdf-parse/lib/pdf-parse.js')).default
     // Our own pagerender mirrors pdf-parse's DEFAULT_OPTIONS.pagerender (pdf-parse/lib/pdf-parse.js
@@ -394,19 +424,33 @@ for (const source of sources) {
       pageMax = numpages
       console.log(`  sources.page_count is NULL for "${source.id}" -- using the PDF's own page count (${numpages}) as the validation ceiling instead.`)
     }
-    sourceTextNormalized = normalizeForMatch(text)
-    if (sourceTextNormalized.length < MIN_EXTRACTABLE_TEXT_CHARS) {
-      throw new Error(`only ${sourceTextNormalized.length} normalized char(s) of text extracted from ${numpages} page(s) -- looks like a scanned/image-only PDF`)
+    const wholeTextNormalized = normalizeForMatch(text)
+    if (wholeTextNormalized.length < MIN_EXTRACTABLE_TEXT_CHARS) {
+      if (!ALLOW_UNGATED_PAGES) {
+        throw new Error(`only ${wholeTextNormalized.length} normalized char(s) of text extracted from ${numpages} page(s) -- looks like a scanned/image-only PDF`)
+      }
+      // --allow-ungated-pages: proceed with this source anyway, but PAGE-ONLY. There is no
+      // extracted text to run gate 1 (excerpt-in-source) or page derivation against, so both are
+      // skipped entirely rather than run against near-nothing -- sourceTextNormalized and
+      // pageTextsNormalized stay null for this source. Every accepted page below is therefore the
+      // model's claim alone, range-checked against pageMax (Rule 3); every excerpt is rejected
+      // unconditionally (Rule 4, enforced in the per-item excerpt gate below), since an excerpt
+      // this script cannot verify is worse than one it never proposed.
+      ungatedPages = true
+      ungatedReason = `only ${wholeTextNormalized.length} normalized char(s) of text extracted from ${numpages} page(s) -- looks like a scanned/image-only PDF`
+      console.warn(`  !!! --allow-ungated-pages: source "${source.id}" has no usable extracted text (${ungatedReason}). SKIPPING gate 1 (excerpt-in-source verification) and page derivation entirely for this source. Every accepted page below is MODEL-CLAIMED ONLY, range-checked against 1..${pageMax} and NOT corroborated against any extracted text. Every source_excerpt will be rejected unconditionally and none will be written. !!!`)
+    } else {
+      sourceTextNormalized = wholeTextNormalized
+      // pdf-parse swallows a rejecting pagerender and returns "" for that page WITHOUT our push
+      // running, so pageTexts can be shorter than numpages. Every page after the gap would then be
+      // numbered one too low, and a derived page overrides the model's claim -- silently writing a
+      // wrong page as if it were the evidence-based one. Nothing downstream could detect that, so
+      // refuse to derive at all unless the two line up.
+      if (pageTexts.length !== numpages) {
+        throw new Error(`page-render mismatch: captured ${pageTexts.length} page text(s) for a ${numpages}-page PDF -- derived page numbers would be shifted, so this source cannot be gated safely`)
+      }
+      pageTextsNormalized = pageTexts.map(normalizeForMatch)
     }
-    // pdf-parse swallows a rejecting pagerender and returns "" for that page WITHOUT our push
-    // running, so pageTexts can be shorter than numpages. Every page after the gap would then be
-    // numbered one too low, and a derived page overrides the model's claim -- silently writing a
-    // wrong page as if it were the evidence-based one. Nothing downstream could detect that, so
-    // refuse to derive at all unless the two line up.
-    if (pageTexts.length !== numpages) {
-      throw new Error(`page-render mismatch: captured ${pageTexts.length} page text(s) for a ${numpages}-page PDF -- derived page numbers would be shifted, so this source cannot be gated safely`)
-    }
-    pageTextsNormalized = pageTexts.map(normalizeForMatch)
   } catch (err) {
     console.error(`  Could not extract usable text from the PDF for source "${source.id}" (${err.message}) -- skipping this source; its proposals cannot be gated.\n`)
     if (tmpToCleanup) { try { unlinkSync(tmpToCleanup) } catch { /* best effort */ } }
@@ -497,7 +541,15 @@ for (const source of sources) {
 
         // --- excerpt: gated independently of the page, gates kept exactly as strict as before. ---
         let excerptStatus, excerptReason, excerptDetail = null, trimmedExcerpt = null
-        if (resp.source_excerpt == null) {
+        if (ungatedPages) {
+          // --allow-ungated-pages, source has no extracted text: there is nothing to verify this
+          // excerpt against, so it is rejected unconditionally regardless of what the model
+          // returned -- never checked, never trimmed, never written. A hallucinated excerpt would
+          // poison a clue silently (header comment); with no gate 1 available, "unverifiable" and
+          // "reject" are the same thing here.
+          excerptStatus = 'rejected'; excerptReason = 'ungateable-scanned-source'
+          excerptDetail = 'source has no extractable text (scanned/image-only PDF) -- excerpt cannot be verified under --allow-ungated-pages, so it is rejected unconditionally'
+        } else if (resp.source_excerpt == null) {
           excerptStatus = 'rejected'; excerptReason = 'model-reported-not-found'
           excerptDetail = 'model explicitly returned null -- could not locate this item in the PDF'
         } else if (typeof resp.source_excerpt !== 'string' || resp.source_excerpt.trim() === '') {
@@ -587,6 +639,12 @@ for (const source of sources) {
     replayedFrom: REPLAY ? fromArtifactPath : null,
     provider: REPLAY ? 'artifact-replay (no model call)' : client.provider,
     model: REPLAY ? null : client.model, pageCountUsed: pageMax,
+    // Records whether this source's proposals were gated against extracted text (the normal path)
+    // or page-only/ceiling-only (--allow-ungated-pages, scanned/image-only source) -- so a later
+    // reader, and a --from-artifact replay, can tell these rows apart from fully-gated ones instead
+    // of assuming every artifact carries the same verification strength.
+    gating: ungatedPages ? 'page-ceiling-only' : 'full-gated',
+    gatingReason: ungatedPages ? ungatedReason : null,
     considered: candidates.length, proposed: proposals.length,
     pageAccepted: pageAccepted.length, pageRejectedByReason: Object.fromEntries(pageRejectedByReason),
     excerptAccepted: excerptAccepted.length, excerptRejectedByReason: Object.fromEntries(excerptRejectedByReason),
