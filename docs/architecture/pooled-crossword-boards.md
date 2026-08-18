@@ -50,7 +50,11 @@ alter table crossword_boards add column if not exists scope text not null defaul
   check (scope in ('source', 'subject'));
 ```
 
-- Existing rows keep `scope = 'source'` and their `source_id` — untouched, still valid.
+- Existing rows keep `scope = 'source'` and their `source_id`. Pooled boards **replace** per-source
+  boards in serving (user's call, §7), so the existing per-source rows are retired as `'superseded'`
+  once a pooled board exists — retired, never deleted, the same posture as content items. The
+  `scope` column stays regardless: retired per-source rows remain in the table and must still be
+  distinguishable.
 - Pooled rows are `scope = 'subject'`, `source_id null`.
 - Dropping a `not null` rewrites no data and is reversible. It is the only non-additive step, and it
   loosens rather than tightens.
@@ -63,13 +67,19 @@ Pooling ~200 terms does not mean one enormous board. It means choosing how many 
 terms go in each. Options:
 
 - **(a) Random sample, seeded.** Simple and reproducible. Nothing stops a board being 90% one deck.
-- **(b) Enforced interleaving (recommended).** Each board draws from ≥3 distinct sources, and no
-  single source contributes more than ~40% of entries. This is the option that actually implements
-  the pedagogy motivating the change — (a) can silently reproduce per-deck boards by chance.
+- **(b) Enforced interleaving (DECIDED).** No single source contributes more than **30%** of a
+  board's entries. This is the option that actually implements the pedagogy motivating the change —
+  (a) can silently reproduce per-deck boards by chance.
 - **(c) Curriculum-ordered.** Board N covers sessions 1..N. Rejects the interleaving premise; listed
   for completeness.
 
-Recommendation: **(b)**, with the ratio as a named constant, not a magic number.
+Decided: **(b)** at 30%, with every ratio below a named constant, not a magic number.
+
+**The three constants interact, and they bind hard. See §7 for the arithmetic.** In short: a 30% cap
+on a 20-term board means at most 6 entries per deck, which means **every board needs at least 4
+distinct contributing decks**. The composition module must treat "not enough distinct decks" as a
+first-class refusal, not an assertion failure — during a live course the pool grows one deck at a
+time, so the early-term state is exactly the infeasible one.
 
 ### 2.3 Compute function (`neon-functions/content-processor.ts`) — REQUIRES REDEPLOY
 
@@ -102,7 +112,6 @@ Two ways out:
 
 ## 3. What does NOT change
 
-- Per-source boards remain supported (`scope = 'source'`). This is additive, not a replacement.
 - Scoring, the time bonus, and the lever are untouched.
 - `events` and its per-question grain are untouched.
 - Connections and the pool games are untouched.
@@ -160,15 +169,40 @@ live, and carrying a `page`). Per deck: BigData 17, Blockchain 14, Cloud 8, case
 (scanned PDF, see §4). At 20 terms per board that is **2 full boards today**, and roughly 9 for a
 20-session course if the ~9-usable-terms-per-deck rate holds.
 
-**STILL OPEN:**
+- **Interleaving ratio: no single source may supply more than 30% of a board** — 6 of 20.
+- **Pooled boards REPLACE per-source boards.** Existing per-source boards are retired as
+  `'superseded'`, not served alongside.
+- **Term repetition across boards: at most 20% — 4 of 20 entries per board.** Interpreted as: pick a
+  random entry from any board and there is at most a 0.2 chance it also appears on another board.
+  **If the intent was instead "≤20% of all placements across the whole set are repeats", the board
+  ceilings below change — flag it and this section gets redone.**
+- **The research-impact note in §5 does NOT go to the supervisor.** User's call, 18 Aug. §5 is
+  retained as a record of the trade-off accepted, not as an open action.
 
-1. **Interleaving ratio.** Board size is settled at 20, but not the mix. Option (b) proposed no
-   single deck exceeding ~40% of a board — that is 8 of 20. Feasible today (BigData, the largest
-   contributor, is 17 of 46 ≈ 37%) but it would bind immediately. Confirm 40%, or pick another
-   number.
-2. **Do per-source boards keep being served alongside pooled ones, or do pooled boards replace
-   them?** Affects the fate of the existing 17-entry board.
-3. **May a term appear on more than one board?** With no reuse, 46 usable terms is a hard ceiling of
-   2 boards. With reuse, board count is a free parameter. This is a pedagogy call (repetition across
-   boards is itself spaced practice), not a technical one.
-4. **Does §5's research impact go to Prof. Singh with the between-arm brief, or separately?**
+### 7.1 The constants bind harder than they look
+
+`20 terms/board`, `≤30% per deck`, `≤20% repeats` are not independent. Derived:
+
+- 30% of 20 = **6 entries max per deck**, so a board needs **≥ ⌈20/6⌉ = 4 distinct decks**.
+- 20% of 20 = **4 repeated entries max**, so each board needs **≥16 terms unique to it**.
+
+Against the live pool (46 usable terms; BigData 17, Blockchain 14, Cloud 8, case 7,
+Thoughtworks 0):
+
+| Boards | Placements | Unique terms needed | Verdict |
+|---|---|---|---|
+| 1 | 20 | 16 | feasible |
+| 2 | 40 | 32 | feasible |
+| 3 | 60 | 48 | **infeasible** — 48 needed, 46 available |
+
+**Two consequences to design for, not discover:**
+
+1. **Zero slack on decks.** A board needs 4 contributing decks and exactly 4 exist, because
+   Thoughtworks contributes 0 (scanned PDF). Every board must currently use all four. If any deck
+   falls short, *no* board can be built. Fixing the Thoughtworks PDF is therefore not cosmetic — it
+   is the difference between zero slack and some.
+2. **Ceiling of 2 boards today**, missing the third by 2 terms.
+
+Both ease at ~20 sessions (~180 usable terms → ~9 boards). But the early-course state is the
+infeasible one, so the composition module must **refuse cleanly and report why** rather than
+assert — the same failure posture that made the empty-crossword bug so hard to see.
