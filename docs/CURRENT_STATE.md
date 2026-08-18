@@ -18,13 +18,26 @@ draft groups**; 18 live groups in total. Before today every board table was empt
 **All 3 Connections boards are eligible to serve** — every tile approved — so Connections is
 playable. Crossword is not, pending one approval (below).
 
-**Crossword is currently dark — and NOT for the reason first recorded here.** Verified against the
-live DB on 17 Aug (`spike-data/verify-crossword-eligibility.mjs`): the board's blocking entry
-"Industry 4.0" (`itm_323b2d3d5236a97e`) is **retired with reason `superseded`, not unapproved**. It
-is already approved. `app/api/crossword/board/route.ts:87` excludes a board when any entry is
-`retired_at is not null OR reviewed_at is null`, so retirement is the gate here.
+**Crossword is LIVE as of 18 Aug 2026 — 2 pooled boards, verified against the deployed function.**
+Boards are no longer scoped to one deck. `080ecd2d9f14` (28x17, 17 entries) and `9acbcd74c56b`
+(18x23, 19 entries) are `scope='subject'` with `source_id null`, each drawing from all four
+contributing decks (5/5/5/2 and 6/6/4/3, inside the ≤6 per-deck cap). The old per-source board
+`ee971e29…` is retired as `'superseded'`. Both new boards pass the serve route's own predicate, and
+no live entry is missing a clue. Design and constants:
+`docs/architecture/pooled-crossword-boards.md`; ruling: `DECISIONS.md`, "Crossword boards are pooled
+across decks".
 
-**Approving content will therefore NOT relight the crossword.** Both Industry 4.0 items
+**What actually unblocked it was page provenance, not approval.** Clue minting refuses any item with
+no `page` to ground a clue in, and 4 of 5 sources had none — every item was rejected before a model
+was ever called (0 tokens spent). `scripts/backfill-provenance.mjs --commit --from-artifact` filled
+62 fields; coverage went 18/56 → 47/56 terms. `Session 7 – Thoughtworks.pdf` is still at 0 and
+**cannot be fixed as-is: it is a scanned, image-only PDF with 0 extractable characters over 15
+pages.** It needs OCR or a text-based copy, and until then it contributes nothing to any board — which
+also costs the pool its only slack, since a board needs 4 distinct decks and exactly 4 now qualify.
+
+### The Industry 4.0 history, kept because the lesson generalises
+
+Both Industry 4.0 items
 (`itm_323b2d3d5236a97e`, `itm_d84d450ec8da1979`) are retired, so the term is absent from the live
 term pool entirely — word and match as well as crossword.
 
