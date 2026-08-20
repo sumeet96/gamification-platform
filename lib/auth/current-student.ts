@@ -2,16 +2,28 @@
 // (or anything under lib/auth/) into a 'use client' file — node:crypto and
 // next/headers both break the client bundle.
 
+import { cache } from 'react'
 import { cookies } from 'next/headers'
 import { readSession, SESSION_COOKIE } from './session'
 import { getSql } from '@/lib/db/client'
 import { normalizeArm, type ExperimentalArm } from '@/lib/game/experimental-arm'
 
-export async function getCurrentStudent(): Promise<{ id: string } | null> {
+// MED 2 (adversarial review, 20 Aug 2026): all three exports below are
+// wrapped in React's cache() -- Next.js's documented pattern for deduping a
+// non-fetch (DB/SDK) data-access call within a single request/render cycle,
+// same mechanism it uses to dedupe fetch() automatically (per-request only,
+// thrown away at the end of the request, never shared across concurrent
+// requests from different students). None of the five course-scoped routes
+// currently call any one of these twice in the same request, but
+// app/api/crossword/board/route.ts calls all three together, and the whole
+// point of this wrap is that a future caller doing the same never re-pays a
+// Neon round-trip (or even a re-verify of the session cookie) it already paid
+// for earlier in the same request.
+export const getCurrentStudent = cache(async (): Promise<{ id: string } | null> => {
   const jar = await cookies()
   const session = readSession(jar.get(SESSION_COOKIE)?.value)
   return session ? { id: session.id } : null
-}
+})
 
 /** The signed-in student's randomised experimental arm, read straight from
  *  course_enrollments.experimental_arm (db/022_add_instructors_and_courses.sql)
@@ -39,7 +51,7 @@ export async function getCurrentStudent(): Promise<{ id: string } | null> {
  *  own contract is that it "fails open to the base window, never blocks
  *  serving the board". An unguarded throw here would break that promise and
  *  take the whole board fetch down on a transient Neon error. */
-export async function getCurrentStudentArm(): Promise<ExperimentalArm | null> {
+export const getCurrentStudentArm = cache(async (): Promise<ExperimentalArm | null> => {
   const current = await getCurrentStudent()
   if (!current) return null
 
@@ -61,4 +73,62 @@ export async function getCurrentStudentArm(): Promise<ExperimentalArm | null> {
     console.error('getCurrentStudentArm: enrollment lookup failed, treating as unassigned', err)
     return null
   }
-}
+})
+
+/** The signed-in student's enrolled course id, resolved server-side from
+ *  course_enrollments -- never a client-supplied param, and never derived
+ *  from `sources.subject` (db/027's header documented and rejected that as
+ *  a course key: upload-actions.ts's join_code sanitiser,
+ *  `courseJoinCode.replace(/[^a-zA-Z0-9_-]/g, '')`, is lossy, so two
+ *  distinct join codes -- e.g. "DT 2026" and "DT2026" -- can collapse onto
+ *  the same subject string and silently mis-scope a serve). course_id is
+ *  the real, non-lossy key.
+ *
+ *  Replaces the old getCurrentStudentSubject (retired 20 Aug 2026, along
+ *  with its pure resolver lib/auth/student-subject.ts -- see AGENTS.md
+ *  "delete the machinery a design change obsoletes"). That version's CTE
+ *  had to LEFT JOIN sources and distinguish "no sources yet" from
+ *  "ambiguous subject" because a subject had to be derived; course_id needs
+ *  neither -- it comes straight off the enrollment row, so the query below
+ *  is the single `course_enrollments` lookup with no join at all. An empty
+ *  course (no sources, no boards) is no longer a case this function
+ *  refuses on: it now simply returns that course_id, and every calling
+ *  route already treats "zero rows for this course" as its normal
+ *  fail-closed "nothing serveable" path.
+ *
+ *  `order by enrolled_at asc limit 1` mirrors getCurrentStudentArm's own
+ *  comment on why: a student enrolled in two courses would otherwise get a
+ *  non-deterministic course between calls. Returns null on no session, no
+ *  DB, no enrollment row, or a query error -- callers must fail closed on
+ *  that, never fall back to an unscoped serve. */
+export const getCurrentStudentCourseId = cache(async (): Promise<string | null> => {
+  const current = await getCurrentStudent()
+  if (!current) return null
+
+  const sql = getSql()
+  if (!sql) return null
+
+  try {
+    const rows = (await sql`
+      select course_id from course_enrollments
+      where student_id = ${current.id}
+      order by enrolled_at asc
+      limit 1
+    `) as Array<{ course_id: number | string }>
+
+    if (rows.length === 0) {
+      console.warn('getCurrentStudentCourseId: student has no enrollment, refusing to resolve a course', {
+        student_id: current.id,
+      })
+      return null
+    }
+
+    return String(rows[0].course_id)
+  } catch (err) {
+    // Loud, not silent -- same reasoning as getCurrentStudentArm's catch: a
+    // lookup failure here must never be mistaken for "resolved to nothing to
+    // filter on", it has to read as an actual failure a caller refuses on.
+    console.error('getCurrentStudentCourseId: enrollment lookup failed, refusing to resolve a course', err)
+    return null
+  }
+})

@@ -28,6 +28,13 @@ export default function Quiz() {
   const config = getConfig(QUIZ_OWNER_ID)
 
   const [pool, setPool] = useState<Question[]>(QUESTIONS)
+  // Set when /api/questions refuses to serve (409 -- subject unresolved or no
+  // approved mcq items for this student's course), or when its response is
+  // unreadable. Distinct from the seed-bank case below: this must NEVER fall
+  // back to the client QUESTIONS bank, or /api/answer ends up scoring against
+  // seed ids that don't exist in content_items (HIGH 1, adversarial review 20
+  // Aug 2026 -- see the pool-fetch effect for the full reasoning).
+  const [shortage, setShortage] = useState(false)
   const [q, setQ] = useState<Question | null>(null)
   const [index, setIndex] = useState(0)
   // Both difficulty and streak are now a single `LeverState` (lib/game/engine.ts),
@@ -91,12 +98,39 @@ export default function Quiz() {
     if (!config) return
     let cancelled = false
     ;(async () => {
-      let p: Question[] = QUESTIONS
+      let p: Question[]
       try {
         const res = await fetch('/api/questions')
         const data = await res.json()
-        if (Array.isArray(data?.questions) && data.questions.length) p = data.questions
-      } catch { /* seed fallback */ }
+        if (data?.source === 'seed' && Array.isArray(data?.questions)) {
+          // The ONLY legitimate fallback to the client seed bank: /api/questions
+          // returns this exact shape unconditionally when getSql() is unconfigured
+          // (local dev, no course to be wrong about) -- a real signal read off the
+          // response, not a guess made because something else failed.
+          p = data.questions
+        } else if (res.ok && Array.isArray(data?.questions) && data.questions.length) {
+          p = data.questions
+        } else {
+          // HIGH 1 (adversarial review, 20 Aug 2026): a non-2xx / `ok:false` /
+          // empty body here is /api/questions' fail-closed 409 -- the student's
+          // subject couldn't be resolved, or every mcq for their course is
+          // unapproved or retired. Falling back to QUESTIONS here is exactly the
+          // corruption that route exists to prevent: /api/answer would score
+          // against seed ids that don't exist in content_items, and
+          // question_answered events would carry them into the research
+          // dataset. Surface the shortage instead of playing the round -- same
+          // posture as app/games/word/page.tsx's 'not enough term items' branch.
+          if (!cancelled) setShortage(true)
+          return
+        }
+      } catch {
+        // A thrown fetch/parse failure can't be told apart from a real
+        // shortage from here, and the genuine no-DB dev case never throws (it
+        // resolves 200 with source:'seed') -- fail closed rather than risk
+        // serving the seed bank against a real, scoped deployment.
+        if (!cancelled) setShortage(true)
+        return
+      }
       if (cancelled) return
       // Change 1: starting difficulty/time limit come from the resolver, not a
       // re-implemented `config.lever === 'adaptive' ? ... : ...` here.
@@ -272,6 +306,27 @@ export default function Quiz() {
     // this is the abandonment case, not a decline-after-offer.
     abandonRound(roundNo, { game_type: config ? quizGameId(config.mode) : null, mode: config?.mode ?? null, lever: config?.lever ?? null })
     router.push('/')
+  }
+
+  // HIGH 1: refuse to play rather than fall back to the seed bank -- see the
+  // pool-fetch effect. Same error-banner structure and copy convention as
+  // app/games/word/page.tsx's 'setup' phase and app/games/connections/page.tsx's
+  // boardError, adapted to quiz's simpler single-screen layout (no in-page
+  // setup/Start step to fall back to -- game-setup/page.tsx already ran).
+  if (shortage) {
+    return (
+      <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
+        <div className="mx-auto max-w-2xl">
+          <button onClick={() => router.push('/')} className="flex items-center gap-2 text-slate-400 hover:text-slate-200 transition-colors mb-8">
+            <ChevronLeft className="w-5 h-5" />
+            <span className="text-sm font-semibold">Back</span>
+          </button>
+          <div className="rounded-xl bg-red-600/20 border border-red-500/40 p-4 text-center text-red-200 text-sm font-semibold">
+            Not enough questions are ready for this course yet -- try again soon.
+          </div>
+        </div>
+      </main>
+    )
   }
 
   if (!config || !q) {

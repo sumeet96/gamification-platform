@@ -682,26 +682,51 @@ function seedFromSubject(subject: string): number {
 async function buildCrosswordStage(sourceId: string, leaseId: string | null, opts: { dryRun?: boolean } = {}): Promise<StageReport> {
   const dryRun = opts.dryRun ?? false
 
-  // 1. Resolve the subject the triggering source belongs to.
-  const { rows: sourceRows } = await pool.query(`select subject from sources where id = $1`, [sourceId])
+  // 1. Resolve the subject the triggering source belongs to, and the course that owns it.
+  // course_id rides along on the same row db/027 already added it to -- never re-derived from
+  // `subject`, which db/027/db/030's own headers document as a lossy, collision-prone key (the
+  // sanitised join code, not a real course reference).
+  const { rows: sourceRows } = await pool.query(`select subject, course_id from sources where id = $1`, [sourceId])
   if (sourceRows.length === 0) {
     return { ok: false, report: { status: 'failed', reason: `source ${sourceId} not found` } }
   }
   const subject: string = sourceRows[0].subject
+  const courseId: string | null = sourceRows[0].course_id
+  // A source with no course_id (CLI-authored / pre-pilot content, per db/027's "NULLABLE,
+  // DELIBERATELY") has no course to scope a pooled board to. db/030 added crossword_boards.
+  // course_id so serving can filter on it -- a board inserted with course_id NULL would silently
+  // become invisible to every student the moment that filter ships. Refuse loudly here, before any
+  // composition or clue-minting work, rather than let that happen.
+  if (courseId == null) {
+    return {
+      ok: false,
+      report: {
+        status: 'failed',
+        reason: `source ${sourceId} (subject "${subject}") has no course_id -- refusing to build a crossword board with no course to scope it to; inserting with course_id NULL would make it invisible once serving filters on it (db/030)`,
+      },
+    }
+  }
 
-  // 2. Candidates are SUBJECT-WIDE, not source-scoped, and narrowed to APPROVED items --
+  // 2. Candidates are COURSE-WIDE, not source-scoped, and narrowed to APPROVED items --
   // DECISIONS.md "Pooled boards are authored from APPROVED items only, 18 Aug 2026", which departs
   // from the source-scoped stage above (retired_at is null only, gated at serve time instead) on
   // purpose: a pooled board's blast radius on one bad item is the whole board, not one deck's worth.
   // `page is not null` is also required here, up front, rather than left to mintClues' provenance
   // precheck -- a candidate this query admits should never need that precheck to fire.
+  // Scoped via a join to `sources` on course_id, with the same null-course_id fallback to `subject`
+  // buildConnectionsStage's candidate query already uses (below) -- never plain `subject = $1`,
+  // which upload-actions.ts's join-code sanitisation can collapse across two distinct courses (see
+  // db/030's header) and would otherwise let this query pull another course's approved items into a
+  // board this run then stamps with THIS course's id.
   const { rows } = await pool.query(
-    `select id, term, clue, page, subject, source_id
-       from content_items
-      where kind = 'term_definition' and subject = $1 and retired_at is null
-        and reviewed_at is not null and page is not null
-      order by id`,
-    [subject]
+    `select ci.id, ci.term, ci.clue, ci.page, ci.subject, ci.source_id
+       from content_items ci
+       join sources s on s.id = ci.source_id
+      where ci.kind = 'term_definition' and ci.retired_at is null
+        and ci.reviewed_at is not null and ci.page is not null
+        and (s.course_id = $1 or (s.course_id is null and ci.subject = $2))
+      order by ci.id`,
+    [courseId, subject]
   )
   if (rows.length === 0) {
     // Same bucket as the FIX 3 refusal below, and reached EARLIER in a course's life than that one
@@ -740,13 +765,18 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
   // Read outside the transaction, like the composition itself; the lease re-check after BEGIN is what
   // guards against a concurrent worker, and the retire statements below re-filter on `retired_at is
   // null` so a board retired underneath us is not double-retired.
+  //
+  // Scoped on cb.course_id, not cb.subject -- crossword_boards has carried course_id directly since
+  // db/030, so this reads it off the board row itself rather than the collision-prone subject
+  // string. The `course_id is null` fallback covers a pre-030 board that hasn't been touched (and
+  // therefore re-course_id'd) by this function since the backfill.
   const { rows: liveBoardRows } = await pool.query(
     `select cb.id, array_agg(ce.content_item_id) as item_ids, count(ce.*)::int as entry_count
        from crossword_boards cb
        join crossword_entries ce on ce.board_id = cb.id
-      where cb.subject = $1 and cb.scope = 'subject' and cb.retired_at is null
+      where (cb.course_id = $1 or (cb.course_id is null and cb.subject = $2)) and cb.scope = 'subject' and cb.retired_at is null
       group by cb.id`,
-    [subject]
+    [courseId, subject]
   )
   const candidateIds = new Set<string>(candidates.map((c: any) => c.contentItemId))
   const { retained, invalid } = classifyLiveBoards(liveBoardRows, candidateIds)
@@ -953,16 +983,18 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
       return { ok: false, report: { status: 'failed', reason: 'lease superseded before commit -- a newer worker claimed this source' } }
     }
 
-    // Currently-live pooled boards for this subject, with their entry item-id sets -- used both by
+    // Currently-live pooled boards for this course, with their entry item-id sets -- used both by
     // the per-board downgrade guard below and, after the loop, to know which siblings the newly
-    // composed set supersedes.
+    // composed set supersedes. Same cb.course_id-with-subject-fallback scoping as liveBoardRows
+    // above -- re-read inside the transaction rather than reused, same as before this fix, since a
+    // concurrent worker could have changed the live set between the pre-transaction read and BEGIN.
     const { rows: liveSubjectBoards } = await dbClient.query(
       `select cb.id, array_agg(ce.content_item_id) as item_ids, count(ce.*)::int as entry_count
          from crossword_boards cb
          join crossword_entries ce on ce.board_id = cb.id
-        where cb.subject = $1 and cb.scope = 'subject' and cb.retired_at is null
+        where (cb.course_id = $1 or (cb.course_id is null and cb.subject = $2)) and cb.scope = 'subject' and cb.retired_at is null
         group by cb.id`,
-      [subject]
+      [courseId, subject]
     )
 
     // FIX 1: absolute retention floor, alongside the per-board containment/downgrade guard below.
@@ -1016,8 +1048,10 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
       if (existing.rows.length > 0 && existing.rows[0].retired_at !== null) {
         // Same item set recomputed to a board that is retired, not live -- un-retire it rather than
         // report 'unchanged' while nothing is actually live (the MED fix the source-scoped stage
-        // already carries).
-        await dbClient.query(`update crossword_boards set retired_at = null, retired_reason = null where id = $1`, [boardId])
+        // already carries). Also stamps course_id -- a board that predates this fix (or db/030's own
+        // backfill) can come back from retirement still NULL otherwise, which is exactly the state
+        // that makes a board invisible once serving filters on course_id.
+        await dbClient.query(`update crossword_boards set retired_at = null, retired_reason = null, course_id = $2 where id = $1`, [boardId, courseId])
         liveIds.add(boardId)
         perBoardCommit.push({ boardIndex: i, boardId, status: 'restored', ...meta })
         continue
@@ -1047,9 +1081,12 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
         continue
       }
 
+      // course_id is the outer-scope value resolved (and refused-if-null) in step 1 above -- never
+      // re-derived from `board.subject`, which is a source-scoped lossy string, not a course
+      // reference.
       await dbClient.query(
-        `insert into crossword_boards (id, subject, source_id, width, height, scope) values ($1, $2, $3, $4, $5, $6)`,
-        [board.id, board.subject, board.sourceId, board.width, board.height, board.scope]
+        `insert into crossword_boards (id, subject, source_id, width, height, scope, course_id) values ($1, $2, $3, $4, $5, $6, $7)`,
+        [board.id, board.subject, board.sourceId, board.width, board.height, board.scope, courseId]
       )
       for (const e of boardEntries) {
         await dbClient.query(
@@ -1085,11 +1122,15 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
     }
 
     const finalIds = [...liveIds]
+    // Course-scoped, not subject-scoped -- this sweep retires every OTHER live 'subject' board for
+    // the course, and a bare `subject = $1` here is exactly the bug this fix closes: two distinct
+    // courses whose join codes sanitise to the same subject string would retire each other's live
+    // boards on every rebuild. Same course_id-with-subject-fallback predicate as liveBoardRows above.
     const { rows: retiredSubjectRows } = await dbClient.query(
       `update crossword_boards set retired_at = now(), retired_reason = 'superseded'
-        where subject = $1 and scope = 'subject' and retired_at is null and id <> all($2)
+        where (course_id = $1 or (course_id is null and subject = $2)) and scope = 'subject' and retired_at is null and id <> all($3)
         returning id`,
-      [subject, finalIds]
+      [courseId, subject, finalIds]
     )
     retiredSubjectBoardIds = retiredSubjectRows.map((r: any) => r.id)
 
@@ -1098,11 +1139,14 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
     // or unconditionally, could dark the crossword entirely if this run somehow ends with zero live
     // pooled boards -- the exact failure this whole package exists to fix.
     if (liveIds.size > 0) {
+      // Same course-scoping as the sweep above -- a course-blind `subject = $1` here would retire
+      // another course's legacy per-source boards the moment their sanitised subject collides with
+      // this one's.
       const { rows: retiredSourceRows } = await dbClient.query(
         `update crossword_boards set retired_at = now(), retired_reason = 'superseded'
-          where subject = $1 and scope = 'source' and retired_at is null
+          where (course_id = $1 or (course_id is null and subject = $2)) and scope = 'source' and retired_at is null
           returning id`,
-        [subject]
+        [courseId, subject]
       )
       retiredSourceScopedBoardIds = retiredSourceRows.map((r: any) => r.id)
     }

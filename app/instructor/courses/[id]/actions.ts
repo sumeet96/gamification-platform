@@ -4,6 +4,7 @@ import { getSql } from '@/lib/db/client'
 import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 import { revalidatePath } from 'next/cache'
 import { randomBytes } from 'crypto'
+import { isValidRejectionReason, DEFAULT_REJECTION_REASON, type RejectionReason } from '@/lib/instructor/rejection-reason'
 
 export async function retireItem(itemId: string, reason: string, courseId: number) {
   const instructor = await getCurrentInstructor()
@@ -37,12 +38,39 @@ export async function retireItem(itemId: string, reason: string, courseId: numbe
   }
 }
 
-export async function submitReviews(approvedIds: string[], rejectedIds: string[], courseId: number) {
+export async function submitReviews(
+  approvedIds: string[],
+  rejectedIds: string[],
+  courseId: number,
+  rejectionReason?: string
+) {
   const instructor = await getCurrentInstructor()
   if (!instructor) return { success: false, error: 'Unauthorized' }
 
   const sql = getSql()
   if (!sql) return { success: false, error: 'DB not configured' }
+
+  // Bulk rejection used to hardcode retired_reason = 'superseded' for every
+  // item, regardless of why it was actually rejected -- db/009 added that
+  // column specifically so the paper's methods section could report the
+  // distribution of rejection causes (`group by retired_reason`), and a
+  // blanket value destroys that. Every row rejected before this fix landed
+  // is permanently mislabelled -- retired_reason is not rewritten
+  // retroactively here, only going forward.
+  //
+  // Absent reason (existing callers) falls back to DEFAULT_REJECTION_REASON,
+  // not the old hardcoded 'superseded' -- see that constant's comment. A
+  // supplied reason is validated against the allowlist (lib/instructor/
+  // rejection-reason.ts, a deliberate SUBSET of what content_items'
+  // CHECK constraint permits) and refused, not silently coerced, if it
+  // isn't in it -- an unvalidated string must never reach the UPDATE.
+  let reason: RejectionReason = DEFAULT_REJECTION_REASON
+  if (rejectedIds.length > 0 && rejectionReason !== undefined) {
+    if (!isValidRejectionReason(rejectionReason)) {
+      return { success: false, error: 'Invalid rejection reason' }
+    }
+    reason = rejectionReason
+  }
 
   // Both branches below are scoped by sources.uploaded_by AND sources.course_id
   // (db/027) -- the same join the pending queue in page.tsx uses to build the
@@ -67,7 +95,7 @@ export async function submitReviews(approvedIds: string[], rejectedIds: string[]
     if (rejectedIds.length > 0) {
       await sql`
         update content_items ci
-        set reviewed_at = now(), retired_at = now(), retired_reason = 'superseded'
+        set reviewed_at = now(), retired_at = now(), retired_reason = ${reason}
         from sources s
         where ci.source_id = s.id
           and ci.id = any(${rejectedIds})
@@ -298,9 +326,10 @@ export async function updateContentItem(
     // Retire-and-replace: one statement. The retire and the replacement
     // insert either both commit or both roll back -- there is no window where
     // the old row is retired and no live row exists in its place. 'corrected'
-    // is its own retired_reason, distinct from submitReviews' 'superseded'
-    // (rejection), so analysis can tell "instructor rejected this" from
-    // "instructor corrected and replaced this" (db/026). Every calibration/
+    // is its own retired_reason, distinct from submitReviews' rejection
+    // reasons (DEFAULT_REJECTION_REASON 'under-determined', or whatever the
+    // instructor picked from the allowlist), so analysis can tell "instructor
+    // rejected this" from "instructor corrected and replaced this" (db/026). Every calibration/
     // provenance column that isn't identity (id), lifecycle (retired_at,
     // retired_reason, reviewed_at, created_at), or one of the fields this
     // edit is changing, is carried forward -- simulated_p/simulated_n/

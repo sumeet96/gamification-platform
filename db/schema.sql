@@ -444,6 +444,10 @@ create table if not exists connection_group_members (
 create index if not exists connection_group_members_item_idx
   on connection_group_members (content_item_id);
 
+-- connection_boards.course_id is added further down, by
+-- db/030_add_board_course_id.sql (folded in below the courses table, which
+-- it references and which is defined much later in this file -- see that
+-- block for the full comment).
 create table if not exists connection_boards (
   id             text primary key,
   subject        text not null,
@@ -616,6 +620,11 @@ create unique index if not exists events_guess_submitted_uidx
 -- game4-rfc-prompt.md section 4.2's fragment-entry method, so this is a
 -- single board -> entry table rather than Connections' board -> group ->
 -- member split.
+--
+-- crossword_boards.course_id is added further down, by
+-- db/030_add_board_course_id.sql (folded in below the courses table, which
+-- it references and which is defined much later in this file -- see that
+-- block for the full comment).
 create table if not exists crossword_boards (
   id             text primary key,
   subject        text not null,
@@ -976,6 +985,25 @@ create unique index if not exists courses_join_code_lower_idx on courses (lower(
 -- above, because it references courses(id) and this file is applied
 -- top-to-bottom on a fresh database.
 alter table sources
+  add column if not exists course_id bigint references courses(id);
+
+-- db/030_add_board_course_id.sql: scopes the two POOLED board tables to the
+-- course they were composed for. sources.course_id (immediately above)
+-- doesn't cover these -- crossword_boards rows with scope='subject' (db/029)
+-- have source_id NULL by design (a pooled board spans every deck, so there
+-- is no single source to join through), and connection_boards never had a
+-- source_id at all. Nullable and bigint for the same reasons as
+-- sources.course_id above: neither board-authoring path currently passes a
+-- course_id on insert, and courses.id is bigserial. db/030 backfilled every
+-- pre-existing row (live AND retired) in both tables to course 8, the one
+-- course that existed at the time, guarded to refuse rather than guess if
+-- more than one course exists when it runs -- see that file. Placed here,
+-- after courses and beside sources.course_id, for the same top-to-bottom
+-- ordering reason.
+alter table crossword_boards
+  add column if not exists course_id bigint references courses(id);
+
+alter table connection_boards
   add column if not exists course_id bigint references courses(id);
 
 -- Enrollments: maps students to courses and assigns experimental lever.

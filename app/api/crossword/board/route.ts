@@ -1,5 +1,5 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, getCurrentStudentArm } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArm, getCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS } from '@/lib/auth/board-token'
 import { selectCrosswordBoard, type EligibleCrosswordBoard } from '@/lib/games/crossword-board-select'
@@ -74,12 +74,29 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
   }
 
+  // Course scoping (20 Aug 2026, re-pointed to course_id): resolved
+  // server-side from the student's own enrollment, never a client-supplied
+  // hint -- an unscoped serve is a research-data-corrupting bug the moment a
+  // second course exists, and this fails closed (409) rather than falling
+  // back to the whole pool for a student whose course can't be resolved.
+  // Filters directly on crossword_boards.course_id (db/030) -- pooled
+  // boards (scope='subject', db/029) have source_id null by design, so
+  // there is no sources join available the way the content routes have.
+  const courseId = await getCurrentStudentCourseId()
+  if (!courseId) {
+    console.warn('crossword/board: could not resolve a course for this student, refusing to serve any board', {
+      student_id: student.id,
+    })
+    return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
+  }
+
   let allBoardRows: Array<{ id: string; subject: string; width: number; height: number }>
   try {
     allBoardRows = (await sql`
       select id, subject, width, height
       from crossword_boards b
       where retired_at is null
+        and course_id = ${courseId}
         and not exists (
           select 1 from crossword_entries ce
           join content_items ci on ci.id = ce.content_item_id

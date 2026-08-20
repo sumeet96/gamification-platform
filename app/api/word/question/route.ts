@@ -1,5 +1,5 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { selectItems, shuffle } from '@/lib/games/item-select'
 import { itemOptions } from '@/lib/games/word'
 
@@ -22,9 +22,20 @@ import { itemOptions } from '@/lib/games/word'
 // far faster than match: a 20-question round consumes 20 of the 50
 // term_definition rows, so hard exclusion would starve a student inside a
 // couple of rounds, not the ~8 boards it took to surface the same defect in
-// match. See item-select.ts for the ranking rules. Unlike match, this route
-// has no subject concept in its contract (no ?subject= param) -- every
-// eligible term_definition row is one pool.
+// match. See item-select.ts for the ranking rules.
+//
+// Course scoping (20 Aug 2026, re-pointed to course_id): this route used
+// to have no subject concept in its contract at all (no ?subject= param,
+// every eligible term_definition row across every course was one pool) --
+// fine while exactly one course existed, a cross-course leak the moment a
+// second one does. The pool is now constrained up front to the student's own
+// course, resolved server-side from their enrollment
+// (getCurrentStudentCourseId, lib/auth/current-student.ts) -- fails closed
+// rather than falling back to the unscoped pool. Scoping joins
+// content_items.source_id -> sources.course_id rather than trusting
+// content_items.subject directly: scripts/import-terms.mjs takes
+// --source-id and --subject independently, so an item's own subject column
+// can diverge from its source's course.
 //
 // WITHIN a round, though, a repeat is not just stale, it is unplayable: the
 // same item re-served after it was already answered this round 409s the
@@ -114,18 +125,33 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
   }
 
+  // Course scoping (see header): resolved server-side from the student's own
+  // enrollment, never a client-supplied hint. Fails closed on the same
+  // 'not enough term items' 409 this route already uses for a genuine
+  // content shortage -- an unresolved course IS a content shortage from
+  // this student's point of view, never a cue to fall back to the whole pool.
+  const courseId = await getCurrentStudentCourseId()
+  if (!courseId) {
+    console.warn('word/question: could not resolve a course for this student, refusing to serve any item', {
+      student_id: student.id,
+    })
+    return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
+  }
+
   let allRows: Array<{ id: string; clue: string; term: string; distractors: string[]; difficulty: number | null }>
   try {
     const rows = (await sql`
-      select id, clue, term, distractors, difficulty
-      from content_items
-      where kind = 'term_definition'
-        and term is not null and trim(term) <> ''
-        and clue is not null and trim(clue) <> ''
-        and jsonb_array_length(distractors) >= 3
-        and retired_at is null
-        and reviewed_at is not null
-        and recipe is distinct from 'connections-tile-v1'
+      select ci.id, ci.clue, ci.term, ci.distractors, ci.difficulty
+      from content_items ci
+      join sources s on s.id = ci.source_id
+      where ci.kind = 'term_definition'
+        and s.course_id = ${courseId}
+        and ci.term is not null and trim(ci.term) <> ''
+        and ci.clue is not null and trim(ci.clue) <> ''
+        and jsonb_array_length(ci.distractors) >= 3
+        and ci.retired_at is null
+        and ci.reviewed_at is not null
+        and ci.recipe is distinct from 'connections-tile-v1'
     `) as Array<{ id: string; clue: string; term: string; distractors: unknown; difficulty: number | null }>
     allRows = rows.map((r) => ({
       id: r.id,

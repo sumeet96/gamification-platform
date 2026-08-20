@@ -122,6 +122,20 @@ for (const r of rows) {
 const rowsById = new Map(rows.map((r) => [r.id, r]))
 console.log(`${rows.length} live term_definition row(s) for source_id "${sourceId}" (subject "${subject}").\n`)
 
+// --- 1b. resolve the course this source belongs to -- crossword_boards.course_id (db/030) is the
+//         real scoping key serving filters on, not `subject` (the sanitised join code, collision-
+//         prone across two courses with different join codes -- see db/030's own header). Refuse
+//         loudly rather than insert a board with course_id NULL: that migration's header names NULL
+//         here as exactly the state that makes a board invisible once serving filters on it.
+const [sourceRow] = await sql`select course_id from sources where id = ${sourceId}`
+if (!sourceRow) die(`No \`sources\` row for source_id "${sourceId}" -- cannot resolve a course_id.`)
+const courseId = sourceRow.course_id
+if (courseId == null) {
+  die(`source_id "${sourceId}" has no course_id -- refusing to author a crossword board with no ` +
+    `course to scope it to (db/030). Backfill sources.course_id for this source before authoring.`)
+}
+console.log(`Resolved course_id "${courseId}" for source_id "${sourceId}".\n`)
+
 // --- 2-4. fragment extraction, seeded placement, and attribution -- lifted verbatim into
 //          scripts/lib/crossword-author.mjs's buildPlacementPlan (see that module for the FRAGMENT
 //          COLLISION / TERM-ALREADY-HAS-AN-ENTRY decorating rules, unchanged from before). die() is
@@ -233,9 +247,9 @@ if (problems.length) {
 //         HTTP driver, same mechanism author-connections-boards.mjs uses). ---
 const queries = []
 queries.push(sql`
-  insert into crossword_boards (id, subject, source_id, width, height)
-  values (${boardId}, ${board.subject}, ${board.sourceId}, ${board.width}, ${board.height})
-  on conflict (id) do update set subject = excluded.subject, source_id = excluded.source_id, width = excluded.width, height = excluded.height
+  insert into crossword_boards (id, subject, source_id, width, height, course_id)
+  values (${boardId}, ${board.subject}, ${board.sourceId}, ${board.width}, ${board.height}, ${courseId})
+  on conflict (id) do update set subject = excluded.subject, source_id = excluded.source_id, width = excluded.width, height = excluded.height, course_id = excluded.course_id
 `)
 for (const e of boardEntries) {
   queries.push(sql`
