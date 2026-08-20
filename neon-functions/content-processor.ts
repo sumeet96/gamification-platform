@@ -22,7 +22,7 @@ import {
 } from '../scripts/lib/crossword-author.mjs'
 // Pooled (subject-wide) board composition -- docs/architecture/pooled-crossword-boards.md work
 // package 5. Pure/no-DB module, already built and unit-tested (tests/crossword-pool.test.ts).
-import { partitionIntoBoards, shouldRetainLiveBoards, RETENTION_FLOOR } from '../scripts/lib/crossword-pool.mjs'
+import { partitionIntoBoards, shouldRetainLiveBoards, RETENTION_FLOOR, classifyLiveBoards } from '../scripts/lib/crossword-pool.mjs'
 import {
   buildProposalPrompt, PROPOSAL_SCHEMA, validateProposedGroup, computeDraftGroupId,
 } from '../scripts/lib/connections-propose.mjs'
@@ -724,7 +724,57 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
   // outcome early in a course (crossword-pool.mjs's own header: "refuse, never throw"), not a crash.
   const candidates = rows.map((r: any) => ({ contentItemId: r.id, term: r.term, sourceId: r.source_id }))
   const seed = seedFromSubject(subject)
-  const { boards: composedBoards, refusals } = partitionIntoBoards(candidates, { seed })
+
+  // FIX B (docs/architecture/pooled-crossword-boards.md §6.1(b)): rebuilds are INCREMENTAL, not
+  // destructive. Board ids derive from their item set, so before this every pool change recomposed
+  // everything -- the 18 Aug run retired two perfectly valid boards and minted two replacements. In
+  // a live course that means an instructor uploading a deck mid-week replaces every crossword in the
+  // course, and any student mid-board loses their place on the next refresh.
+  //
+  // So: classify what is already live FIRST. A board whose every entry is still live, approved and
+  // page-bearing is RETAINED untouched -- same id, not retired, not rewritten -- and only the
+  // remaining terms compose additional boards. Retained boards are passed to partitionIntoBoards as
+  // `preplacedBoards` so their terms count as already-used, which is what keeps the <=20% repeat rule
+  // true across the WHOLE served set rather than only within this run's new boards.
+  //
+  // Read outside the transaction, like the composition itself; the lease re-check after BEGIN is what
+  // guards against a concurrent worker, and the retire statements below re-filter on `retired_at is
+  // null` so a board retired underneath us is not double-retired.
+  const { rows: liveBoardRows } = await pool.query(
+    `select cb.id, array_agg(ce.content_item_id) as item_ids, count(ce.*)::int as entry_count
+       from crossword_boards cb
+       join crossword_entries ce on ce.board_id = cb.id
+      where cb.subject = $1 and cb.scope = 'subject' and cb.retired_at is null
+      group by cb.id`,
+    [subject]
+  )
+  const candidateIds = new Set<string>(candidates.map((c: any) => c.contentItemId))
+  const { retained, invalid } = classifyLiveBoards(liveBoardRows, candidateIds)
+  const retainedIds = retained.map((b: any) => b.id)
+  const invalidIds = invalid.map((b: any) => b.id)
+  const candidateById = new Map<string, any>(candidates.map((c: any) => [c.contentItemId, c]))
+  const preplacedBoards = retained.map((b: any) => b.item_ids.map((id: string) => candidateById.get(id)))
+
+  const { boards: composedBoards, refusals } = partitionIntoBoards(candidates, { seed, preplacedBoards })
+
+  // Retaining every live board and composing nothing new is a SUCCESS, not a refusal: the served set
+  // is already everything the pool supports. Returning the refusal path here would report
+  // 'pending-pool' on a course whose crossword is working perfectly, and re-mint clues for boards
+  // that already exist.
+  if (composedBoards.length === 0 && retained.length > 0) {
+    return {
+      ok: true,
+      report: {
+        status: 'unchanged',
+        subject,
+        boardsRetained: retained.length,
+        retainedBoardIds: retainedIds,
+        boardsLive: retained.length,
+        reason: refusals[0]?.message ?? 'every live board is still valid and the remaining pool supports no further board',
+        refusals,
+      },
+    }
+  }
 
   if (composedBoards.length === 0) {
     const reason = refusals[0]?.message ?? 'partitionIntoBoards composed zero boards'
@@ -927,7 +977,11 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
     // TOTAL entries currently live for the subject, deliberately board-count-agnostic (2 boards
     // legitimately becoming 3 must not trip this). shouldRetainLiveBoards/RETENTION_FLOOR are pure
     // and unit-tested directly in tests/crossword-pool.test.ts.
-    const incomingTotal = prepared.reduce((sum, p) => sum + p.meta.kept, 0)
+    // Retained boards count toward `incomingTotal`: they ARE part of what this run leaves live, and
+    // omitting them would make an incremental rebuild (retain 2, add 1) look like a catastrophic
+    // shrink and trip the circuit breaker on a run that grows the served set.
+    const retainedTotal = retained.reduce((sum: number, l: any) => sum + l.entry_count, 0)
+    const incomingTotal = prepared.reduce((sum, p) => sum + p.meta.kept, 0) + retainedTotal
     const liveTotal = liveSubjectBoards.reduce((sum: number, l: any) => sum + l.entry_count, 0)
     if (shouldRetainLiveBoards(incomingTotal, liveTotal)) {
       await dbClient.query('ROLLBACK')
@@ -1012,6 +1066,24 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
     // the old "item set changed -> retire whatever was previously live for this source" step, scoped
     // to (subject, scope='subject') rather than a single source_id since a subject can now carry many
     // live boards at once.
+    // Retained boards are part of the final live set and must NEVER appear in the retire sweep below
+    // -- that sweep retires every subject board not in `finalIds`, so omitting a retained id here
+    // would retire the very boards FIX B exists to preserve.
+    for (const id of retainedIds) liveIds.add(id)
+
+    // Boards classified INVALID (an entry has been retired or un-approved since the board was built)
+    // are retired explicitly, and as 'member-retired' rather than 'superseded': the board did not
+    // lose a contest with a newer one, a member went away underneath it. `retired_reason` is a
+    // growable allowlist precisely so the paper's methods section can group by it, so the distinction
+    // is worth keeping accurate rather than collapsing everything into 'superseded'.
+    if (invalidIds.length > 0) {
+      await dbClient.query(
+        `update crossword_boards set retired_at = now(), retired_reason = 'member-retired'
+          where id = any($1) and retired_at is null`,
+        [invalidIds]
+      )
+    }
+
     const finalIds = [...liveIds]
     const { rows: retiredSubjectRows } = await dbClient.query(
       `update crossword_boards set retired_at = now(), retired_reason = 'superseded'
@@ -1050,6 +1122,13 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
       subject,
       boardsComposed: composedBoards.length,
       boardsLive: liveIds.size,
+      // FIX B bookkeeping: retained/added/retired are reported separately so an instructor (and the
+      // next reader of games_report) can tell "added one board for the new deck, left the other two
+      // alone" from "rebuilt everything", which the old report could not express.
+      boardsRetained: retained.length,
+      retainedBoardIds: retainedIds,
+      boardsRetiredInvalid: invalidIds.length,
+      retiredInvalidBoardIds: invalidIds,
       perBoard: perBoardCommit,
       boardsSkipped: skipped,
       refusals,

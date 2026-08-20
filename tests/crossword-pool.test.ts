@@ -20,6 +20,7 @@ import {
   MIN_DISTINCT_SOURCES,
   shouldRetainLiveBoards,
   RETENTION_FLOOR,
+  classifyLiveBoards,
 } from '../scripts/lib/crossword-pool.mjs'
 
 type Candidate = { contentItemId: string; term: string; sourceId: string }
@@ -191,4 +192,103 @@ test('shouldRetainLiveBoards: a custom floor overrides RETENTION_FLOOR', () => {
 
 test('RETENTION_FLOOR is the documented 80%', () => {
   assert.equal(RETENTION_FLOOR, 0.8)
+})
+
+// --- FIX A / FIX B (docs/architecture/pooled-crossword-boards.md §6.1), added 20 Aug 2026 after
+// live operation exposed both. Written from the CORRECTED numbers: the pool that these tests call
+// "live now" is the post-Session-7-backfill one (54 across 5), not the 46-across-4 shape the
+// fixtures above use.
+
+const deckPool = (decks: Record<string, number>): Candidate[] => {
+  const out: Candidate[] = []
+  let n = 0
+  for (const [sourceId, count] of Object.entries(decks)) {
+    for (let i = 0; i < count; i++) out.push({ contentItemId: `i${n++}`, term: `t${n}`, sourceId })
+  }
+  return out
+}
+
+/** Symmetric shared count: entries on this board that ALSO appear on any other board. This is the
+ *  rule as stated ("pick an entry at random, <=20% chance it is shared"), and deliberately NOT
+ *  "entries this board borrowed" -- a board's own fresh term, later borrowed by another board,
+ *  becomes shared from this board's side too. Counting only borrowings let a heavy donor finish
+ *  with 6 shared entries against a cap of 4. */
+const sharedCount = (boards: Candidate[][], i: number): number => {
+  const others = new Set(boards.filter((_: Candidate[], j: number) => j !== i).flat().map((c: Candidate) => c.contentItemId))
+  return boards[i].filter((c: Candidate) => others.has(c.contentItemId)).length
+}
+
+const assertAllConstraints = (boards: Candidate[][]): void => {
+  boards.forEach((b: Candidate[], i: number) => {
+    assert.equal(b.length, BOARD_SIZE, `board ${i} must hold exactly ${BOARD_SIZE} terms`)
+    assert.equal(new Set(b.map((c) => c.contentItemId)).size, b.length, `board ${i} repeats a term within itself`)
+    const bySource = new Map<string, number>()
+    for (const c of b) bySource.set(c.sourceId, (bySource.get(c.sourceId) ?? 0) + 1)
+    assert.ok(Math.max(...bySource.values()) <= MAX_PER_SOURCE,
+      `board ${i} draws more than ${MAX_PER_SOURCE} from one deck`)
+    assert.ok(bySource.size >= MIN_DISTINCT_SOURCES,
+      `board ${i} spans fewer than ${MIN_DISTINCT_SOURCES} decks`)
+    assert.ok(sharedCount(boards, i) <= MAX_REPEATS_PER_BOARD,
+      `board ${i} shares ${sharedCount(boards, i)} terms with other boards, cap ${MAX_REPEATS_PER_BOARD}`)
+  })
+}
+
+test('FIX A: 54 terms across 5 decks yields 3 boards, not 2', () => {
+  // The defect: fresh-first drawing filled boards 0 and 1 with 20 fresh each (40 of 54), leaving 14
+  // -- one short of the 16 a third board needs -- so a feasible 3-board split was reported
+  // infeasible and 14 usable terms went unused. 3 boards need only 48 unique (16 each, the other 4
+  // may be repeats), which 54 comfortably covers.
+  const { boards } = partitionIntoBoards(
+    deckPool({ BigData: 17, Blockchain: 14, Thoughtworks: 8, Cloud: 8, Case: 7 }), { seed: 42 })
+  assert.equal(boards.length, 3)
+  assertAllConstraints(boards)
+})
+
+test('FIX A: the pre-backfill 46-across-4 pool still yields exactly 2', () => {
+  // Guards against "maximise boards" turning into "manufacture boards": 46 unique cannot support 3
+  // (48 needed), and the fix must not start over-spending the repeat budget to fake one.
+  const { boards, refusals } = partitionIntoBoards(
+    deckPool({ BigData: 17, Blockchain: 14, Cloud: 8, Case: 7 }), { seed: 42 })
+  assert.equal(boards.length, 2)
+  assert.equal(refusals[0].reason, 'insufficient-unique-terms')
+  assertAllConstraints(boards)
+})
+
+test('FIX A: the repeat cap is symmetric, and holds at course-end scale', () => {
+  // 180 across 20 decks. The asymmetric count passed here while boards genuinely carried 5 and 6
+  // shared entries, so this asserts the symmetric rule directly.
+  const { boards } = partitionIntoBoards(
+    deckPool(Object.fromEntries([...Array(20)].map((_, i) => [`d${i}`, 9]))), { seed: 42 })
+  assert.ok(boards.length >= 9, `expected at least 9 boards from 180 terms, got ${boards.length}`)
+  assertAllConstraints(boards)
+})
+
+test('FIX B: preplaced boards make their terms count as already-used', () => {
+  const pool = deckPool({ BigData: 17, Blockchain: 14, Thoughtworks: 8, Cloud: 8, Case: 7 })
+  const { boards: first } = partitionIntoBoards(pool, { seed: 42 })
+  // Re-run with board 0 retained. It must not be returned again, and the newly composed boards must
+  // respect the repeat cap against it -- otherwise the <=20% rule would hold only within a run.
+  const { boards: rest } = partitionIntoBoards(pool, { seed: 42, preplacedBoards: [first[0]] })
+  const retainedIds = new Set(first[0].map((c: Candidate) => c.contentItemId))
+  for (const b of rest as Candidate[][]) {
+    const borrowed = b.filter((c: Candidate) => retainedIds.has(c.contentItemId)).length
+    assert.ok(borrowed <= MAX_REPEATS_PER_BOARD,
+      `a new board borrowed ${borrowed} terms from the retained board, cap ${MAX_REPEATS_PER_BOARD}`)
+  }
+  assertAllConstraints([first[0], ...rest])
+})
+
+test('FIX B: classifyLiveBoards retains only boards whose every entry survives', () => {
+  const live = [
+    { id: 'keep', item_ids: ['a', 'b'], entry_count: 2 },
+    { id: 'drop', item_ids: ['a', 'gone'], entry_count: 2 },
+  ]
+  const { retained, invalid } = classifyLiveBoards(live, new Set(['a', 'b']))
+  assert.deepEqual(retained.map((b: { id: string }) => b.id), ['keep'])
+  assert.deepEqual(invalid.map((b: { id: string }) => b.id), ['drop'])
+})
+
+test('FIX B: classifyLiveBoards accepts an array of ids as well as a Set', () => {
+  const { retained } = classifyLiveBoards([{ id: 'x', item_ids: ['a'], entry_count: 1 }], ['a'])
+  assert.deepEqual(retained.map((b: { id: string }) => b.id), ['x'])
 })
