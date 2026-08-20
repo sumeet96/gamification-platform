@@ -15,10 +15,12 @@ spine; the quiz is one tile in it. `app/dashboard/page.tsx` renders one tile per
 each scores. Six tiles are enabled and **one upload now builds content for all six** — `POST /boards`
 in the Neon compute function is self-triggered after content generation (`HANDOFF.md` §36).
 **Serving is gated on approval**: pool routes filter `reviewed_at` per row, board routes exclude a
-whole board if any tile is unapproved. So **crossword is currently dark** — 1 board, 17 entries, one
-of them ("Industry 4.0") unapproved. Connections has 2 boards plus 10 auto-proposed **draft groups**
-a human must assemble; drafts are `connection_groups` rows unlinked to any board. **Nothing has been
-opened in a browser.** A "keep going → next round" loop drives persistence. **Per-question event
+whole board if any tile is unapproved. **Crossword is live as of 20 Aug 2026 — 3 boards, pooled
+across every deck rather than bound to one** (`scope='subject'`, `source_id` null; `db/029`,
+`scripts/lib/crossword-pool.mjs`, `docs/architecture/pooled-crossword-boards.md`). Connections has 3
+boards plus 6 auto-proposed **draft groups** a human must assemble; drafts are `connection_groups`
+rows unlinked to any board. **Nothing has been opened in a browser** — every claim about a working
+tile is database- and API-level only, and three packages have passed every static check while broken. A "keep going → next round" loop drives persistence. **Per-question event
 logging is the research dataset** — the deliverable, not a byproduct.
 
 Pilot: Prof. Singh's Digital Transformation course (~20 sessions), 110 students (confirmed 11 Aug 2026), from
@@ -60,11 +62,10 @@ generous is a 2× time dilation of tight. Until 15 Aug there was **no assignment
 picked their own lever per round in client state, and `experimental_arm` was a hardcoded `'none'`
 that nothing read. Design and rationale: `DECISIONS.md` § "The experimental contrast".
 
-**The pilot database has content and pre-pilot test data as of 17 Aug 2026** — 1 instructor, 1 course
-(id `8`, `DT-2026`), 9 sources, 81 items. Also **110 dummy roster rows, 1 dummy student (Aarav
-Sharma, roll G25001, arm `time-generous`) and ~95 events from the developer's own testing** — all
-deliberate, none of it real. **No real student has signed up; the point of no return has NOT passed.**
-Do not read the roster or the enrolled arm as live research data. Vercel runs on it. `HANDOFF.md` §33.
+**The pilot database holds content plus deliberate pre-pilot test data** (20 Aug 2026): 1 instructor,
+1 course (id `8`, `DT-2026`), 9 sources, 81 items — and 110 dummy roster rows, 1 dummy student with an
+arm assigned, ~95 self-test events. None of it is real. **No real student has signed up; the point of
+no return has NOT passed.** Do not read the roster or that arm as research data. `HANDOFF.md` §33.
 
 **Three things still need Prof. Singh**, because they shape what the paper can claim: dose rather
 than timer-vs-no-timer, the 2× magnitude, and that crossword's net score is arm-confounded so

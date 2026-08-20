@@ -2235,3 +2235,72 @@ it was still running, so it later found the feature in `git log`, concluded anot
 independently, and reported a duplicate-run incident. There was no second agent. The lesson is on the
 orchestrator side: committing an agent's files mid-run makes the agent's own view of the repository
 incoherent, and produces confident, wrong incident reports. Wait for completion before committing.
+
+## 37. Crossword goes pooled — and three of this session's own premises were wrong (18–20 Aug 2026)
+
+The session opened on a bug report — "nothing happens when I click Rebuild games" — and ended with
+crossword serving three boards for the first time. Almost none of the value is in the diff.
+
+**The button was working.** It had run across 8 sources that morning. On the one source with a board
+it reported `unchanged`, which is indistinguishable on screen from a dead button, because board ids
+derive from their item set and rebuilding the same items is correctly a no-op. On every other source
+the crossword stage was *failing*, wholesale: `only 0 entr(y/ies) survived clue-minting, need >= 6`.
+
+**"Gemini is failing" was wrong.** Every clue mint reported `clue-mint-failed`, which reads like a
+provider problem. Reproducing it locally through `spike-data/repro-crossword-stage.mjs` showed
+`Tokens: 0 in, 0 out` — the model was never called. The minter refuses any item without a `page` to
+ground a clue in, and 4 of 5 sources had none. `scripts/backfill-provenance.mjs` — whose own header
+already said *"This is why crossword clue minting is blocked today"* — had simply never been run on
+them. 62 fields backfilled, coverage 18/56 → 47/56, and 3/3 clues minted where it had been 0/3.
+**Zero tokens is evidence a precondition failed, not that a provider did.**
+
+**Two earlier diagnoses in `CURRENT_STATE.md` were wrong and were corrected in place.** It recorded
+crossword as dark because an item was *unapproved*; the item was approved and **retired**. It then
+recorded that as a mutual-supersession bug; in fact `submitReviews` stamps **every** rejection with
+`retired_reason = 'superseded'`, and both Industry 4.0 items carried the identical timestamp — one
+Reject submission. The real defect that trace exposed is narrower and still open: that hardcoding
+destroys the group-by `db/009` promises the paper's methods section, and it is unrecoverable
+retroactively.
+
+**The user's design argument was half right, and the checking mattered.** They argued per-deck
+crosswords are too thin and that mixing decks is better cognitively. The density half is measured and
+correct — 7–17 terms/deck against a 6-entry floor, versus the 9–33 `db/013` was scoped on. The
+pedagogical half did **not** survive: `docs/literature/interleaving-and-spaced-practice.md` found
+interleaving requires *confusable* items (Rohrer 2012), while these terms are chosen to be topically
+distinct, and Brunmair & Richter (2019) found word-based material is the one category where
+**blocking beat interleaving**. The design shipped anyway on density plus spacing, with the claim
+narrowed. Had the note not been commissioned, an unsupported claim would have reached the paper.
+
+**Reviews and live runs caught six defects static checks did not.** An adversarial pass found the
+downgrade guard was dead on any real upload (containment only holds when the pool is unchanged), that
+minting ran *before* the idempotency check (~320 wasted model calls across one 8-source burst), and
+that the first weeks of the pilot would report `failed` for a pool that is merely still growing.
+Live operation then exposed two more: composition undercounted boards (54 terms yielding 2 where 3
+fit), and the repeat cap was **asymmetric** — it counted only terms a board borrowed, missing the
+mirror case where a board's own term is borrowed by another, so boards at course-end scale genuinely
+carried 5 and 6 shared entries against a cap of 4. That one was silently violating a user constraint.
+
+**A subagent died mid-task on a weekly limit**, reporting it had found a fairness bug and intended to
+"rotate the board processing order". Its `crossword-pool.mjs` work was on disk; `content-processor.ts`
+was untouched; no tests were updated. Its diagnosis was also wrong — rotation would not have helped.
+Pass 1 let each board fill *completely* with fresh terms (20/20/14), leaving the last needing 6
+repeats against a cap of 4; dealing fresh terms evenly (18/18/18) fixed it. **Check what a dead agent
+wrote, and re-derive its diagnosis rather than resuming from it.**
+
+**A one-time recomposition was needed because the two fixes conflict.** Incremental rebuild retains
+valid boards; the live boards had been composed by the older algorithm and were still valid, so the
+third board could never appear. Retiring them once — while no real students exist — was the cheap
+moment. It is not repeatable: it darkens crossword for a rebuild and changes every board id.
+
+**Codex Sol 5.6 was consulted on the auth refactor and returned nothing.** It verified independently
+(read the tree for stale callers, ran the suite itself) and concluded "no actionable regression", but
+did not engage with the abstraction question it was sent. The steering limitation is the cause and it
+behaved exactly as `CLAUDE.md` warns. Thin return for premium spend; `sol-consult` is the right
+instrument for a design question, not `codex-review`.
+
+Also shipped: `lib/auth/session.ts` and `board-token.ts` had byte-identical private copies of the
+signed-envelope logic, including two copies of a constant-time comparison. Extracted behind
+`signPayload`/`verifySignedPayload`, with `tests/auth-wire-format.test.ts` reimplementing the original
+envelope to prove the bytes are unchanged. A whole-codebase simplification sweep found little else:
+`lib/` is 51% comments, and what reads as a 76-line function is usually 6 lines under a long
+rationale. **The codebase is documented, not bloated.**
