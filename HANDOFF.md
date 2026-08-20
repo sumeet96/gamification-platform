@@ -2428,3 +2428,73 @@ studying gamification while being gamified. They will recognise points, streaks 
 course concepts. That is a demand-characteristics risk for any engagement outcome, and it is also
 arguably interesting in its own right. It belongs in the same brief to Prof. Singh as the
 still-undecided independent variable.
+
+## 40. Course-scoping the serve path — and three specs that were wrong (20 Aug 2026)
+
+The pivot in §39 made a latent bug live: **every content-serving route ignored which course the
+student belonged to.** With one course that is invisible. With two it hands students another course's
+content and writes cross-course rows into the event log, which is the deliverable.
+
+`crossword/board` and `connections/board` selected every live board in their tables. `questions`
+filtered on a **client-supplied `?subject=`** and served the whole pool when it was absent, above a
+comment admitting the assumption: *"there is currently exactly one subject in content_items, so 'no
+filter' and 'filter to that one subject' return the same rows."* An assumption with an expiry date,
+and §39 was the expiry.
+
+**The fix took four review passes because three of my own specs were wrong.** Recording that plainly,
+because the pattern is more useful than the diff.
+
+1. *I named three routes; there were five.* `match/board` and `word/question` also read
+   `content_items` unscoped. The builder scoped exactly the three it was given and the fix would have
+   shipped looking complete while two of six tiles still leaked. Found by checking the callers rather
+   than accepting "done".
+2. *I told a builder "carry the course through to the insert" and explicitly said not to touch the
+   retain/add/retire logic.* It complied. Codex then found that the crossword stage still selected
+   candidates, classified live boards, compared retention and **retired boards** by `subject` — so a
+   board was course-*tagged* while being built from, and retiring against, a subject-keyed pool. The
+   retirement half was destructive, not merely leaky.
+3. *I priced "scope by `course_id`" as "a migration across several content tables" and the user chose
+   the cheaper option on that basis.* `sources.course_id` already existed — `db/027` added it — and
+   `content_items.source_id` is `not null`, so three of the five routes needed **no migration at
+   all**. Worse, `db/027`'s own header had already documented and rejected `sources.subject` as a
+   course key, citing the identical `"DT 2026"` / `"DT2026"` collision Codex independently rediscovered.
+   The first implementation contradicted a ruling the repo had already written down. Corrected the
+   pricing, the user revised the choice, and the work was redone on `course_id`.
+
+**The worst defect found was not the leak.** `formConnectionsBoard`'s
+`on conflict (id) do update set course_id = excluded.course_id` could re-point an existing board from
+one course to another — silently rewriting the course attribution of every `board_served` and
+`guess_submitted` event already logged against it. Dataset corruption rather than access control.
+`course_id` is now deliberately absent from that `SET`, so it is structurally impossible.
+
+**Two things the reviews cleared, worth not re-litigating:** the `content_items → sources` inner join
+cannot drop rows (`source_id` is `not null` with an FK), and `cache()` cannot leak across requests.
+And one claim was **retracted**: an earlier finding that `generate-questions.mjs`/`generate-terms.mjs`
+creating null-`course_id` sources was an armed yield trap turned out not to be — no script writes
+`reviewed_at`, and the review queue is course-scoped, so those items were already unservable.
+
+**Deploy order is now a rule.** `db/030` (board `course_id`) applied first, then
+`npx neonctl deploy`, then the app. The reverse leaves the *old* compute function composing boards
+with no `course_id` write: `buildBoards` still reports `gamesStatus = 'ready'` with a success payload
+while students get a board that never appears. Silent on both sides — the worst shape a failure can
+take. All three steps were done in that order this session and verified.
+
+**Yield was checked, not just precision.** `AGENTS.md` records four prior instances of an over-strict
+guard destroying yield; a `course_id` filter over rows that might be null is exactly that risk.
+`spike-data/yield-check-all-routes.mjs` logs in as a real student and asserts every re-scoped route
+still returns rows — quiz 14, crossword 19, connections 16, match 6, word 1 — and crossword was
+played in a browser at both viewports afterwards.
+
+**Also shipped:** a course-level "Recompose boards" control, because recomposition was triggered by
+an upload and never by an approval, so approving a batch after a build finished left no way to pull
+those items into a board short of uploading another deck — a gap that matters far more under a
+cadence of vault snapshots. Its first placement passed every assertion and looked wrong in the
+screenshot (the narrow sidebar wrapped both the heading and the button onto two lines each); moved to
+a full-width control at the foot of the panel. §38's lesson, immediately re-earned.
+
+**Left knowingly undone:** `events` still has no `course_id`, and `getCurrentStudentCourseId` pins a
+student to their earliest enrollment. The user confirmed students **may be on both rosters**, which
+makes both real: the event log cannot attribute a row to a course, and a dual-enrolled student can
+never reach their second course's content. There is a further consequence nobody has ruled on —
+`course_enrollments.experimental_arm` is per-enrollment, so such a student is randomised **twice**
+and could experience both arms of the manipulation.

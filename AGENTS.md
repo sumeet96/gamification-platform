@@ -97,6 +97,13 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
   deck was committed by accident on 1 Aug and had to be amended out. Stage files by name.
 - **Student-derived data never goes to Chinese-hosted endpoints.** Non-student calls (question
   drafts from course material) may use cheap open-model providers.
+- **Never key anything on `sources.subject`.** It is the join code run through
+  `replace(/[^a-zA-Z0-9_-]/g,'')`, so `"DT 2026"` and `"DT2026"` collapse to one string. `db/027`
+  rejected it as a course key and a 20 Aug fix that used it anyway was caught by two reviews. Content
+  serving scopes on `course_id`, resolved server-side from `course_enrollments` (`HANDOFF.md` §40).
+- **Deploy the Neon function BEFORE the app, never after.** `npx neonctl deploy` then Vercel. The
+  reverse leaves the old function composing boards the new serving filter cannot see, while the
+  instructor sees `gamesStatus = 'ready'` — silent on both sides.
 - **Ask before adding dependencies or paid services.**
 - **Scoring is server-side, off the DB, always.** Never trust a client-supplied score, mistake
   count, membership, or terminal state. The client bundle must never contain an answer key.
