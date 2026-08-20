@@ -19,9 +19,11 @@ whole board if any tile is unapproved. **Crossword is live as of 20 Aug 2026 —
 across every deck rather than bound to one** (`scope='subject'`, `source_id` null; `db/029`,
 `scripts/lib/crossword-pool.mjs`, `docs/architecture/pooled-crossword-boards.md`). Connections has 3
 boards plus 6 auto-proposed **draft groups** a human must assemble; drafts are `connection_groups`
-rows unlinked to any board. **Nothing has been opened in a browser** — every claim about a working
-tile is database- and API-level only, and three packages have passed every static check while broken. A "keep going → next round" loop drives persistence. **Per-question event
-logging is the research dataset** — the deliverable, not a byproduct.
+rows unlinked to any board. **Browser-verified 20 Aug 2026** (`HANDOFF.md` §38, screenshots in
+`spike-data/shots/`): instructor flow, signup, dashboard and a crossword board play at desktop and
+phone viewports. The other five tiles have never been opened as a student and remain API-level
+claims. A "keep going → next round" loop drives persistence. **Per-question event logging is the
+research dataset** — the deliverable, not a byproduct.
 
 Pilot: Prof. Singh's Digital Transformation course (~20 sessions), 110 students (confirmed 11 Aug 2026), from
 mid-Sept 2026. Budget is ~400–450 hours over six months and near-zero cash. Resist scope creep.
@@ -106,10 +108,12 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 - **When a design decision changes, delete the machinery it obsoleted** — except where `DECISIONS.md`
   says otherwise (the adaptive lever is parked deliberately, not dead).
 - **Exercise the artifact against real data before believing a package is done.** Static review and
-  unit tests are necessary and not sufficient. Three packages have passed every static check while
-  broken: A1 locked a student out after 8 boards, A3 computed a value and never sent it, and A5
-  passed eleven live API checks while the board was literally unplayable. **API-level verification
-  is structurally blind to UI failure — open a browser.**
+  unit tests are necessary and not sufficient. **Four** packages have passed every static check
+  while broken: A1 locked a student out after 8 boards, A3 computed a value and never sent it, A5
+  passed eleven live API checks while unplayable, and signup's stray `required` attributes stopped
+  the form ever reaching the network. **API-level verification is structurally blind to UI failure —
+  open a browser**; `spike-data/browser-walkthrough.mjs` and `student-crossword-walkthrough.mjs`
+  drive both flows (gitignored).
 - **An over-rejecting validator is not automatically the safe direction.** A guard that is too
   strict destroys yield as surely as a loose one lets bad data through. Check yield, not just
   precision. Four instances so far.

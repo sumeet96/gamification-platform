@@ -6,158 +6,157 @@
 
 ## Where we are
 
-**Crossword is live for the first time, and it is now pooled across decks rather than bound to one.**
-Three `scope='subject'` boards serve: `763cdbd4b532` (27x16, 18 entries), `3bb196f2c8de` (20x21, 18)
-and `5d8901fb1085` (33x12, 19). Each spans all five decks, all 54 usable terms are in play, and every
-per-source board is retired. Verified against the deployed function and the serve route's own
-predicate — not inferred from a 200.
+**The artifact has been opened in a browser for the first time, and it works.** Both the instructor
+flow and the student flow were driven end to end with Playwright against the running dev server and
+the pilot Neon DB. Twenty checks pass across a desktop (1280×900) and a phone (390×844) viewport.
+Screenshots are on disk in `spike-data/shots/` — they are the first visual evidence this project has
+ever had, and they are worth looking at before trusting any prose here.
 
-**What actually unblocked crossword was page provenance, not approval.** Clue minting refuses any item
-with no `page` to ground a clue in, and 4 of 5 sources had none, so every item was rejected *before a
-model was ever called* (0 tokens — which is why it looked like a Gemini fault). 62 provenance fields
-were backfilled; coverage went 18/56 → 54/56 terms.
+**Verified working, seen rendered, not inferred from a 200:** the instructor course page (upload
+panel, review queue at 11 pending / 68 approved, Game Boards panel with all 9 sources), the
+Connections instructor page (Existing Boards, Draft Groups, edit affordances), student signup, the
+dashboard (six enabled tiles, Fill-in-the-Blanks and Wordle correctly "Coming Soon"), and **a pooled
+crossword board fully playable at both viewports** — 17 across, 13 down, active-clue highlight, zoom
+control, Check/Solve, clues visibly spanning multiple decks.
 
-**Nothing has been opened in a browser. Still.** Every claim above is database- and API-level. This
-project has shipped three packages that passed every static check while broken, including a board that
-passed eleven live API checks while unplayable. The boards are 27, 20 and 33 columns wide — mobile
-viewport is unverified and is the single largest untested risk.
-
-Also this session: the two auth token modules were de-duplicated behind one signed envelope, and a
-whole-codebase simplification sweep found the code is **not** substantially over-engineered (see
-"Do not redo").
+**One real defect was found and fixed** (`2eb2636`): four student-signup fields were `required` in
+the DOM but optional in the API. Everything else that failed was either a bug in the test harness or
+transient Neon flakiness. **The mobile risk turned out smaller than feared** but is not zero — see
+"Open questions".
 
 ## Working tree
 
-- Branch `main`, **in sync with `origin/main` and fully pushed**, clean apart from the deliberate
-  untracked `docs/meeting/Aug 11 at 4-03 PM.m4a`.
+- Branch `main`, in sync with `origin/main` and fully pushed.
+- Clean apart from the deliberate untracked `docs/meeting/Aug 11 at 4-03 PM.m4a`.
 - Last three commits:
-  - `431aaab` docs: checkpoint 20 Aug — crossword pooled and live, and three wrong premises
-  - `23115f7` docs: 3 pooled crossword boards live after a one-time recomposition
-  - `c28d4e1` fix: maximise board count, and make rebuilds incremental instead of destructive
-  - (`ac4ce11`, the system-flow diagram for professor review, is not from this session)
+  - `<docs commit>` docs: checkpoint 20 Aug — first browser run, and the app was fine
+  - `2eb2636` fix: signup required four fields the API treats as optional  ← this session
+  - `7a31b84` docs: point the checkpoint at its own commit
 - **593 tests pass. `npx tsc --noEmit` clean.** `npm run build` is NOT a type gate.
-- **`spike-data/` is gitignored.** Every diagnostic script written this session lives there and will
-  NOT survive a fresh clone: `verify-serving.mjs`, `check-shared.mjs`, `pool-check.mjs`,
-  `verify-connections-boards.mjs`, `verify-crossword-eligibility.mjs`, `page-coverage.mjs`,
-  `pool-size.mjs`, `watch-boards.mjs`, `recompose-once.mjs`, `browser-walkthrough.mjs`,
-  `repro-stage2.mjs`. They are worth re-reading before rewriting anything similar.
-- `.env.local.bak-predeploy-18aug` exists (contains secrets, gitignored). Delete when satisfied.
+- **`spike-data/` is gitignored** — the two walkthrough scripts below will NOT survive a fresh clone.
 
 ## In progress right now
 
-**Nothing is mid-edit.** The pooled-crossword package (work packages 1–6 of
-`docs/architecture/pooled-crossword-boards.md`) is complete, deployed and verified.
+**Nothing is mid-edit.** The signup fix is committed, reviewed by both `reviewer` and `codex-review`,
+and the one MED finding is addressed in the same commit.
 
-**Work package 7 — browser verification — has never been run.** `spike-data/browser-walkthrough.mjs`
-is written and its module-resolution chain is verified working: it reaches `chromium.launch()` and
-drives the login page. It is blocked on exactly two things:
+The immediate loose end is that `2eb2636` is **unpushed**. `git push` is the next mechanical step.
 
-1. **Instructor credentials.** There is no seed account. `WALKTHROUGH_EMAIL` / `WALKTHROUGH_PASSWORD`
-   must be supplied. Creating one via `/api/auth/signup` + `PROFESSOR_INVITE_SECRET` would add a
-   second instructor to the pilot DB.
-2. **A prod-DB-vs-branch decision** for `--writes` mode. The dev server points at the pilot database,
-   so the button-clicking half writes real content. Read-only mode is safe against prod.
+Two browser harnesses now exist and both pass. Neither is in git:
 
-The chromium download is NOT a blocker any more — the script prefers `channel: 'chrome'` and uses the
-installed Chrome.
+- `spike-data/browser-walkthrough.mjs` — instructor flow. Read-only by default.
+  `WALKTHROUGH_EMAIL=sumeet.ndri@gmail.com WALKTHROUGH_PASSWORD=… node spike-data/browser-walkthrough.mjs`
+- `spike-data/student-crossword-walkthrough.mjs` — signup → dashboard → crossword, desktop **and**
+  phone viewport, with console-error capture.
+  `STUDENT_EMAIL=… STUDENT_PASSWORD=… STUDENT_ROLL=… node spike-data/student-crossword-walkthrough.mjs`
+  Flags: `--skip-signup` (log in as an existing account), `--minimal` (leave all four optional
+  demographic fields blank — the standing regression check for `2eb2636`).
 
-## Deployment state
-
-`neon-functions/content-processor.ts` is deployed and **current** as of `c28d4e1`. Deploy with:
-
-```
-npx neonctl deploy --project-id withered-lab-66603855 --env .env.local --update-existing
-```
-
-- `--env .env.local` is **required**; neonctl does not read it on its own.
-- It rewrites 7 variables in `.env.local`. Back it up, and confirm `DATABASE_URL` is still the
-  **pooled** host afterwards. Verified fine all four times.
-- **Claude Code cannot run this** — the permission classifier blocks it. A human must run it (in
-  Claude Code, prefix with `!`).
+Both need the dev server up on `:3000` and drive the **installed Chrome** (`channel: 'chrome'`), so
+no 150 MB Playwright download is required. Playwright resolves from the npm `_npx` cache.
 
 ## Decisions made this session
 
-- **Crossword boards are pooled across the subject, replacing per-deck boards** — `db/013`'s density
-  spike measured 9–33 terms/deck; the real corpus runs 7–17 against a 6-entry floor. Ruling in
-  `DECISIONS.md`; design in `docs/architecture/pooled-crossword-boards.md`.
-- **The justification is density and spacing, explicitly NOT interleaving.** The user's original
-  pedagogical argument was checked and **does not survive**:
-  `docs/literature/interleaving-and-spaced-practice.md` finds interleaving needs *confusable* items
-  (Rohrer 2012) while our terms are chosen to be topically distinct, and Brunmair & Richter (2019)
-  found **word-based material is the one category where blocking BEAT interleaving**. The paper must
-  claim spacing, not interleaving.
-- **User's constants:** 20 terms/board, ≤30% from one deck, ≤20% repeated across boards, pooled
-  boards **replace** per-source ones, authored from **approved items only**.
-- **One-time recomposition, 20 Aug** — retiring the legacy boards so the third could appear. **Not
-  repeatable**: it darkens crossword for a rebuild (~90s) and changes every board id.
-- **Session 7's scanned PDF gets page-only provenance** behind `--allow-ungated-pages`, accepting that
-  its 13 pages are model-claimed and range-checked but NOT corroborated against source text.
+- **The signup UI was changed to match the API, not the reverse** — `/api/auth/signup` coerces phone,
+  dob, gender and education to `null`, and `handleSubmit` validates none of them, so the native
+  `required` attribute was the only thing making them mandatory. Removed from those four; the 10
+  genuinely-mandatory controls keep theirs.
+- **DOB is optional as an INTERIM default, explicitly not a settled ruling** — `db/schema.sql:34` and
+  `db/001_add_students.sql:28` both annotate the column `-- age covariate for the research`. Caught
+  by `reviewer` as a MED against a comment that had claimed "the study needs neither". The comment in
+  `app/signup/page.tsx` now records the contradiction rather than resolving it unilaterally.
+- **No second instructor account was created.** The checkpoint's premise that there was no seed
+  account was wrong; see "Do not redo".
+- **A test student is created by browser signup, not by direct SQL**, so the roster-claim CTE, the
+  arm draw and `consented_at` are all exercised for real.
 
 ## Open questions / blocked on
 
-- **The independent variable is still undecided.** `docs/meeting/2026-08-16_between-arm-contrast-brief.md`
-  is finished and **unsent**. Longest-lead item on the project. Only Prof. Singh unblocks it.
-- **The 8 source-leaking items are still unfixed.** Replacement stems were drafted this session but
-  **never applied** — they exist only in the conversation, not in the repo. Run
-  `node --env-file=.env.local spike-data/leakscan.mjs` to re-list. Two are already approved. One
-  (`itm_1c3fd8fe53e0d069`, "Exhibit 8" timeline) is unfixable by rewording; one
-  (`itm_4b27c8573c4b1fc2`, Industry 4.0 "NOT listed") is keyed to Quantum Computing and becomes
-  arguable without the slide; and `itm_c8d245bd3d1115cd` / `itm_ae4c0d7c87975890` are near-duplicates
-  of each other — keep one.
-- **`retired_reason` is hardcoded to `'superseded'` for every rejection**
-  (`app/instructor/courses/[id]/actions.ts:68-76`). `db/009` describes that column as groupable for
-  the paper's methods section; the hardcoding defeats it. Cheap to fix, and **unrecoverable
-  retroactively** — every item rejected before the fix is mislabelled.
-- **Concurrent uploads in one subject can each leave their board set live** — the lease is per-source
-  while the crossword work is subject-wide. Needs a subject-level advisory lock. Known, unfixed.
-- **6 Connections drafts remain**, one (`76532cf7c99c`, "Analytics types") duplicating a group already
-  live on a board; the rest are blockchain permutations.
-- Carried forward: no change-password route; ToS links are `href="#"`; pilot DB is us-east-2 (~200 ms
-  for an Indian cohort inside a *timed* manipulation).
+- **Does Prof. Singh want age as a covariate?** If yes, DOB needs real client-side validation with a
+  visible error message plus a superseding note on the schema annotation — **not** a restored bare
+  `required`. There is **no profile or account route anywhere in `app/`**, so a student who skips DOB
+  at signup can never supply it later; with ~110 students from mid-Sept a sparse age covariate is
+  unrecoverable. Only Prof. Singh unblocks it.
+- **Mobile crossword is playable but cramped.** No horizontal body overflow at 390 px
+  (`documentElement.scrollWidth === clientWidth`), the grid pans inside its own container and the
+  zoom control (28/36/44 px) works. But at the default 36 px only roughly a third of a wide board is
+  on screen. That fraction was **eyeballed from a screenshot, never measured** — instrument the grid
+  container's `scrollWidth` per zoom step before claiming a number.
+- Carried forward, unchanged: **the independent variable is still undecided**
+  (`docs/meeting/2026-08-16_between-arm-contrast-brief.md`, finished and unsent, longest-lead item);
+  **the 8 source-leaking items are still unfixed** (visible in `d-…`/`02-course-page.png` — "According
+  to Slide 5", "shown in Exhibit 8"; run `node --env-file=.env.local spike-data/leakscan.mjs`);
+  `retired_reason` hardcoded to `'superseded'` (`app/instructor/courses/[id]/actions.ts:68-76`),
+  unrecoverable retroactively; concurrent uploads in one subject can each leave their board set live;
+  6 Connections drafts remain; no change-password route; ToS links are `href="#"`; pilot DB is
+  us-east-2 (~200 ms for an Indian cohort inside a *timed* manipulation).
+
+## Test data now in the pilot DB — READ THIS BEFORE ANALYSING ANYTHING
+
+**3 of 110 roster rows are claimed and none of the students are real.**
+
+| roll | email | arm | note |
+|---|---|---|---|
+| `G25001` | `aarav@gmail.com` | time-generous | pre-existing dummy |
+| `G25002` | `walkthrough.g25002@example.com` | time-generous | created this session, full demographics |
+| `G25003` | `walkthrough.g25003@example.com` | time-generous | created this session, **all four demographic fields null** |
+
+115 events total. `G25002`/`G25003` contributed `session_start`, `board_served`,
+`board_token_issued`, `round_start`. **They cannot be deleted while their events exist** — `events`
+has an FK to `students`. All three drawing `time-generous` is chance, not a bug: `EXPERIMENTAL_ARMS`
+holds exactly two arms and `randomInt` measured 0.4984/0.5016 over 20 000 draws.
+
+**No real student has signed up; the point of no return has NOT passed.**
 
 ## Next 3 actions
 
-1. **Browser-test the instructor flow and a crossword board.** The largest untested risk, and every
-   other item is smaller. Supply credentials, then:
-   `WALKTHROUGH_EMAIL=… WALKTHROUGH_PASSWORD=… node spike-data/browser-walkthrough.mjs`
-   (read-only; add `--writes` only against a disposable Neon branch). Then open a crossword as a
-   student and check the 33-column board on a phone viewport.
-2. **Fix the 8 leakers, then approve content.** `spike-data/leakscan.mjs` lists them; edit or reject at
-   `/instructor/courses/8`. Withdraw approval on the two already-approved ones first.
-3. **Send the between-arm brief to Prof. Singh.** `docs/meeting/2026-08-16_between-arm-contrast-brief.md`.
-   Mid-September is close and the point of no return is the first real student signup.
+1. **`git push`.** `2eb2636` is committed and unpushed.
+2. **Fix the 8 leakers, then approve content.** `node --env-file=.env.local spike-data/leakscan.mjs`
+   lists them; edit or reject at `/instructor/courses/8`. Withdraw approval on the two already-approved
+   ones first. Replacement stems were drafted in an earlier session and **never applied** — they do
+   not exist in the repo. One (`itm_1c3fd8fe53e0d069`, "Exhibit 8") is unfixable by rewording; one
+   (`itm_4b27c8573c4b1fc2`, Industry 4.0 "NOT listed") is keyed to Quantum Computing and becomes
+   arguable without the slide; `itm_c8d245bd3d1115cd` / `itm_ae4c0d7c87975890` are near-duplicates —
+   keep one.
+3. **Send the between-arm brief to Prof. Singh** (`docs/meeting/2026-08-16_between-arm-contrast-brief.md`),
+   and add the DOB covariate question to it. Mid-September is close and the point of no return is the
+   first real student signup.
 
 ## Do not redo
 
 **From this session:**
 
-- **Do not re-run a whole-codebase "simplification" sweep.** It was done. `lib/` is **51% comments**
-  (2345 comment lines vs 1942 code); real code is ~17.5k lines, not 27k. What looks like a 76-line
-  function is usually 6 lines under a 70-line rationale. The only genuine duplication found was the
-  auth envelope, now fixed (`be8f9da`). `scoreBoard` ×3 is per-game polymorphism; `insertBestEffort`
-  ×2 genuinely diverges (crossword has an extra 23505 branch); `DIFFICULTY_MIN`/`scoreDelta`/
-  `SESSION_MAX_AGE_SECONDS` look unused but are internal or the parked lever.
-- **Do not send four review agents at the whole codebase in parallel.** All four died on a session
-  limit having read the same files and produced nothing.
-- **Do not trust "0 tokens" as evidence a model failed.** Wholesale `clue-mint-failed` was a
-  precondition check (`no-provenance`), not a Gemini fault. Check `spike-data/repro-crossword-stage.mjs`
-  before blaming the provider.
-- **Do not run `backfill-provenance.mjs --commit` without `--from-artifact`** — a bare `--commit`
-  re-samples at temperature 1 and writes values nobody reviewed.
-- **Do not expect a rebuild to recompose existing boards.** Since `c28d4e1` rebuilds are INCREMENTAL:
-  valid live boards are retained untouched. A better partition does not displace a valid worse one.
-- **Do not assume the serving path cares about `source_id`** — it does not. No code in
-  `app/api/crossword/` or `lib/games/crossword*` references it; pooled boards served with no change.
-- **`crossword/submit` does NOT filter on `crossword_boards.retired_at`** — an in-flight submission
-  against a just-retired board still grades correctly.
-- **Do not claim "≤20% repeated" in the paper without qualification** — the cap is enforced
-  pre-attrition, so an 18-entry board with 4 shared is at 22%.
-- **A Neon `ENOTFOUND` / `fetch failed` is transient.** It hit constantly; retry with backoff.
-- **Claude Code cannot run `neonctl deploy`, and cannot copy a secret between files** — the permission
-  classifier blocks both. A human must.
+- **Do not create a second instructor account.** The premise that there was no seed account was
+  wrong: the sole instructor is `i_vCsfW_NCDgaZTr3W` / `sumeet.ndri@gmail.com`, which is the user's
+  own, and it owns course 8 and all 9 sources. A new instructor is redirected straight out of
+  `/instructor/courses/8` by the `instructor_id = instructor.id` guard (`page.tsx:46`) and would fail
+  every check after login.
+- **Do not "fix" the missing `Rebuild games` button.** Its absence is correct. `canRebuild` is true
+  only for `games_failed | games_partial | games_stalled | not_attempted` (`page.tsx:191-195`);
+  all 9 sources are `games_ready`, so zero buttons render. The original assertion in
+  `browser-walkthrough.mjs` was wrong and is now fixed to assert the contract instead.
+- **Do not chase a `NeonDbError: fetch failed` on a page that rendered before.** Three connections-page
+  checks failed on one run and passed clean on the next with no code change. Retry first.
+- **Do not restore a bare `required` on phone/dob/gender/education** — see "Open questions".
+- **Do not assume a silently-unsubmitting form means a dead button in a real browser.** Headless
+  Chrome swallows native validation; a real user gets the "Please fill out this field" bubble and is
+  scrolled to the control. The mismatch was real, the severity was lower than first reported.
+- **Do not run `codex-review` with course recordings in the working tree.** `codex exec review
+  --uncommitted` scopes to the whole tree and swept up `docs/meeting/Aug 11 at 4-03 PM.m4a`; the path
+  went to an external endpoint. Stash or move recordings first.
+- **Do not re-verify that the arm randomiser is balanced.** Measured this session: 0.4984 over 20 000
+  draws, two arms only.
 
 **Carried forward:**
 
+- Do not re-run a whole-codebase "simplification" sweep — done, and `lib/` is 51% comments.
+- Do not send four review agents at the whole codebase in parallel — all four died on a session limit.
+- Do not trust "0 tokens" as evidence a model failed — check `spike-data/repro-crossword-stage.mjs`.
+- Do not run `backfill-provenance.mjs --commit` without `--from-artifact`.
+- Do not expect a rebuild to recompose existing boards — rebuilds are INCREMENTAL since `c28d4e1`.
+- Do not assume the serving path cares about `source_id` — it does not.
+- `crossword/submit` does NOT filter on `crossword_boards.retired_at`, deliberately.
+- Do not claim "≤20% repeated" in the paper without qualification — the cap is pre-attrition.
 - Do not make the arm a client choice; do not read `lever`/`time_limit` from the request body.
 - Do not put `experimental_arm` on `students`; do not write `students.roll_number` from the body.
 - Do not add a test framework. Do not write route-level execution tests.
@@ -166,4 +165,17 @@ npx neonctl deploy --project-id withered-lab-66603855 --env .env.local --update-
   do not "fix" `IN_SCOPE_BOARD_IDS`.
 - Do not add a row-level `reviewed_at` filter to the board routes — gate whole boards.
 - Do not fix the `sources.subject` join-code collision here — separate ticket.
+- **Claude Code cannot run `neonctl deploy`, and cannot copy a secret between files** — a human must.
 - **Do not `git add -A`** — course-material PDFs sit in the working tree.
+
+## Deployment state
+
+`neon-functions/content-processor.ts` is deployed and **current** as of `c28d4e1` — unchanged this
+session. Deploy with:
+
+```
+npx neonctl deploy --project-id withered-lab-66603855 --env .env.local --update-existing
+```
+
+`--env .env.local` is required; it rewrites 7 variables in `.env.local`; confirm `DATABASE_URL` is
+still the **pooled** host afterwards. A human must run it.

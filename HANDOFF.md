@@ -2304,3 +2304,70 @@ signed-envelope logic, including two copies of a constant-time comparison. Extra
 envelope to prove the bytes are unchanged. A whole-codebase simplification sweep found little else:
 `lib/` is 51% comments, and what reads as a 76-line function is usually 6 lines under a long
 rationale. **The codebase is documented, not bloated.**
+
+## 38. The first browser run — the app was fine, the tests were wrong (20 Aug 2026)
+
+**Nothing in this project had ever been opened in a browser.** §34–§37 all end with the same caveat,
+and `AGENTS.md` carried it as a standing warning next to the three packages that passed every static
+check while broken. This session removed the caveat: the instructor flow and the student flow were
+both driven end to end with Playwright, at a desktop and a phone viewport, against the running dev
+server and the pilot Neon DB. Screenshots are in `spike-data/shots/`.
+
+**The headline result is that the app was right and the harness was wrong.** Of four initial
+failures, zero were app defects. That is worth stating plainly because the expectation going in —
+set by A1, A3 and A5 — was the opposite.
+
+**Three premises the last checkpoint carried were wrong, in the same way §37's were.**
+
+1. *"There is no seed instructor account; creating one adds a second instructor to the pilot DB."*
+   There is exactly one instructor, `i_vCsfW_NCDgaZTr3W` / `sumeet.ndri@gmail.com` — the user's own —
+   and it owns course 8 and all 9 sources. Creating a second one would have been actively useless:
+   `/instructor/courses/8` filters on `instructor_id = instructor.id`, so a fresh instructor passes
+   the login check and fails all seven checks after it. The fix was to ask for a password, not to
+   write to the database.
+2. *"The `Rebuild games` button is missing."* It is correctly absent. `canRebuild` is true only for
+   `games_failed | games_partial | games_stalled | not_attempted`; all 9 sources are `games_ready`,
+   where a retry is meaningless. The walkthrough asserted the button unconditionally. **The assertion
+   was the defect**, and it now asserts the contract: every visibly-rebuildable source must offer an
+   enabled button, and a healthy course must offer none.
+3. *"Mobile is the single largest untested risk."* It was the largest untested risk and it largely
+   passed. `documentElement.scrollWidth === clientWidth` at 390 px — no body overflow — the grid pans
+   inside its own container, the 28/36/44 px zoom control works, and the full clue list renders below
+   the grid. It is cramped, not broken: at the default zoom roughly a third of a wide board is on
+   screen. That fraction is **eyeballed from a screenshot, not measured** — do not quote it as a number.
+
+Three further failures were a `NeonDbError: fetch failed` on the Connections page that passed clean
+on the next run with no code change. §37's note that Neon `fetch failed` is transient held.
+
+**The one real defect could only have been found this way.** Four student-signup fields — phone, date
+of birth, gender, education level — carried a native `required` attribute while
+`/api/auth/signup` coerces each to `null` and `handleSubmit` validates none of them. A signup that
+skipped any of the four failed native validation, never reached the network, and rendered no error
+banner. Every server-side test passed throughout, because nothing server-side was ever reached. This
+is the inverse of the terms-checkbox bug recorded earlier in the same file: there the attribute was
+the only check of a rule that did exist; here it was enforcing a rule that existed nowhere else.
+Fixed in `2eb2636`, with `--minimal` added to the student walkthrough as the standing regression check.
+
+**A review caught the fix's own overclaim.** The commit's explanatory comment originally justified
+leaving the fields optional on the grounds that "the study needs neither". `reviewer` returned a MED:
+`db/schema.sql:34` and `db/001_add_students.sql:28` both annotate the column `dob date, -- age
+covariate for the research`, and there is **no profile or account route anywhere in `app/`**, so a
+student who skips DOB at signup can never supply it later. With ~110 students from mid-Sept, a sparse
+age covariate would be unrecoverable. The column has always been nullable, so the schema never
+enforced its own stated intent either — but two files disagreeing is exactly the drift `AGENTS.md`
+forbids. The comment now records the contradiction and routes it to Prof. Singh instead of resolving
+it. **Optional is an interim default, not a ruling.** `codex-review` independently passed the diff
+with no findings, having read the coercion lines in the route rather than trusting the title.
+
+**Two process notes.** `codex exec review --uncommitted` scopes to the whole working tree, not the
+staged diff: it swept up the untracked `docs/meeting/Aug 11 at 4-03 PM.m4a` and that path went to an
+external endpoint. Move or stash recordings before a codex run. And headless Chrome swallows native
+validation, so the broken signup looked like a dead button; a real user would have got the browser's
+"Please fill out this field" bubble. The mismatch was real, the severity was lower than first
+reported — worth remembering when a headless harness is the only witness.
+
+**Test data added:** two browser-created students (`G25002`, `G25003`) claiming real roster rows, 3 of
+110 claimed, 115 events. Neither can be deleted while their events exist. All three students in the DB
+drew `time-generous`; that is chance, not a bug — `EXPERIMENTAL_ARMS` holds two arms and `randomInt`
+measured 0.4984 over 20 000 draws. **No real student has signed up; the point of no return has not
+passed.**
