@@ -7,6 +7,7 @@ import Link from 'next/link'
 import ReviewQueue from './review-queue'
 import PdfUploader from './pdf-uploader'
 import RebuildGamesButton from './rebuild-games-button'
+import RecomposeBoardsButton from './recompose-boards-button'
 import { deriveGamesState, getGamesMessage } from '@/lib/instructor/upload-status'
 
 export const dynamic = 'force-dynamic'
@@ -283,6 +284,14 @@ export default async function CourseManagementPage({
                     </div>
                   ))}
                 </div>
+                {/* Course-level, not per-source: POST /boards is subject-wide in its WORK even
+                    though it takes a source id -- see recomposeBoards' doc comment. This is the only
+                    affordance that pulls newly APPROVED terms into boards without waiting for the
+                    next upload to trigger a build. */}
+                <RecomposeBoardsButton
+                  courseId={courseId}
+                  anyBuilding={gamesRows.some(r => r.gamesState === 'building')}
+                />
               </GlassPanel>
             )}
           </div>
