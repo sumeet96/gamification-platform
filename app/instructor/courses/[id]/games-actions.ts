@@ -213,7 +213,11 @@ type ResolvedGroup = {
   label: string
   retiredAt: string | null
   linkedToBoard: boolean
-  members: Array<{ contentItemId: string; term: string; retiredAt: string | null }>
+  // sourceCourseId is the OWNING course of the member's content_items row, read off `sources` --
+  // string (not number) because the driver returns the bigint course_id column as text, same
+  // convention content-processor.ts's buildCrosswordStage uses for the identical column. null for a
+  // pre-course-id, CLI-authored row (db/027).
+  members: Array<{ contentItemId: string; term: string; retiredAt: string | null; sourceCourseId: string | null }>
 }
 
 export async function formConnectionsBoard(courseId: number, groupIds: string[]) {
@@ -260,17 +264,24 @@ export async function formConnectionsBoard(courseId: number, groupIds: string[])
   // (editDraftGroup) lets an instructor swap a group's members freely, so two selected groups can
   // now carry two different content_items rows for the identical term in a way the old
   // proposal-only flow couldn't produce.
+  //
+  // Also joins `sources` for s.course_id -- the course-scope check below verifies membership by
+  // this, not by the `subject` string on connection_groups. connection_groups still has no
+  // course_id of its own (db/011's known limitation, unchanged by this fix), but every MEMBER
+  // resolves to a content_items row, and that row's source carries a real course_id.
   const memberRows = await sql`
-    select gm.group_id as "groupId", gm.ordinal, ci.id as "contentItemId", ci.term, ci.retired_at as "retiredAt"
+    select gm.group_id as "groupId", gm.ordinal, ci.id as "contentItemId", ci.term, ci.retired_at as "retiredAt",
+      s.course_id as "sourceCourseId"
     from connection_group_members gm
     join content_items ci on ci.id = gm.content_item_id
+    join sources s on s.id = ci.source_id
     where gm.group_id = any(${ids})
     order by gm.group_id, gm.ordinal
   `
-  const membersByGroup = new Map<string, Array<{ contentItemId: string; term: string; retiredAt: string | null }>>()
+  const membersByGroup = new Map<string, Array<{ contentItemId: string; term: string; retiredAt: string | null; sourceCourseId: string | null }>>()
   for (const m of memberRows) {
     const list = membersByGroup.get(m.groupId) ?? []
-    list.push({ contentItemId: m.contentItemId, term: m.term, retiredAt: m.retiredAt })
+    list.push({ contentItemId: m.contentItemId, term: m.term, retiredAt: m.retiredAt, sourceCourseId: m.sourceCourseId })
     membersByGroup.set(m.groupId, list)
   }
 
@@ -286,8 +297,15 @@ export async function formConnectionsBoard(courseId: number, groupIds: string[])
   const problems: string[] = validateBoardFromGroups(resolvedGroups)
   // Course-scope check: distinct from validateBoardFromGroups' one-shared-subject check (which
   // only proves the 4 groups agree with EACH OTHER), this proves they agree with THIS course.
-  if (resolvedGroups.some((g) => g.subject !== subject)) {
-    problems.push(`selected groups do not belong to this course (expected subject "${subject}")`)
+  // Verified via each member's actual source course_id, not the sanitised `subject` string --
+  // upload-actions.ts's join-code sanitisation can collapse two distinct courses onto the same
+  // subject (db/030's header), which made the old `g.subject !== subject` check pass for a group
+  // that actually belongs to a different course. A member whose source carries no course_id
+  // (legacy CLI-authored content, db/027) falls back to the subject match, the same fallback the
+  // candidate queries elsewhere in this file (editDraftGroup, below) already use.
+  const courseIdStr = String(courseId)
+  if (resolvedGroups.some((g) => g.members.some((m) => !(m.sourceCourseId === courseIdStr || (m.sourceCourseId == null && g.subject === subject))))) {
+    problems.push(`selected groups do not belong to this course (course id ${courseId})`)
   }
   if (problems.length > 0) {
     return { success: false, error: problems.join('; ') }
@@ -304,8 +322,23 @@ export async function formConnectionsBoard(courseId: number, groupIds: string[])
 
   try {
     await sql.transaction([
+      // `courseId` here is the parameter this action already verified against
+      // `courses.instructor_id` above (line ~231) -- never re-derived from `subject`, which db/030's
+      // own header calls out as a lossy, collision-prone key. A board inserted with course_id NULL
+      // would be invisible to students the moment serving filters on it, so this is the
+      // ownership-verified value, not an unverified client input.
+      //
+      // course_id is DELIBERATELY ABSENT from the `on conflict` SET. boardId hashes the sorted
+      // SELECTED GROUP IDS, not the course -- two different instructors whose join codes sanitise to
+      // the same `subject` (upload-actions.ts's collision, see db/030's header) could in principle
+      // submit the same 4 group ids and land on the same boardId. If course_id were re-set on
+      // conflict, the second submission would silently re-point an already-served board (and every
+      // `board_served`/`guess_submitted` event already logged against it) at a different course --
+      // dataset corruption in the research log this project exists to produce. Leaving course_id out
+      // of the SET means an existing board's course is fixed at first insert and structurally cannot
+      // be rebound by a later call, whatever course_id that call carries.
       sql`
-        insert into connection_boards (id, subject) values (${boardId}, ${subject})
+        insert into connection_boards (id, subject, course_id) values (${boardId}, ${subject}, ${courseId})
         on conflict (id) do update set subject = excluded.subject
       `,
       ...orderedGroups.map((g, ordinal) => sql`

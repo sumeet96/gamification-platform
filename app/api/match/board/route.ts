@@ -1,5 +1,5 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
 import { BOARD_SIZE } from '@/lib/games/match'
 import { selectBoard, shuffle, type EligibleRow } from '@/lib/games/match-board-select'
@@ -102,6 +102,23 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
   }
 
+  // Course scoping (20 Aug 2026, re-pointed to course_id): resolved
+  // server-side from the student's own enrollment, never a client-supplied
+  // hint -- an unscoped serve is a research-data-corrupting bug the moment a
+  // second course exists, and this fails closed rather than falling back to
+  // the whole pool for a student whose course can't be resolved. This
+  // constrains the CANDIDATE POOL the query below returns; FIX 8's
+  // subject-grouping in selectBoard (lib/games/match-board-select.ts) is
+  // untouched -- a course-scoped pool can still contain rows from more than
+  // one `subject` string, and a board must still never span two of them.
+  const courseId = await getCurrentStudentCourseId()
+  if (!courseId) {
+    console.warn('match/board: could not resolve a course for this student, refusing to serve any board', {
+      student_id: student.id,
+    })
+    return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
+  }
+
   // `retired_at is null` (db/009_add_item_retirement.sql) excludes soft-
   // withdrawn items -- e.g. chart-caption rows that are not real
   // term/definition pairs. The row is never deleted (events may already
@@ -126,14 +143,16 @@ export async function GET(req: Request) {
   let allRows: EligibleRow[]
   try {
     allRows = (await sql`
-      select id, term, clue, subject, difficulty
-      from content_items
-      where kind = 'term_definition'
-        and term is not null and trim(term) <> ''
-        and clue is not null and trim(clue) <> ''
-        and retired_at is null
-        and reviewed_at is not null
-        and recipe is distinct from 'connections-tile-v1'
+      select ci.id, ci.term, ci.clue, ci.subject, ci.difficulty
+      from content_items ci
+      join sources s on s.id = ci.source_id
+      where ci.kind = 'term_definition'
+        and s.course_id = ${courseId}
+        and ci.term is not null and trim(ci.term) <> ''
+        and ci.clue is not null and trim(ci.clue) <> ''
+        and ci.retired_at is null
+        and ci.reviewed_at is not null
+        and ci.recipe is distinct from 'connections-tile-v1'
     `) as EligibleRow[]
   } catch (err) {
     console.error('match/board: content_items query failed', err)

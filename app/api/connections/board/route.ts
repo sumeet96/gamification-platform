@@ -1,6 +1,6 @@
 import { randomInt } from 'node:crypto'
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
 import { shuffleBoardTiles, type ConnectionsTile } from '@/lib/games/connections'
 import { selectConnectionsBoard, type EligibleConnectionsBoard } from '@/lib/games/connections-board-select'
@@ -45,6 +45,22 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
   }
 
+  // Course scoping (20 Aug 2026, re-pointed to course_id): resolved
+  // server-side from the student's own enrollment, never a client-supplied
+  // hint -- an unscoped serve is a research-data-corrupting bug the moment a
+  // second course exists, and this fails closed (409) rather than falling
+  // back to the whole pool for a student whose course can't be resolved.
+  // Filters directly on connection_boards.course_id (db/030) -- pooled
+  // boards have no source_id at all (db/011), so there is no sources join
+  // available the way the content routes have.
+  const courseId = await getCurrentStudentCourseId()
+  if (!courseId) {
+    console.warn('connections/board: could not resolve a course for this student, refusing to serve any board', {
+      student_id: student.id,
+    })
+    return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
+  }
+
   let allBoards: EligibleConnectionsBoard[]
   try {
     // Approval gating is BOARD-level here, not row-level, because this route
@@ -57,6 +73,7 @@ export async function GET(req: Request) {
       select id, subject, difficulty
       from connection_boards b
       where retired_at is null
+        and course_id = ${courseId}
         and not exists (
           select 1 from connection_board_groups cbg
           join connection_group_members gm on gm.group_id = cbg.group_id

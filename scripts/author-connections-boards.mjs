@@ -180,7 +180,7 @@ for (const board of requestedBoards) {
   const groups = planGroups(subject, board)
   const allMembers = groups.flatMap((g) => g.members)
   const rows = await sql`
-    select id, term from content_items
+    select id, term, source_id from content_items
     where kind = 'term_definition' and subject = ${subject} and retired_at is null
       and lower(trim(term)) = any(${allMembers.map((m) => m.trim().toLowerCase())})
   `
@@ -206,7 +206,7 @@ for (const board of requestedBoards) {
   for (const m of mintUpserts) {
     if (m.subject !== subject) continue
     const key = m.term.trim().toLowerCase()
-    if (!byKey.has(key)) byKey.set(key, { id: m.id, term: m.term, pendingMint: true })
+    if (!byKey.has(key)) byKey.set(key, { id: m.id, term: m.term, source_id: m.source_id, pendingMint: true })
   }
   const resolvedGroups = groups.map((g) => ({
     ...g,
@@ -214,9 +214,9 @@ for (const board of requestedBoards) {
       const hit = byKey.get(m.trim().toLowerCase())
       if (!hit) {
         resolutionProblems.push(`${board.id}/"${g.label}": tile "${m}" does not resolve to a live term_definition row in subject "${subject}"`)
-        return { member: m, contentItemId: null }
+        return { member: m, contentItemId: null, sourceId: null }
       }
-      return { member: m, contentItemId: hit.id }
+      return { member: m, contentItemId: hit.id, sourceId: hit.source_id }
     }),
   }))
   plannedBoards.push({ boardId: computeBoardId(subject, board.id), slug: board.id, subject, groups: resolvedGroups })
@@ -234,6 +234,46 @@ if (resolutionProblems.length) {
   process.exit(2)
 }
 console.log('Tile resolution passed -- every tile on every requested board resolves to a live content_items row.\n')
+
+// --- 4b. resolve the course this invocation's boards belong to -- connection_boards.course_id
+//         (db/030) is the real scoping key serving filters on, not `subject` (the sanitised join
+//         code, collision-prone across two courses -- see db/030's own header). This script authors
+//         from a curated JSON keyed by subject, not a single source_id, so there is no one source to
+//         read course_id off directly: it is derived from every source_id backing a resolved tile
+//         (live rows via `rows`, pending ones via --mint-file), and the whole run refuses rather than
+//         guesses if that set disagrees or is missing a `sources` row. Resolved once for the whole
+//         invocation, not per board -- every planned board came from the same `subject`, so a
+//         disagreement here means the curated file's tiles don't actually belong to one course.
+const referencedSourceIds = new Set()
+for (const b of plannedBoards) {
+  for (const g of b.groups) {
+    for (const m of g.resolvedMembers) {
+      if (m.sourceId != null) referencedSourceIds.add(m.sourceId)
+    }
+  }
+}
+if (referencedSourceIds.size === 0) {
+  die('Refusing to author: no resolved tile carries a source_id, so no course_id can be resolved.')
+}
+const sourceIdList = [...referencedSourceIds]
+const sourceCourseRows = await sql`select id, course_id from sources where id = any(${sourceIdList})`
+const missingSources = sourceIdList.filter((id) => !sourceCourseRows.some((r) => r.id === id))
+if (missingSources.length) {
+  die(`Refusing to author: source_id(s) ${missingSources.join(', ')} referenced by resolved tiles have ` +
+    `no row in \`sources\` -- cannot resolve a course_id.`)
+}
+const courseIdsFound = new Set(sourceCourseRows.map((r) => r.course_id).filter((c) => c != null))
+if (courseIdsFound.size === 0) {
+  die(`Refusing to author: none of the source(s) backing these tiles (${sourceIdList.join(', ')}) carry a ` +
+    `course_id -- inserting connection_boards with course_id NULL would make the board invisible once ` +
+    `serving filters on it (db/030). Backfill sources.course_id for these sources before authoring.`)
+}
+if (courseIdsFound.size > 1) {
+  die(`Refusing to author: resolved tiles span more than one course_id (${[...courseIdsFound].join(', ')}) ` +
+    `-- refusing to guess which one these connection_boards rows should carry.`)
+}
+const courseId = [...courseIdsFound][0]
+console.log(`Resolved course_id "${courseId}" for subject "${subject}".\n`)
 
 // --- 5. print the plan ---
 for (const b of plannedBoards) {
@@ -263,8 +303,8 @@ for (const m of mintUpserts) {
 
 for (const b of plannedBoards) {
   queries.push(sql`
-    insert into connection_boards (id, subject) values (${b.boardId}, ${b.subject})
-    on conflict (id) do update set subject = excluded.subject
+    insert into connection_boards (id, subject, course_id) values (${b.boardId}, ${b.subject}, ${courseId})
+    on conflict (id) do update set subject = excluded.subject, course_id = excluded.course_id
   `)
   for (const g of b.groups) {
     queries.push(sql`

@@ -5,6 +5,7 @@ import ReviewItem from './review-item'
 import { submitReviews, unapproveItems } from './actions'
 import GlassPanel from '@/components/GlassPanel'
 import { CheckCircle2, Loader2, XCircle, CheckSquare, Undo2 } from 'lucide-react'
+import { REJECTION_REASONS, REJECTION_REASON_LABELS, DEFAULT_REJECTION_REASON, type RejectionReason } from '@/lib/instructor/rejection-reason'
 
 export default function ReviewQueue({
   items,
@@ -22,6 +23,12 @@ export default function ReviewQueue({
 }) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [isSubmitting, setIsSubmitting] = useState(false)
+
+  // Reason recorded on content_items.retired_reason for whatever gets
+  // rejected by handleRejectRemaining -- see submitReviews (actions.ts) for
+  // why this is validated server-side against the same allowlist rather than
+  // trusted as-is.
+  const [rejectReason, setRejectReason] = useState<RejectionReason>(DEFAULT_REJECTION_REASON)
 
   // Pending vs. approved. Kept separate from the mcq/term_definition
   // `activeTab` below -- one picks the item SET, the other filters within it.
@@ -126,7 +133,7 @@ export default function ReviewQueue({
     if (unselectedIds.length === 0) return
 
     setIsSubmitting(true)
-    const result = await submitReviews([], unselectedIds, courseId)
+    const result = await submitReviews([], unselectedIds, courseId, rejectReason)
     setIsSubmitting(false)
 
     if (!result.success) {
@@ -246,6 +253,18 @@ export default function ReviewQueue({
                 {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
                 Approve Selected
               </button>
+
+              <select
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value as RejectionReason)}
+                disabled={isSubmitting}
+                className="bg-slate-900 text-slate-300 text-sm border border-slate-700 rounded-lg px-2 py-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                title="Reason recorded for rejected items"
+              >
+                {REJECTION_REASONS.map((r) => (
+                  <option key={r} value={r}>{REJECTION_REASON_LABELS[r]}</option>
+                ))}
+              </select>
 
               <button
                 onClick={handleRejectRemaining}
