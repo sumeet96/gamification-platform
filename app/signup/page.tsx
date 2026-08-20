@@ -279,13 +279,43 @@ export default function Signup() {
           </div>
 
           {/* Student-Only Extended Profile */}
+          {/*
+            All four controls below (phone, date of birth, gender, education level) are
+            OPTIONAL, and carried a native `required` attribute until 20 Aug 2026 that said
+            otherwise. Nothing else agreed with it: /api/auth/signup coerces each to null when
+            absent, handleSubmit above validates none of them, and no downstream query reads
+            them. The attribute was the only thing making them mandatory -- a cousin of the
+            attribute-only-validation trap the terms checkbox fell into (see its note above),
+            but the opposite failure: there the attribute was the only check of a rule that
+            DID exist, here it was enforcing a rule that existed nowhere else.
+
+            Found by browser walkthrough, not by review: a signup with these left blank never
+            reaches the network, so no error banner renders and every server-side test still
+            passes. Static checks are structurally blind to it.
+
+            DOB IS NOT SETTLED, and this comment does not settle it. `db/schema.sql:34` and
+            `db/001_add_students.sql:28` both annotate the column `-- age covariate for the
+            research`, so the research intent to collect it is on record even though nothing
+            reads it yet and the column has always been nullable. Making the field optional is
+            therefore a real trade, not a free correction: there is no profile or account route
+            anywhere in `app/`, so a student who skips DOB at signup can NEVER supply it later,
+            and with ~110 students enrolling from mid-Sept a sparse age covariate would be
+            unrecoverable.
+
+            Optional is the deliberate INTERIM default, on the grounds that a silently
+            unsubmittable form is the worse failure and that compelling a date of birth and a
+            gender to enrol needs consent justification rather than a form attribute. If Prof.
+            Singh wants age as a covariate, the fix is real client-side validation with a
+            visible error message plus a superseding note on the schema annotation -- not
+            restoring a bare `required`. Tracked as an open question, not as done.
+          */}
           {role === 'student' && (
             <>
               {/* Phone Row */}
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="block text-sm font-semibold text-slate-300 mb-2">
-                    Phone Number
+                    Phone Number<span className="ml-2 font-normal text-slate-500">(optional)</span>
                   </label>
                   <div className="relative">
                     <Phone className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
@@ -296,14 +326,13 @@ export default function Signup() {
                       onChange={handleChange}
                       placeholder="+1 (555) 000-0000"
                       className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
-                      required
                     />
                   </div>
                 </div>
 
                 <div>
                   <label className="block text-sm font-semibold text-slate-300 mb-2">
-                    Date of Birth
+                    Date of Birth<span className="ml-2 font-normal text-slate-500">(optional)</span>
                   </label>
                   <div className="relative">
                     <Calendar className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
@@ -313,7 +342,6 @@ export default function Signup() {
                       value={formData.dateOfBirth}
                       onChange={handleChange}
                       className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
-                      required
                     />
                   </div>
                 </div>
@@ -323,14 +351,13 @@ export default function Signup() {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="block text-sm font-semibold text-slate-300 mb-2">
-                    Gender
+                    Gender<span className="ml-2 font-normal text-slate-500">(optional)</span>
                   </label>
                   <select
                     name="gender"
                     value={formData.gender}
                     onChange={handleChange}
                     className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl px-4 py-3 text-white focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
-                    required
                   >
                     <option value="">Select gender</option>
                     <option value="male">Male</option>
@@ -342,14 +369,13 @@ export default function Signup() {
 
                 <div>
                   <label className="block text-sm font-semibold text-slate-300 mb-2">
-                    Education Level
+                    Education Level<span className="ml-2 font-normal text-slate-500">(optional)</span>
                   </label>
                   <select
                     name="educationLevel"
                     value={formData.educationLevel}
                     onChange={handleChange}
                     className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl px-4 py-3 text-white focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
-                    required
                   >
                     <option value="">Select level</option>
                     <option value="high-school">High School</option>
