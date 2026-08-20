@@ -18,12 +18,20 @@ draft groups**; 18 live groups in total. Before today every board table was empt
 **All 3 Connections boards are eligible to serve** — every tile approved — so Connections is
 playable. Crossword is not, pending one approval (below).
 
-**Crossword is LIVE as of 18 Aug 2026 — 2 pooled boards, verified against the deployed function.**
-Boards are no longer scoped to one deck. `080ecd2d9f14` (28x17, 17 entries) and `9acbcd74c56b`
-(18x23, 19 entries) are `scope='subject'` with `source_id null`, each drawing from all four
-contributing decks (5/5/5/2 and 6/6/4/3, inside the ≤6 per-deck cap). The old per-source board
-`ee971e29…` is retired as `'superseded'`. Both new boards pass the serve route's own predicate, and
-no live entry is missing a clue. Design and constants:
+**Crossword is LIVE as of 20 Aug 2026 — 3 pooled boards, verified against the deployed function.**
+Boards are no longer scoped to one deck. `763cdbd4b532` (27x16, 18 entries), `3bb196f2c8de`
+(20x21, 18) and `5d8901fb1085` (33x12, 19) are `scope='subject'` with `source_id null`, each drawing
+from **all five** decks and inside the ≤6 per-deck cap. All 54 usable terms are in play (49 distinct
+across 55 placements); cross-board sharing is 3/4/3 entries, within the cap of 4. All three pass the
+serve route's own predicate and no live entry is missing a clue. Every per-source and earlier pooled
+board is retired as `'superseded'`.
+
+These three are the result of a **deliberate one-time recomposition** (20 Aug, user's call): the two
+boards built on 19 Aug were composed by the pre-FIX-A algorithm and, being still valid, would have
+been retained indefinitely by the new incremental-rebuild logic — so the third board could never
+appear. Retiring them once, while no real students exist, was the cheap moment to take that churn.
+**Do not repeat this after the pilot starts**: it darkens crossword until the rebuild commits (~90s)
+and changes every board id. Design and constants:
 `docs/architecture/pooled-crossword-boards.md`; ruling: `DECISIONS.md`, "Crossword boards are pooled
 across decks".
 

@@ -168,7 +168,27 @@ This belongs in the same conversation as the still-undecided independent variabl
 Packages 1–2 are cheap and unblock the rest. Package 5 is the only one touching deployed
 infrastructure.
 
-## 6.1 Found in live operation, 18 Aug 2026 — two things to decide
+## 6.1 RESOLVED 20 Aug 2026 — both fixed, deployed, and verified live
+
+Both defects below are fixed (`c28d4e1`), deployed, and confirmed against the running function.
+Live result: **3 boards** (18/18/19 entries), each spanning all 5 decks, all 54 usable terms in play,
+cross-board sharing 3/4/3 within the cap of 4, all three servable, no entry missing a clue.
+
+Three things worth carrying forward:
+
+- **The two fixes pull against each other.** Retention preserves boards composed by an older, worse
+  algorithm — they stay valid, so they are kept forever and the extra board never appears. Resolved
+  here by a **one-time recomposition** while no students existed. After the pilot starts that option
+  is gone: recomposing darkens crossword until the rebuild commits and changes every board id.
+- **The repeat cap is enforced pre-attrition.** `MAX_REPEATS_PER_BOARD = 4` is 20% of a *full* 20-term
+  board, but clue-mint attrition shrinks boards afterwards, so a board that ends at 18 entries with 4
+  shared is at 22%. Small, and only fixable by re-checking after minting and dropping a shared entry —
+  more machinery than 2 percentage points warrant. Recorded so the paper does not overclaim "≤20%".
+- **A refusal can name the wrong cause.** A 16-term pool refuses with `insufficient-distinct-sources`
+  when the real problem is too few terms. It refuses cleanly, which is what matters, but the message
+  would mislead an instructor early in a course.
+
+### The two defects, as found on 18 Aug 2026
 
 **(a) Composition does not maximise board count.** With 54 usable terms across 5 decks the live run
 produced **2 boards, not the 3 the constraints allow**. `partitionIntoBoards` draws fresh terms
