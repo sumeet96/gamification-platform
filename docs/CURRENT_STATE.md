@@ -4,7 +4,29 @@
 > tool-agnostic contract — read it first, then this file. Nothing below assumes memory of a prior
 > conversation.
 
-## Where we are
+## THE PILOT SUBJECT CHANGED — read this before acting on anything below
+
+**The pilot is now an elective on Business Gamification, not Digital Transformation** (20 Aug 2026,
+`HANDOFF.md` §39). Prof. Singh, ~110 students and the mid-Sept 2026 start are all unchanged. **The
+corpus changed; the artifact did not** — auth, roster, arm assignment, event logging, scoring, the
+game engine and both browser harnesses are unaffected.
+
+**This branch (`business-gamification`) exists for that work.** `main` is untouched and still
+describes the Digital Transformation pilot, which still runs: course 8 `DT-2026`, its 9 sources, 81
+items and boards all stay live. Nothing is being torn down.
+
+**Obsoleted immediately: "fix the 8 leakers, then approve content."** It had been the #1 next action
+since §36. Those stems are Digital Transformation content and the pilot will not be taught from them.
+The 11 pending items and 6 unassembled Connections drafts are in the same position. Stopped, not
+half-finished — do not pick that task back up on this branch.
+
+**The new requirement is two source KINDS feeding one course:** Prof. Singh's PDF decks plus an
+Obsidian vault the user is building from *Business Gamification for Dummies* (the book itself cannot
+be uploaded). **No knowledge-repository ingestion path exists.** Everything today assumes one
+uploaded PDF per source. PDF stays the declared fallback — a vault can be compiled to PDF — so this
+is a lead-time risk, not an existential one.
+
+## Where we are (platform — all still true)
 
 **The artifact has been opened in a browser for the first time, and it works.** Both the instructor
 flow and the student flow were driven end to end with Playwright against the running dev server and
@@ -70,6 +92,15 @@ no 150 MB Playwright download is required. Playwright resolves from the npm `_np
 
 ## Open questions / blocked on
 
+- **Snapshot the Obsidian vault, or read it live?** Undecided by the user. The recommendation on
+  record is **snapshot**: this project's data discipline assumes content is immutable once played —
+  items are retired and never deleted so `events.content_item_id` cannot dangle, because the event
+  log is the deliverable. A live vault mutates under boards students have already played, and events
+  referencing a note that has since changed stop meaning what they meant. A dated snapshot as one
+  `source` preserves that and matches the existing model.
+- **Demand characteristics.** Participants will be studying gamification while being gamified, and
+  will recognise points, streaks and time pressure as course concepts. A risk to any engagement
+  outcome, and arguably interesting in its own right. Needs Prof. Singh.
 - **Does Prof. Singh want age as a covariate?** If yes, DOB needs real client-side validation with a
   visible error message plus a superseding note on the schema annotation — **not** a restored bare
   `required`. There is **no profile or account route anywhere in `app/`**, so a student who skips DOB
@@ -108,21 +139,22 @@ holds exactly two arms and `randomInt` measured 0.4984/0.5016 over 20 000 draws.
 
 ## Next 3 actions
 
-1. **Fix the 8 leakers, then approve content.** `node --env-file=.env.local spike-data/leakscan.mjs`
-   lists them; edit or reject at `/instructor/courses/8`. Withdraw approval on the two already-approved
-   ones first. Replacement stems were drafted in an earlier session and **never applied** — they do
-   not exist in the repo. One (`itm_1c3fd8fe53e0d069`, "Exhibit 8") is unfixable by rewording; one
-   (`itm_4b27c8573c4b1fc2`, Industry 4.0 "NOT listed") is keyed to Quantum Computing and becomes
-   arguable without the slide; `itm_c8d245bd3d1115cd` / `itm_ae4c0d7c87975890` are near-duplicates —
-   keep one.
+1. **Decide snapshot vs live vault, then design the knowledge-repository source kind.** This gates
+   everything else on this branch and nothing has been built yet. The recommendation on record is
+   **snapshot** (see "Open questions"). The design has to answer: how a vault becomes one or more
+   `sources` rows, and **what replaces `page` as the provenance unit** — clue minting refuses any
+   item without one, and that rejection happens before a model is called, so it presents as a
+   silent zero-token failure. Start from `docs/architecture/local-models-and-ingestion.md` and
+   `docs/architecture/generator-spec.md`.
 2. **Send the between-arm brief to Prof. Singh** (`docs/meeting/2026-08-16_between-arm-contrast-brief.md`),
-   and add the DOB covariate question to it. Mid-September is close and the point of no return is the
-   first real student signup.
+   now carrying three questions rather than one: the independent variable, the DOB covariate, and
+   **the demand-characteristics risk of teaching gamification through a gamified tool.** Mid-September
+   is close and the point of no return is the first real student signup.
 3. **Browser-test the other five tiles as a student** — quiz (normal and rapid), match, word and
    Connections have still never been opened. Extend
    `spike-data/student-crossword-walkthrough.mjs`; it already handles login, both viewports and
-   console-error capture, so only the per-tile assertions are new. Crossword was the biggest risk and
-   it passed, but that is not evidence about the other five.
+   console-error capture, so only the per-tile assertions are new. This is subject-independent, so it
+   is worth doing regardless of how the corpus question lands.
 
 ## Do not redo
 

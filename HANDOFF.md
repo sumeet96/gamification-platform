@@ -2371,3 +2371,60 @@ reported — worth remembering when a headless harness is the only witness.
 drew `time-generous`; that is chance, not a bug — `EXPERIMENTAL_ARMS` holds two arms and `randomInt`
 measured 0.4984 over 20 000 draws. **No real student has signed up; the point of no return has not
 passed.**
+
+## 39. The pilot subject changes to Business Gamification (20 Aug 2026)
+
+**The pilot is no longer Digital Transformation.** It is an elective on **Business Gamification**,
+with *Business Gamification for Dummies* as the reference text. Prof. Singh still supervises, the
+cohort is still ~110, and the mid-Sept 2026 start is unchanged. **The corpus changed; the artifact
+did not.** Auth, roster claiming, arm assignment, event logging, scoring, `GAME_REGISTRY`, the game
+engine and both browser harnesses from §38 are unaffected — that is the large majority of the spend.
+
+**Course 8 `DT-2026` is NOT being torn down.** It, its 9 sources, its 81 items and its boards stay
+live and working. The new subject arrives alongside it.
+
+**What this obsoleted, immediately:** the standing "fix the 8 source-leaking items, then approve
+content" task, which had been the #1 next action since §36. Those stems ("According to Slide 5",
+"shown in Exhibit 8") are Digital Transformation content. Repairing them is work on a corpus the
+pilot will no longer be taught from. The same applies to the 11 pending items and the 6 unassembled
+Connections drafts. **Stopped rather than half-finished.**
+
+**The new structural requirement is two source KINDS feeding one course.** Prof. Singh builds his own
+PDF decks; the user builds an Obsidian vault from the book (the book itself cannot be uploaded).
+Both must combine to build all six tiles. **No knowledge-repository ingestion path exists** —
+`POST /boards` and the content-processor assume exactly one uploaded PDF per source. PDF remains the
+declared fallback: a vault can always be compiled to a PDF and uploaded through the existing path,
+which is why this is a lead-time risk and not an existential one.
+
+**Three technical consequences, recorded before anyone rediscovers them the hard way.**
+
+1. **Clue minting hard-requires a `page`, and notes do not have pages.** This is §35/§37's most
+   expensive lesson: items with no page provenance are rejected *before a model is ever called* —
+   the failure looked like a Gemini fault at 0 tokens, and it cost a 62-field backfill to clear. A
+   markdown note has no page number. The grounding unit would have to become something like note
+   title + heading, which is a provenance-model change, not a loader change. **This is the single
+   largest piece of work the pivot implies.**
+2. **The pooled-board architecture already fits, for free.** `db/029`'s `scope='subject'` boards with
+   `source_id` null pool terms across every deck precisely because no single deck had the density.
+   "Prof's decks plus a vault" is the same shape — heterogeneous sources, one pooled board set. No
+   redesign needed there.
+3. **The vault's `[[wikilinks]]` are an asset, not a burden.** The user's stated worry was that
+   telling an AI how to traverse the links is a large human-driven task. Parsing wikilinks and
+   building an adjacency list is deterministic and needs no model and no human; what needs a human is
+   choosing which subgraph is in scope for a session, which is the same curation act as choosing
+   which deck to upload, and `sources` is already that unit. Better still, a hand-linked vault
+   encodes exactly the relatedness judgment Connections currently asks a model to guess at and a
+   human to ratify — the 6 stalled drafts are that gap.
+
+**Open and undecided: snapshot the vault, or read it live?** The recommendation on record is
+**snapshot**. This project's data discipline assumes content is immutable once played — items are
+retired and never deleted so `events.content_item_id` cannot dangle, because the event log is the
+deliverable. A live vault mutates under boards students have already played, and events referencing a
+note that has since changed stop meaning what they meant. A dated vault snapshot as one `source`
+preserves that and matches the existing model. Not yet ruled on by the user.
+
+**A methodological flag for the paper, raised and not yet resolved:** the participants will be
+studying gamification while being gamified. They will recognise points, streaks and time pressure as
+course concepts. That is a demand-characteristics risk for any engagement outcome, and it is also
+arguably interesting in its own right. It belongs in the same brief to Prof. Singh as the
+still-undecided independent variable.

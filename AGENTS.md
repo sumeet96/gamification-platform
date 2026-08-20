@@ -17,16 +17,22 @@ in the Neon compute function is self-triggered after content generation (`HANDOF
 **Serving is gated on approval**: pool routes filter `reviewed_at` per row, board routes exclude a
 whole board if any tile is unapproved. **Crossword is live as of 20 Aug 2026 — 3 boards, pooled
 across every deck rather than bound to one** (`scope='subject'`, `source_id` null; `db/029`,
-`scripts/lib/crossword-pool.mjs`, `docs/architecture/pooled-crossword-boards.md`). Connections has 3
-boards plus 6 auto-proposed **draft groups** a human must assemble; drafts are `connection_groups`
-rows unlinked to any board. **Browser-verified 20 Aug 2026** (`HANDOFF.md` §38, screenshots in
+`scripts/lib/crossword-pool.mjs`, `docs/architecture/pooled-crossword-boards.md`) — the shape that
+lets heterogeneous sources feed one board set. Connections has 3 boards plus 6 auto-proposed **draft
+groups** a human must assemble; drafts are `connection_groups` rows unlinked to any board. **Browser-verified 20 Aug 2026** (`HANDOFF.md` §38, screenshots in
 `spike-data/shots/`): instructor flow, signup, dashboard and a crossword board play at desktop and
 phone viewports. The other five tiles have never been opened as a student and remain API-level
 claims. A "keep going → next round" loop drives persistence. **Per-question event logging is the
 research dataset** — the deliverable, not a byproduct.
 
-Pilot: Prof. Singh's Digital Transformation course (~20 sessions), 110 students (confirmed 11 Aug 2026), from
-mid-Sept 2026. Budget is ~400–450 hours over six months and near-zero cash. Resist scope creep.
+Pilot: **an elective on Business Gamification** (subject changed 20 Aug 2026 — it was Digital
+Transformation, and course 8 `DT-2026` plus all its content still exists and still works). Prof.
+Singh supervises, ~110 students, from mid-Sept 2026, unchanged. The corpus is what changed, not the
+artifact: content comes from **two source kinds combined** — Prof. Singh's own PDF decks, and the
+user's Obsidian vault built from *Business Gamification for Dummies* (the book itself cannot be
+uploaded). **No knowledge-repository ingestion path exists yet** — everything today assumes one
+uploaded PDF per source. PDF stays as the fallback: a vault can always be compiled to PDF.
+See `HANDOFF.md` §39. Budget is ~400–450 hours over six months and near-zero cash. Resist scope creep.
 
 Stack: Next.js 16 / React 19 / Tailwind v4, Neon serverless Postgres, Vercel Hobby. Auth is real
 email+password; the whole app is gated deny-by-default in `proxy.ts`, and `events.student_id` comes
