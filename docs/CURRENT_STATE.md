@@ -40,9 +40,7 @@ transient Neon flakiness. **The mobile risk turned out smaller than feared** but
 **Nothing is mid-edit.** The signup fix is committed, reviewed by both `reviewer` and `codex-review`,
 and the one MED finding is addressed in the same commit.
 
-The immediate loose end is that `2eb2636` is **unpushed**. `git push` is the next mechanical step.
-
-Two browser harnesses now exist and both pass. Neither is in git:
+Everything is committed and pushed. Two browser harnesses now exist and both pass. Neither is in git:
 
 - `spike-data/browser-walkthrough.mjs` — instructor flow. Read-only by default.
   `WALKTHROUGH_EMAIL=sumeet.ndri@gmail.com WALKTHROUGH_PASSWORD=… node spike-data/browser-walkthrough.mjs`
@@ -110,17 +108,21 @@ holds exactly two arms and `randomInt` measured 0.4984/0.5016 over 20 000 draws.
 
 ## Next 3 actions
 
-1. **`git push`.** `2eb2636` is committed and unpushed.
-2. **Fix the 8 leakers, then approve content.** `node --env-file=.env.local spike-data/leakscan.mjs`
+1. **Fix the 8 leakers, then approve content.** `node --env-file=.env.local spike-data/leakscan.mjs`
    lists them; edit or reject at `/instructor/courses/8`. Withdraw approval on the two already-approved
    ones first. Replacement stems were drafted in an earlier session and **never applied** — they do
    not exist in the repo. One (`itm_1c3fd8fe53e0d069`, "Exhibit 8") is unfixable by rewording; one
    (`itm_4b27c8573c4b1fc2`, Industry 4.0 "NOT listed") is keyed to Quantum Computing and becomes
    arguable without the slide; `itm_c8d245bd3d1115cd` / `itm_ae4c0d7c87975890` are near-duplicates —
    keep one.
-3. **Send the between-arm brief to Prof. Singh** (`docs/meeting/2026-08-16_between-arm-contrast-brief.md`),
+2. **Send the between-arm brief to Prof. Singh** (`docs/meeting/2026-08-16_between-arm-contrast-brief.md`),
    and add the DOB covariate question to it. Mid-September is close and the point of no return is the
    first real student signup.
+3. **Browser-test the other five tiles as a student** — quiz (normal and rapid), match, word and
+   Connections have still never been opened. Extend
+   `spike-data/student-crossword-walkthrough.mjs`; it already handles login, both viewports and
+   console-error capture, so only the per-tile assertions are new. Crossword was the biggest risk and
+   it passed, but that is not evidence about the other five.
 
 ## Do not redo
 
