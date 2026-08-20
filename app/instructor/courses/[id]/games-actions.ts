@@ -54,6 +54,25 @@ export async function rebuildGames(sourceId: string, courseId: number) {
       and games_status is distinct from 'building'
   `
 
+  return triggerBoardsBuild(sourceId, courseId)
+}
+
+/**
+ * Fires POST /boards for one source and reconciles `sources.games_status` with the outcome.
+ *
+ * Split out of rebuildGames (20 Aug 2026) so recomposeBoards below can reuse it verbatim instead of
+ * carrying a second copy of the trigger / 409 / failure-write logic.
+ *
+ * **This function performs NO authorisation and must never be called before the caller has proved
+ * ownership.** It is handed a bare source id and cannot tell whose it is; both call sites do their
+ * own ownership check first (rebuildGames on the source, recomposeBoards on the course). Keeping the
+ * checks at the call sites rather than folding them in here is deliberate -- they check different
+ * things, and a single merged check would have to weaken one of them.
+ */
+async function triggerBoardsBuild(sourceId: string, courseId: number) {
+  const sql = getSql()
+  if (!sql) return { success: false, error: 'DB not configured' }
+
   // CONTENTPROCESSOR_URL points at /process (upload-actions.ts:82); /boards
   // is its sibling route (increment 5), derived rather than hardcoded so this
   // never needs a second env var or a duplicated host.
@@ -103,6 +122,72 @@ export async function rebuildGames(sourceId: string, courseId: number) {
 
   revalidatePath(`/instructor/courses/${courseId}`)
   return { success: true }
+}
+
+/**
+ * "Recompose boards" -- a COURSE-level trigger for the same subject-wide board build.
+ *
+ * Why this exists alongside rebuildGames (20 Aug 2026). POST /boards is per-source in its argument
+ * but subject-wide in its WORK: buildCrosswordStage resolves the triggering source's subject and
+ * draws candidates from every approved, page-bearing term in it, and the Connections stage proposes
+ * from the whole subject too. So triggering it for ANY one source recomposes the entire course.
+ * Exposed per-source, that reads as three separate rebuilds for three decks when it is in fact the
+ * same global job run three times.
+ *
+ * The gap this closes: recomposition is triggered by an UPLOAD, never by an approval. Pooled
+ * crossword authors from approved items only, and `canRebuild` (page.tsx) hides the per-source
+ * button once a source reaches 'games_ready'. Approve a batch after a source has finished building
+ * and there was previously no way to pull those items into a board short of uploading another deck.
+ *
+ * Non-destructive: classifyLiveBoards RETAINS every live board whose entries are all still in the
+ * candidate pool, untouched and with the same id, and only composes ADDITIONAL boards from what is
+ * left over (scripts/lib/crossword-pool.mjs, FIX B). It does not remix existing boards -- a better
+ * partition never displaces a valid worse one.
+ *
+ * `sources.subject` is the sanitised course join code (upload-actions.ts:32), so every source in a
+ * course shares one subject and any of them is an equivalent trigger.
+ */
+export async function recomposeBoards(courseId: number) {
+  const instructor = await getCurrentInstructor()
+  if (!instructor) return { success: false, error: 'Unauthorized' }
+
+  const sql = getSql()
+  if (!sql) return { success: false, error: 'DB not configured' }
+
+  // SEC: ownership is checked on the COURSE, not on a source -- this action takes no source id from
+  // the caller, so there is no id to forge. The source is chosen below by the server, scoped to the
+  // course we just proved the instructor owns.
+  const [course] = await sql`
+    select id from courses where id = ${courseId} and instructor_id = ${instructor.id}
+  `
+  if (!course) return { success: false, error: 'Forbidden' }
+
+  // Any non-building source in the course is an equivalent trigger (same subject). Newest first,
+  // purely for determinism. `is distinct from 'building'` mirrors rebuildGames: never stomp a build
+  // already in flight -- POST /boards' own claim UPDATE is the real lock, this just avoids picking a
+  // source that would be refused.
+  const [source] = await sql`
+    select id from sources
+    where course_id = ${courseId} and games_status is distinct from 'building'
+    order by created_at desc
+    limit 1
+  `
+
+  if (!source) {
+    // Two different causes, one message on purpose: a course with no sources at all and a course
+    // whose every source is mid-build both mean "nothing to trigger right now", and distinguishing
+    // them would need a second query to say something the instructor cannot act on differently.
+    return { success: false, error: 'No source is available to trigger a rebuild. If a build is already running, wait for it to finish.' }
+  }
+
+  await sql`
+    update sources
+    set games_status = 'pending', games_built_at = now()
+    where id = ${source.id}
+      and games_status is distinct from 'building'
+  `
+
+  return triggerBoardsBuild(source.id as string, courseId)
 }
 
 // --- Connections board formation (increment 7) --------------------------------------------------
