@@ -29,7 +29,7 @@ transient Neon flakiness. **The mobile risk turned out smaller than feared** but
 - Branch `main`, in sync with `origin/main` and fully pushed.
 - Clean apart from the deliberate untracked `docs/meeting/Aug 11 at 4-03 PM.m4a`.
 - Last three commits:
-  - `<docs commit>` docs: checkpoint 20 Aug — first browser run, and the app was fine
+  - `f9b3705` docs: checkpoint 20 Aug — first browser run, and the app was fine
   - `2eb2636` fix: signup required four fields the API treats as optional  ← this session
   - `7a31b84` docs: point the checkpoint at its own commit
 - **593 tests pass. `npx tsc --noEmit` clean.** `npm run build` is NOT a type gate.
