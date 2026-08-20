@@ -28,12 +28,13 @@ whole-codebase simplification sweep found the code is **not** substantially over
 
 ## Working tree
 
-- Branch `main`, **in sync with `origin/main`**, clean apart from the deliberate untracked
-  `docs/meeting/Aug 11 at 4-03 PM.m4a`.
+- Branch `main`, **in sync with `origin/main` and fully pushed**, clean apart from the deliberate
+  untracked `docs/meeting/Aug 11 at 4-03 PM.m4a`.
 - Last three commits:
+  - `431aaab` docs: checkpoint 20 Aug — crossword pooled and live, and three wrong premises
   - `23115f7` docs: 3 pooled crossword boards live after a one-time recomposition
   - `c28d4e1` fix: maximise board count, and make rebuilds incremental instead of destructive
-  - `ac4ce11` feat: add interactive system flow diagram for professor review *(not from this session)*
+  - (`ac4ce11`, the system-flow diagram for professor review, is not from this session)
 - **593 tests pass. `npx tsc --noEmit` clean.** `npm run build` is NOT a type gate.
 - **`spike-data/` is gitignored.** Every diagnostic script written this session lives there and will
   NOT survive a fresh clone: `verify-serving.mjs`, `check-shared.mjs`, `pool-check.mjs`,
