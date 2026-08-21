@@ -119,7 +119,17 @@ export async function GET() {
         count(distinct (session_id, round)) filter (where event_type in ('question_answered', 'board_complete'))::int as rounds_played,
         count(*) filter (where event_type = 'round_continue')::int as continues,
         count(distinct session_id)::int as sessions,
-        (select max(created_at) from base where event_type = 'question_answered')::text as last_played_at,
+        -- Same bug class as play-summary.ts's playSummaryForGame: this used to be
+        -- max(created_at) over question_answered alone, so a student who only ever
+        -- played Connections/Crossword (guess_submitted/check_spent/board_complete,
+        -- never question_answered) showed a "last played" that never moved no matter
+        -- how recently they played. Widened to the exact same event vocabulary
+        -- playSummaryForGame treats as genuine play across every game -- NOT
+        -- board_token_issued, which is serving, not play (a board issued but never
+        -- submitted must not bump this).
+        (select max(created_at) from base where event_type in (
+          'question_answered', 'guess_submitted', 'check_spent', 'board_complete'
+        ))::text as last_played_at,
         (select coalesce(jsonb_agg(game_agg), '[]'::jsonb) from game_agg) as by_game
       from base
     `) as Array<{

@@ -82,6 +82,37 @@ export function correctRatioForGame(gameId: string, c: GameActivityCounts): Corr
   }
 }
 
+// The exact event vocabulary that counts as "genuine play" for a last-played
+// timestamp -- app/api/stats/route.ts's `last_played_at` aggregate filters on this
+// same list (kept in sync by eye, since the SQL can't import a TS array into an `in
+// (...)` clause). It used to filter on `question_answered` alone, which left a
+// student who only ever played Connections/Crossword (guess_submitted/check_spent/
+// board_complete, never question_answered) with a "Last played" that never moved.
+// `board_token_issued` is deliberately absent: a board served but never submitted is
+// serving, not play, same rule playSummaryForGame's played predicate already uses.
+export const PLAY_EVENT_TYPES = [
+  'question_answered',
+  'guess_submitted',
+  'check_spent',
+  'board_complete',
+] as const
+
+export function isPlayEvent(eventType: string): boolean {
+  return (PLAY_EVENT_TYPES as readonly string[]).includes(eventType)
+}
+
+// Pure mirror of the `last_played_at` SQL aggregate, for unit testing without a DB
+// (same reasoning as this file's other pure functions). Returns the ISO timestamp of
+// the most recent genuine-play event, or null when there is none.
+export function lastPlayedAt(events: Array<{ eventType: string; createdAt: string }>): string | null {
+  let max: string | null = null
+  for (const e of events) {
+    if (!isPlayEvent(e.eventType)) continue
+    if (max === null || new Date(e.createdAt).getTime() > new Date(max).getTime()) max = e.createdAt
+  }
+  return max
+}
+
 export function playSummaryForGame(gameId: string, c: GameActivityCounts): GamePlaySummary {
   const { numerator, denominator } = correctRatioForGame(gameId, c)
   const pctCorrect = denominator > 0 ? Math.round((numerator / denominator) * 100) : null

@@ -7,7 +7,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { playSummaryForGame, pooledAccuracyPct, type GameActivityCounts } from '../lib/games/play-summary.ts'
+import { playSummaryForGame, pooledAccuracyPct, lastPlayedAt, type GameActivityCounts } from '../lib/games/play-summary.ts'
 
 const ZERO: GameActivityCounts = {
   answered: 0,
@@ -139,6 +139,34 @@ test('pooledAccuracyPct: question-only student (quiz + choose-word) sums across 
   ]
   // numerator 6 + 7 = 13, denominator 20 + 20 = 40
   assert.equal(pooledAccuracyPct(byGame), Math.round((13 / 40) * 100))
+})
+
+// lastPlayedAt backs the dashboard's top-level "Last played" stat
+// (app/api/stats/route.ts's last_played_at aggregate) -- pure mirror of that SQL's
+// filter so the recency predicate is unit-testable without a DB.
+
+test('lastPlayedAt: no activity at all returns null', () => {
+  assert.equal(lastPlayedAt([]), null)
+})
+
+test('lastPlayedAt: match board issued but never submitted (board_token_issued only) returns null', () => {
+  // board_token_issued is serving, not play -- same rule playSummaryForGame's played
+  // predicate uses (see the "match: a board issued but never submitted" test above).
+  const events = [{ eventType: 'board_token_issued', createdAt: '2026-08-21T12:00:00.000Z' }]
+  assert.equal(lastPlayedAt(events), null)
+})
+
+test('lastPlayedAt: picks the most recent genuine-play event across mixed event types', () => {
+  // Mirrors the bug report's live sequence for s_nRRI3O8-QB-xzxMc: an older
+  // question_answered row, then more recent connections and crossword activity --
+  // the max must be the latest one regardless of which game or event type wrote it.
+  const events = [
+    { eventType: 'question_answered', createdAt: '2026-08-20T09:00:00.000Z' },
+    { eventType: 'board_complete', createdAt: '2026-08-21T14:19:55.000Z' }, // connections
+    { eventType: 'check_spent', createdAt: '2026-08-21T14:20:30.000Z' }, // crossword
+    { eventType: 'round_stop', createdAt: '2026-08-21T14:21:15.000Z' }, // decline-to-continue, not play
+  ]
+  assert.equal(lastPlayedAt(events), '2026-08-21T14:20:30.000Z')
 })
 
 test('pooledAccuracyPct: mixed student -- question-based and board-based games pool into one ratio', () => {
