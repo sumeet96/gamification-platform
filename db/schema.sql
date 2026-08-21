@@ -101,11 +101,11 @@ create index if not exists events_session_round_idx   on events (session_id, rou
 -- (folded in below the courses table, which it references and which is
 -- defined much later in this file -- see that block for the full comment).
 -- db/032_add_events_course_attribution_check.sql adds a CHECK tying it to
--- student_id, but is deliberately NOT folded in here yet -- it is a draft,
--- not yet applied to live Neon, and its own header gates its apply order
--- behind an app redeploy that hasn't shipped. See the comment beside
--- events.course_id's fold-in below for why running this file must not
--- reintroduce that hazard.
+-- student_id. APPLIED AND VALIDATED -- confirmed live against Neon 21 Aug
+-- 2026 (see the comment beside events.course_id's fold-in below for the
+-- exact probe and result) -- and folded in as executable DDL at that same
+-- location, the guarded ADD CONSTRAINT ... NOT VALID + VALIDATE CONSTRAINT
+-- pair db/032 itself runs.
 
 -- The following events columns were added in db/004_add_event_metrics.sql, all
 -- nullable and additive. question_id (above) is unchanged; content_item_id
@@ -189,14 +189,21 @@ create unique index if not exists events_answer_commit_uidx
 -- switches them to this one -- see that file's APPLY ORDER section.
 --
 -- DELIBERATELY NOT FOLDED IN HERE AS EXECUTABLE DDL, unlike every other
--- applied index in this file -- same treatment as db/032's CHECK constraint
--- below (events_course_attribution) and for the same reason: db/034 carries
--- its own explicit apply-order gate (that file's corrected APPLY ORDER
--- section), namely that the app's 23505-as-'conflict' classification
--- (lib/game/answer-commit.ts's insertAnswerAtomic) must be deployed and
--- confirmed live BEFORE this index is created -- creating it first converts
--- the very race it targets into a hard 500 plus a lost event against the
--- currently-deployed app. `docs/architecture/data-layer.md` names this file
+-- applied index in this file -- same treatment db/032's CHECK constraint got
+-- before ITS gate cleared. db/034 carried its own explicit apply-order gate
+-- (that file's corrected APPLY ORDER section): the app's 23505-as-'conflict'
+-- classification (lib/game/answer-commit.ts's insertAnswerAtomic) had to be
+-- deployed and confirmed live BEFORE this index is created, because creating
+-- it first would have converted the very race it targets into a hard 500
+-- plus a lost event. THAT GATE IS NOW CLEARED -- the 23505-as-'conflict'
+-- handling shipped in commit bc05688, confirmed present in the deployed
+-- lib/game/answer-commit.ts. What has NOT happened is the index itself:
+-- confirmed against live Neon 21 Aug 2026 that `select indexname from
+-- pg_indexes where tablename = 'events' and indexname =
+-- 'events_answer_commit_session_uidx'` returns zero rows. A human still
+-- needs to run the `create unique index` statement in that file against
+-- live Neon; nothing about the app-side gate clearing does that for them.
+-- `docs/architecture/data-layer.md` names this file
 -- canonical; a future preflight or a `psql "$DATABASE_URL" -f db/schema.sql`
 -- reader must not be able to conclude this index already exists live from
 -- reading this file, and inlining the `create unique index` statement here
@@ -450,9 +457,12 @@ create index if not exists content_items_live_idx
   on content_items (kind, subject)
   where retired_at is null;
 
--- db/011_add_connections.sql: NOT YET APPLIED as of this snapshot -- see that
--- file for the full preflight, cardinality-invariant verification queries,
--- and the FK-for-events.board_id evaluation. Package A5, the Connections
+-- db/011_add_connections.sql: APPLIED -- confirmed live against Neon 21 Aug
+-- 2026 (connection_groups: 18 rows, connection_group_members: 72,
+-- connection_boards: 3, connection_board_groups: 12; all four tables' live
+-- columns, indexes and constraints match this block). See that file for the
+-- full preflight, cardinality-invariant verification queries, and the
+-- FK-for-events.board_id evaluation. Package A5, the Connections
 -- game: hand-authored boards of 4 groups x 4 term_definition tiles each,
 -- server-scored, lever: 'none' for this build (no clock, no difficulty --
 -- confirmed by the user 6 Aug 2026).
@@ -650,13 +660,17 @@ create unique index if not exists events_guess_submitted_uidx
   nulls not distinct
   where event_type = 'guess_submitted';
 
--- db/033_add_group_solved_unique_index.sql: DRAFT, NOT YET APPLIED -- see
--- that file for the full write-up, the read-only preflight probes already
--- run against live Neon (0 existing duplicates, 4 pre-pilot group_solved
--- rows, none null in either column, 133 events rows total), and the apply
--- order (must land before the app deploy that switches
--- lib/games/connections-group-solved.ts to `on conflict ... do nothing`
--- against this index; independent of db/031/db/032's own ordering).
+-- db/033_add_group_solved_unique_index.sql: APPLIED -- confirmed live against
+-- Neon 21 Aug 2026 (`select indexname, indexdef from pg_indexes where
+-- tablename = 'events' and indexname = 'events_group_solved_uidx'` returns
+-- exactly the index folded in below, definition matching this file's `create
+-- unique index` verbatim). See that file for the full write-up, the
+-- read-only preflight probes run before applying (0 existing duplicates, 4
+-- pre-pilot group_solved rows, none null in either column, 133 events rows
+-- total at the time), and the apply order this file's header records (landed
+-- before the app deploy that switches lib/games/connections-group-solved.ts
+-- to `on conflict ... do nothing` against this index; independent of
+-- db/031/db/032's own ordering).
 -- Same shape as events_guess_submitted_uidx immediately above: the INSERT
 -- becomes the lock via ON CONFLICT, closing a proven gap where
 -- insertGroupSolvedIfMissing's `with lock as (select
@@ -674,16 +688,20 @@ create unique index if not exists events_group_solved_uidx
   nulls not distinct
   where event_type = 'group_solved';
 
--- db/013_add_crossword.sql: NOT YET APPLIED as of this snapshot -- see that
--- file for the full preflight, the authoring-time-invariant verification
--- queries, and the FK evaluations. Board/grid AUTHORING persistence for
--- package A6, the crossword game (GAME_REGISTRY's sixth tile, enabled:
--- false -- lib/games/registry.ts). Originally shipped with no events
--- columns because crossword's scoring economics and lever were undesigned
--- at the time -- both are now designed (GridPoints, 7 Aug 2026; lever stays
--- deliberately unconsumed), so db/014_add_crossword_events.sql (also NOT
--- YET APPLIED, folded in below the crossword_boards/crossword_entries
--- tables) adds the events-side columns and event_type.
+-- db/013_add_crossword.sql: APPLIED -- confirmed live against Neon 21 Aug
+-- 2026 (crossword_boards: 9 rows, crossword_entries: 163; both tables' live
+-- columns, indexes and constraints match this block). See that file for the
+-- full preflight, the authoring-time-invariant verification queries, and the
+-- FK evaluations. Board/grid AUTHORING persistence for package A6, the
+-- crossword game (GAME_REGISTRY's sixth tile -- `enabled: false` when this
+-- comment was first written; confirmed `enabled: true` in
+-- lib/games/registry.ts as of this update, live since 20 Aug 2026 per
+-- AGENTS.md). Originally shipped with no events columns because crossword's
+-- scoring economics and lever were undesigned at the time -- both are now
+-- designed (GridPoints, 7 Aug 2026; lever stays deliberately unconsumed), so
+-- db/014_add_crossword_events.sql (also APPLIED, see its own marker below,
+-- folded in below the crossword_boards/crossword_entries tables) adds the
+-- events-side columns and event_type.
 --
 -- Flatter than Connections -- no group layer. Each grid entry maps 1:1 to
 -- one content_items row (the term whose fragment was placed), per
@@ -820,8 +838,12 @@ create index if not exists crossword_boards_live_idx
   on crossword_boards (subject)
   where retired_at is null;
 
--- db/014_add_crossword_events.sql: NOT YET APPLIED as of this snapshot --
--- see that file for the full preflight and reasoning. Events-side
+-- db/014_add_crossword_events.sql: APPLIED -- confirmed live against Neon
+-- 21 Aug 2026: all four aggregate columns below exist on events, and
+-- `select event_type, count(*) from events group by event_type` shows one
+-- live 'check_spent' row, so the event_type has actually been written, not
+-- merely allowlisted. See that file for the full preflight and reasoning.
+-- Events-side
 -- counterpart to db/013 above: one new client-emittable event_type
 -- ('check_spent', added to CLIENT_EMITTABLE_EVENT_TYPES in
 -- lib/log/logEvent.ts -- see that file's comment on the entry for why the
@@ -1107,23 +1129,30 @@ create index if not exists events_course_idx on events (course_id);
 -- above (a row with neither is still valid; only student_id set with
 -- course_id null is rejected).
 --
--- DELIBERATELY NOT FOLDED IN HERE YET, unlike every other applied migration
--- in this file. db/032 carries its own explicit apply-order gate (see that
--- file's header): it must not be applied until the app that populates
--- course_id on insert is deployed and confirmed writing it, because even
--- `... not valid` starts enforcing the CHECK against every NEW row the
--- instant it is added -- old rows are exempt until the separate VALIDATE
--- CONSTRAINT step, but new ones are not. Folding the ADD CONSTRAINT (even
--- NOT VALID) into this canonical snapshot would mean running
--- `psql "$DATABASE_URL" -f db/schema.sql` against live Neon today -- before
--- that app redeploy has shipped -- immediately breaks every
--- student-attributed event insert the currently-deployed app makes. This
--- comment stays in the present tense ("is deliberately NOT folded in") on
--- purpose, unlike a past-tense "was applied" that would misstate the live
--- database's actual state. Once db/032 is confirmed applied against live
--- Neon, replace this comment with the folded-in ADD CONSTRAINT ... NOT VALID
--- + VALIDATE CONSTRAINT pair -- see db/032_add_events_course_attribution_check.sql
--- directly for the exact, guarded statements.
+-- APPLIED AND VALIDATED -- confirmed live against Neon 21 Aug 2026:
+-- `select conname, pg_get_constraintdef(oid), convalidated from pg_constraint
+-- where conrelid = 'events'::regclass and conname = 'events_course_attribution'`
+-- returns one row, `CHECK (((student_id IS NULL) OR (course_id IS NOT
+-- NULL)))`, `convalidated = true`. The app that populates course_id on
+-- insert shipped and was confirmed writing it before this was applied, per
+-- that file's own apply-order gate. Folded in below as the same guarded
+-- ADD CONSTRAINT ... NOT VALID + VALIDATE CONSTRAINT pair that
+-- db/032_add_events_course_attribution_check.sql itself runs, so re-running
+-- this file against a database that already has the constraint is a no-op
+-- (matches that file's own idempotency guard on `pg_constraint` by name).
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'events_course_attribution'
+      and conrelid = 'events'::regclass
+  ) then
+    alter table events add constraint events_course_attribution
+      check (student_id is null or course_id is not null) not valid;
+  end if;
+end $$;
+
+alter table events validate constraint events_course_attribution;
 
 -- Enrollments: maps students to courses and assigns experimental lever.
 create table if not exists course_enrollments (
