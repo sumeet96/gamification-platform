@@ -1,187 +1,211 @@
-# Current state — 20 August 2026
+# Current state — 21 August 2026
 
 > **Handoff note:** written so the repo can be dropped into *any* coding agent. `AGENTS.md` is the
 > tool-agnostic contract — read it first, then this file. Nothing below assumes memory of a prior
 > conversation.
 
-## THE PILOT SUBJECT CHANGED — read this before acting on anything below
+## READ FIRST — a file was moved out of the repo and must come back
 
-**The pilot is now an elective on Business Gamification, not Digital Transformation** (20 Aug 2026,
-`HANDOFF.md` §39). Prof. Singh, ~110 students and the mid-Sept 2026 start are unchanged. **The corpus
-changed; the artifact did not.**
+`docs/meeting/Aug 11 at 4-03 PM.m4a` was moved to
+`C:\Users\96sum\Downloads\XLRI Research\_recordings_holding\Aug 11 at 4-03 PM.m4a`
+so that `codex-review --uncommitted`, which scopes to the whole working tree, could not sweep it to
+an external endpoint. **It is course material and it is not in git. Move it back when you next need
+it.** It is not lost — it is one directory up from the repo root.
 
-**You are probably on branch `business-gamification`.** `main` holds the same platform work — it was
-merged forward, not cherry-picked twice — but does not carry the pivot docs. Course 8 `DT-2026`, its
-9 sources, 81 items and boards all stay live. Nothing is being torn down.
-
-**Obsoleted: "fix the 8 leakers, then approve content."** It was the #1 next action from §36 until
-20 Aug. Those stems are Digital Transformation content and the pilot will not be taught from them.
-The 11 pending items and 6 unassembled Connections drafts are in the same position. **Do not pick
-that task back up.**
-
-**The new requirement is two source KINDS feeding one course:** Prof. Singh's PDF decks plus an
-Obsidian vault the user is building from *Business Gamification for Dummies* (the book itself cannot
-be uploaded). **No knowledge-repository ingestion path exists.** Everything assumes one uploaded PDF
-per source. PDF stays the declared fallback — a vault can be compiled to PDF — so this is a lead-time
-risk, not an existential one.
+Two OTHER recordings — `docs/meeting/Aug 4 at 3-31 PM.m4a` and `docs/meeting/Jul 27 at 3-39 PM.m4a`
+— are **tracked in git history** (~12 MB). They were left alone deliberately: moving a tracked file
+registers as a deletion in the very diff a reviewer reads. Whether course recordings belong in the
+repo's history is a real question, unaddressed, and separate from the untracked-file rule.
 
 ## Where we are
 
-**The artifact was opened in a browser for the first time this session, and it works.** Instructor
-flow, student signup, dashboard and a pooled crossword board all render and play at desktop
-(1280×900) and phone (390×844) viewports. Screenshots in `spike-data/shots/`. Of the first four
-failures, **zero were app defects** — two were wrong assertions in the harness, three were transient
-Neon `fetch failed`.
+**Slice 4a is committed: every event can now name its course.** All 15 `insert into events` sites
+write a `course_id` resolved server-side from the session cookie, never from the request body — the
+same rule `student_id` already followed. Commit `4271ea9`, 23 files, +1825/−117. `npx tsc --noEmit`
+clean, **614 tests pass**.
 
-**Content serving is now course-scoped on a real `course_id`.** Five routes (`questions`,
-`crossword/board`, `connections/board`, `match/board`, `word/question`) resolve the student's course
-server-side from `course_enrollments` and fail closed. Board authoring writes `course_id`. `db/030`
-is applied, the Neon function is deployed, and both were verified in a browser and by a yield sweep.
+**Nothing is applied and nothing is deployed.** Three migration DRAFTS are committed but not run:
+`db/031` (adds `events.course_id`), `db/032` (adds the CHECK), `db/033` (adds the `group_solved`
+partial unique index). The pilot DB still has no `course_id` column — verified live this session —
+while every committed route now writes one. **The app must not reach Vercel before step 1 below.**
 
-**Half-built and knowingly deferred:** `events` has **no `course_id`**, and the resolver pins a
-student to their *earliest* enrollment. Both are real problems now that the user has confirmed
-students may be on both rosters. See "Open questions".
+**Slice 4b, the course selector, was deliberately NOT built.** `resolveCurrentStudentCourseId` in
+`lib/auth/current-student.ts` still pins a student to their earliest enrollment via
+`order by enrolled_at asc limit 1`. A two-roster student still cannot reach their second course.
+That was scoped out on purpose, not forgotten.
 
 ## Working tree
 
-- Branch **`business-gamification`**, in sync with `origin/business-gamification`, clean apart from
-  the deliberate untracked `docs/meeting/Aug 11 at 4-03 PM.m4a`.
-- `main` is at `52bce7b` and pushed. The branch is `main` plus the pivot docs.
-- Last three commits on the branch:
-  - `cf998d9` merge: platform fixes from main — course_id scoping, recompose control, signup required
-  - `52bce7b` fix: scope all content serving to a real course_id, not the lossy subject
-  - `189d2d5` feat: course-level "Recompose boards" control
-- **597 tests pass. `npx tsc --noEmit` clean.** `npm run build` is NOT a type gate.
-- **`spike-data/` is gitignored** — every harness below dies with a fresh clone.
+- Branch **`business-gamification`**. Working tree **clean**.
+- `4271ea9 feat: attribute every event to a course (events.course_id), slice 4a` — **NOT PUSHED.**
+  The remote is still at `6198d72`.
+- 614 tests pass; `npx tsc --noEmit` exits 0. `npm run build` is NOT a type gate.
+- `spike-data/` is gitignored — every browser harness dies with a fresh clone.
 
 ## In progress right now
 
-**Nothing is mid-edit. Everything is committed, pushed and deployed.**
+**Nothing is mid-edit.** The session ended at a clean commit, waiting on a human to run the
+migrations. The exact sequence, which the user had already agreed to run:
 
-`neon-functions/content-processor.ts` was deployed this session, **after** `db/030` was applied and
-**before** the app reached Vercel. That order is now a rule — see "Do not redo".
+```
+1. apply db/031 AND db/033   (order between these two does not matter)
+2. deploy the app to Vercel
+3. apply db/032
+```
 
-Harnesses that exist and pass (none are in git):
+**Why the order is load-bearing, in both directions:**
 
-- `spike-data/browser-walkthrough.mjs` — instructor flow, read-only.
-  `WALKTHROUGH_EMAIL=sumeet.ndri@gmail.com WALKTHROUGH_PASSWORD=… node spike-data/browser-walkthrough.mjs`
-- `spike-data/student-crossword-walkthrough.mjs` — signup → dashboard → crossword, desktop **and**
-  phone. Flags: `--skip-signup`, `--minimal` (the regression check for the signup `required` fix).
-- `spike-data/yield-check-all-routes.mjs` — logs in as a student and asserts all five re-scoped routes
-  still return rows. **Run this after any change to serving scope.**
-  `STUDENT_EMAIL=walkthrough.g25002@example.com STUDENT_PASSWORD=WalkthroughTest!2026 node spike-data/yield-check-all-routes.mjs`
-- `spike-data/verify-recompose-button.mjs` — render check for the course-level control.
+- `db/032`'s CHECK is `student_id is null or course_id is not null`. The app in production *today*
+  does not write `course_id`, so applying `db/032` before the deploy makes every student-attributed
+  insert violate it — event logging breaks in production.
+- Deploying before `db/031` is worse than the 20 Aug checkpoint assumed. Every insert fails
+  `42703 undefined_column`; because the scored paths now hard-fail rather than swallow, **Connections
+  becomes unplayable rather than merely lossy.** Before this session it would have silently returned
+  inflated scores instead — see "Decisions".
+- `db/033` must land before the deploy too, because the committed code uses
+  `on conflict (question_id, group_ordinal) where event_type = 'group_solved' do nothing`, and that
+  statement fails outright if the index does not exist. Its file number is higher than `db/032` but
+  it runs **earlier** — file-number order is not run order here.
 
-All need the dev server on `:3000` and drive the installed Chrome (`channel: 'chrome'`), so no 150 MB
-Playwright download. Playwright resolves from the npm `_npx` cache. **Playwright times out on a cold
-Turbopack recompile after edits** — curl the route once to warm it, then run.
+No `npx neonctl deploy` is required — nothing under `neon-functions/` writes to `events`, swept and
+confirmed.
 
 ## Decisions made this session
 
-- **Serving is keyed on `course_id`, never `sources.subject`** — the sanitiser
-  `join_code.replace(/[^a-zA-Z0-9_-]/g,'')` is lossy, so `"DT 2026"` and `"DT2026"` are two permitted
-  join codes collapsing to one subject. `db/027`'s header had **already** documented and rejected
-  that key; an earlier revision of this session's own work adopted it anyway, and two independent
-  reviews caught it.
-- **`formConnectionsBoard` deliberately omits `course_id` from its `ON CONFLICT … SET`** — including
-  it let an existing board be re-pointed to another course, silently rewriting the course attribution
-  of every event already logged against it. Structural prevention, not a warning.
-- **Deploy the Neon function BEFORE Vercel, always.** The reverse builds boards with `course_id` null
-  that report `gamesStatus = 'ready'` and never appear to students. Silent on both sides.
-- **Signup's phone/dob/gender/education are optional** — they were `required` in the DOM while the API
-  coerced each to null. DOB is an **interim** default, not a ruling: `db/schema.sql:34` annotates it
-  "age covariate for the research".
-- **The Obsidian vault will be snapshotted, not read live** — content items are immutable once played,
-  so a live vault breaks what the event log means.
-- **A course-level "Recompose boards" control exists** because recomposition was triggered by an
-  upload and never by an approval.
+- **When a course cannot be resolved, the event row is preserved anonymously — `student_id` and
+  `course_id` nulled TOGETHER — rather than dropped.** Never one without the other: that is exactly
+  the shape `db/032` forbids. Chosen over rejecting the request because a countable row beats a gap
+  in the deliverable.
+- **Exception, and it is the interesting half: fail loud where the client can retry, preserve where
+  it cannot.** Crossword's `board_complete` is read back filtered on `student_id` by
+  `lib/games/crossword-lever.ts:97-101` to compute the timing dose, so an anonymised row is
+  permanently invisible to that student's own dose history. The interactive `'solved'` path retries,
+  so it now 503s. The abandon path is `keepalive` fire-and-forget at
+  `app/games/crossword/page.tsx:478` and never reads the response, so a 503 there loses the row
+  outright — it retries resolution server-side and falls back to the anonymous write.
+- **`scripts/reset-course-data.mjs` anonymises in lockstep before deleting courses.** `db/031`'s FK
+  is `NO ACTION`, so `delete from courses` would have been refused once events carried a `course_id`
+  — the tool would have broken and rolled back the whole reset. Three alternatives were rejected:
+  deleting the affected events (departs from the never-delete-events habit), `ON DELETE SET NULL`
+  (produces the exact row shape `db/032` forbids, so `db/032` would have to be weakened — it defeats
+  the slice), and "reset now, fix later" (works once, leaves the tool broken for the next reset).
+  The script's header used to claim it leaves events untouched; that became false, so it was
+  rewritten rather than left lying.
+- **Concurrency is enforced by a unique index, not by a lock.** See "Do not redo".
+- **`23503` is no longer unambiguously a `students` FK violation** now that `events` has a second FK.
+  All six sites now disambiguate on constraint name via the new `lib/db/fk-violation.ts`
+  (`isEventsStudentFkViolation`, matching `events_student_id_fkey`).
+- **`terminal_reason` was judged trustworthy for ONE narrow purpose** — choosing retry-vs-503 on the
+  crossword abandon path. The reasoning, which a fresh session should re-examine rather than inherit
+  blindly: `AGENTS.md`'s "never trust client-supplied terminal state" is a *scoring-integrity* rule,
+  and a false `'abandoned'` claim can only downgrade a row's own attribution to null, never inflate a
+  score or fabricate correctness. `terminal_reason` is already accepted unconditionally and stored
+  as-is elsewhere in that same route. This is a live-fire reading of a rule, not a mechanical one.
 
 ## Open questions / blocked on
 
-- **`events` has no `course_id`, and students may be on both rosters** (user-confirmed). The event log
-  — the deliverable — cannot attribute a row to a course, and `getCurrentStudentCourseId`'s
-  `order by enrolled_at asc limit 1` pins a two-course student to their first course permanently.
-  **This has a real deadline: it must land before any student is on two rosters, not before the
-  course starts.** Nobody unblocks it; it is a design task, sketched in "Next 3 actions".
-- **A student on two courses gets two independent arm draws** (`course_enrollments.experimental_arm`
-  is per-enrollment). They could be `time-tight` in one course and `time-generous` in the other,
-  experiencing both conditions of the manipulation. Needs Prof. Singh.
-- **Snapshot vs live is settled; the ingestion design is not.** What replaces `page` as the provenance
-  unit for a note? Clue minting refuses any item without one **before a model is called**, which
-  presents as a silent zero-token failure (§35, §37).
-- **ToS and Privacy links are `href="#"`** (5 places across login and signup). Students tick consent
-  for documents that do not exist. **Needs real policy text from the user or XLRI — do not invent it.**
-- **Demand characteristics:** participants will study gamification while being gamified. For the brief.
-- Carried forward: the independent variable is still undecided
-  (`docs/meeting/2026-08-16_between-arm-contrast-brief.md`, finished and unsent); no change-password
-  route; pilot DB is us-east-2 (~200 ms for an Indian cohort inside a *timed* manipulation).
-
-## Test data in the pilot DB — READ BEFORE ANALYSING ANYTHING
-
-3 of 110 roster rows claimed, **none real**. `G25001` `aarav@gmail.com`; `G25002`
-`walkthrough.g25002@example.com` (full demographics); `G25003` `walkthrough.g25003@example.com`
-(**all four demographic fields null** — the regression case for the signup fix). All three drew
-`time-generous`; that is chance, not a bug (`randomInt` measured 0.4984 over 20 000 draws, two arms
-only). They **cannot be deleted** while their events exist.
-
-**No real student has signed up; the point of no return has NOT passed.**
+- **Slice 4b, the course selector, is still unbuilt** and still carries the deadline the last
+  checkpoint gave it: it must land before any student is on two rosters, not before the course
+  starts. Start from `resolveCurrentStudentCourseId` in `lib/auth/current-student.ts` and the five
+  serving routes. Nobody unblocks it; it is a design task.
+- **`app/api/word/question/route.ts:205-215` can double-score.** This is the hard exclusion of items
+  already answered in this `(session_id, round)`. An anonymised row drops out of it, the item is
+  re-served in the same round, and `events_answer_commit_uidx` does not catch it either because a
+  null `student_id` is a different key under `NULLS NOT DISTINCT` — so the second answer commits and
+  **scores again**. Needs a prior transient failure to trigger. Judged non-blocking by review; it is
+  the highest-value item left in this area.
+- **`lib/game/round-lever.ts:94-103` leaks dose.** One anonymised `question_answered` drops out of
+  the streak fold, so the rest of that round gets a *more generous* time window than earned. Fails
+  open, which is the wrong direction for a `time-tight` student. Bounded to one round.
+- **Crossword's `'no-enrollment'` path still anonymises**, re-introducing the same orphaning by a
+  different reason code. Near-unreachable in the pilot because `db/025` creates the enrollment in the
+  same statement as the student. A real inconsistency, not worth blocking on.
+- **The migrations' internals were never independently reviewed.** GPT-5.6 Sol explicitly did NOT
+  address: idempotency and re-run hazards, whether `db/031`'s backfill can mis-attribute an event,
+  whether the one-course guard closes the right window, `NOT VALID → VALIDATE` locking under
+  concurrent writes, whether the CHECK permits exactly the shapes the app produces, or second-FK cost
+  on an append-heavy log. It reproduced the files' own self-documented claims without testing them.
+  **Treat those as unreviewed, not cleared.**
+- Carried forward, unchanged: the independent variable is still undecided
+  (`docs/meeting/2026-08-16_between-arm-contrast-brief.md`, finished and unsent, now carrying four
+  questions); a two-course student draws two independent arms; ToS/Privacy links are `href="#"`;
+  no change-password route; pilot DB is us-east-2.
 
 ## Next 3 actions
 
-1. **Design and build slice 4: per-request course identity + `events.course_id`.** The deadline item.
-   Two halves: (a) an additive migration adding `course_id` to `events`, backfilled while exactly one
-   course exists — the same closing window `db/027` and `db/030` both cite; (b) a course selector so a
-   two-roster student can reach both courses, with the choice **validated server-side against their
-   enrollments**, never trusted raw. Start from `getCurrentStudentCourseId` in
-   `lib/auth/current-student.ts` and the five routes that call it.
-2. **Bind `item_id` in the two grading routes.** `app/api/answer/route.ts:35` and
-   `app/api/word/answer/route.ts:34` read `item_id` straight from the request body with no board token
-   and no course check, then grade it and log a `question_answered` event. Crossword, connections and
-   match are safe — they issue a signed board token at serve time and verify it at submit, so scoped
-   serving protects them transitively. Quiz and word have no token concept. Severity is moderate: item
-   ids are 32-hex content hashes, so this is not guessable — it becomes reachable once a student
-   legitimately holds ids from two courses.
-3. **Send the between-arm brief to Prof. Singh**
-   (`docs/meeting/2026-08-16_between-arm-contrast-brief.md`), now carrying four questions: the
-   independent variable, the DOB covariate, the two-arm-draw problem for dual-enrolled students, and
-   demand characteristics.
+1. **Apply `db/031` and `db/033`, deploy to Vercel, then apply `db/032`** — in that order, for the
+   reasons under "In progress". Run each migration's read-only preflight section first. `db/033`'s
+   preflight includes a duplicate check that must return zero rows or the unique index will not
+   create; it returned zero live this session.
+2. **Exercise it in a browser before believing it.** `spike-data/yield-check-all-routes.mjs` after
+   the deploy, then play a Connections board to completion and a crossword board — the two games
+   whose write paths changed most. Static checks are not sufficient here and this session proved it:
+   608 tests passed over provably dead code. Warm the route with a curl first; Playwright times out
+   on a cold Turbopack recompile.
+3. **Design and build slice 4b, the course selector** — per-request course identity validated
+   server-side against the student's enrollments, never trusted raw.
 
 ## Do not redo
 
 **From this session:**
 
-- **Do not key anything on `sources.subject`.** It is a lossy derivative of the join code. `db/027`,
-  `db/030` and `lib/auth/current-student.ts` all say so now. Use `course_id`.
-- **Do not deploy Vercel before `npx neonctl deploy`.**
-- **Do not add `course_id` back to `formConnectionsBoard`'s `ON CONFLICT … SET`.**
-- **Do not create a second instructor account.** The sole instructor `i_vCsfW_NCDgaZTr3W` /
-  `sumeet.ndri@gmail.com` is the user's own and owns course 8 and all 9 sources. A new one is
-  redirected out of `/instructor/courses/8` by the ownership guard and fails every check after login.
-- **Do not "fix" the missing `Rebuild games` button.** Its absence is correct — `canRebuild` is true
-  only for `games_failed | games_partial | games_stalled | not_attempted`.
-- **Do not chase a Neon `fetch failed` on a page that rendered before.** Retry first.
-- **Do not restore a bare `required` on signup's phone/dob/gender/education.**
-- **Do not trust a headless harness's "the button does nothing".** Headless Chrome swallows native
-  validation; a real user sees the browser's own bubble.
-- **Do not run `codex-review` with course recordings in the working tree** — `--uncommitted` scopes to
-  the whole tree and swept `docs/meeting/*.m4a` to an external endpoint. Move it out first.
-- **Do not assume a spec naming N routes is complete.** Three specs this session were incomplete: five
-  routes not three, the retirement queries as well as the insert, and `sources.course_id` already
-  existed when it was priced as needing a migration. Tell a builder to run its own exhaustive sweep.
-- **Do not re-verify the arm randomiser.** 0.4984 over 20 000 draws, two arms.
+- **Do not use `pg_advisory_xact_lock` inside a CTE to serialise anything.** Postgres prunes an
+  unreferenced non-data-modifying CTE at plan time, so it never executes. Proven on the pilot DB:
+  `pg_sleep(5)` inside such a CTE returned in **378 ms** versus 5741 ms bare, and `EXPLAIN VERBOSE`
+  showed no lock node in the plan. A same-statement advisory lock is the wrong instrument anyway —
+  under READ COMMITTED the statement snapshot predates execution, so a waiter can never see the
+  winner's just-committed row. The right instrument is a partial unique index plus
+  `ON CONFLICT DO NOTHING`, which is what `db/033` is. **608 tests and a clean `tsc` passed over this
+  while it was dead code.**
+- **Do not "fail closed" by dropping an event row when attribution fails.** It was tried and it
+  inverted the deliberate FK-retry design that exists to preserve the row. It also 503'd a student's
+  already-graded answer on a transient Neon blip. Preserve anonymously instead — with the
+  client-can-retry exception above.
+- **Do not add a recovery path without making the write idempotent first.** Adding a retry-recovery
+  block for `group_solved` created a *second* concurrent writer, turning a silent-omission bug into a
+  double-count bug: two `group_solved` rows gives `groupsSolved = 5`, which inflates accrual, loses
+  `perfect`, and makes `deriveTerminalReason` fall through to return `'abandoned'` on a fully solved
+  board.
+- **Do not name call sites in a spec and expect the list to be complete.** Twice more this session: a
+  spec naming 2 FK sites when there were 6, and one naming 3 as a "floor" that missed
+  `app/api/events/route.ts`. Both were caught only because the builder was told to run its own
+  exhaustive sweep. That instruction is mandatory for this codebase, and it applies to specs written
+  by the orchestrator too, not just inherited ones.
+- **Do not re-call `resolveCurrentStudentCourseId` as a retry.** It is wrapped in React's `cache()`,
+  so a second call inside the same request replays the cached failure. Query `course_enrollments`
+  independently if you need a genuine retry.
+- **Do not expect `sol-consult` to exist as an agent.** `CLAUDE.md` documents it but it is not
+  registered in the agent list. The working path is the `codex-review` agent with an explicit
+  instruction to escalate to `gpt-5.6-sol`; the model id is confirmable in the run's output header.
+- **Do not treat a clean codex/terra pass as evidence.** Terra reviewed this diff and returned "no
+  discrete correctness issues" in a single sentence. Sol, on the same diff, returned three findings,
+  one of which — the reset-tool breakage — nothing else had caught. Unsteered silence means
+  unreviewed, not cleared.
+- **Do not move the two tracked `.m4a` files to make a reviewer safe.** Moving a tracked file shows up
+  as a deletion in the diff being reviewed. Only the untracked one needed moving.
+- **Do not trust a subagent's "another process is concurrently editing these files".** One reported
+  this; it was reading the *previous* agent's completed work, already in the tree. Agents ran
+  strictly in sequence throughout.
 
-**Carried forward:**
+**Carried forward (still true):**
 
-- Do not re-run a whole-codebase "simplification" sweep — `lib/` is 51% comments.
+- Do not key anything on `sources.subject` — a lossy derivative of the join code. Use `course_id`.
+- Do not deploy Vercel before `npx neonctl deploy` when the Neon function changed.
+- Do not add `course_id` back to `formConnectionsBoard`'s `ON CONFLICT … SET`.
+- Do not create a second instructor account. Do not "fix" the missing `Rebuild games` button.
+- Do not chase a Neon `fetch failed` on a page that rendered before — retry first.
+- Do not restore a bare `required` on signup's phone/dob/gender/education.
+- Do not trust a headless harness's "the button does nothing".
+- Do not run `codex-review` with course recordings untracked in the working tree.
+- Do not re-run a whole-codebase simplification sweep — `lib/` is 51% comments.
 - Do not send four review agents at the whole codebase in parallel — all four died on a session limit.
-- Do not trust "0 tokens" as evidence a model failed — check the provenance precheck first.
 - Do not run `backfill-provenance.mjs --commit` without `--from-artifact`.
 - Do not expect a rebuild to recompose existing boards — rebuilds are INCREMENTAL since `c28d4e1`.
 - `crossword/submit` does NOT filter on `retired_at`, deliberately.
-- Do not claim "≤20% repeated" in the paper without qualification — the cap is pre-attrition.
 - Do not make the arm a client choice; do not read `lever`/`time_limit` from the request body.
 - Do not add a test framework. Do not write route-level execution tests.
 - Do not re-apply `db/026`–`db/030`; all applied and idempotent.
+- Do not re-verify the arm randomiser — 0.4984 over 20 000 draws, two arms.
 - **Do not `git add -A`** — course-material PDFs sit in the working tree.
 
 ## Deployment
@@ -190,7 +214,7 @@ only). They **cannot be deleted** while their events exist.
 npx neonctl deploy --project-id withered-lab-66603855 --env .env.local --update-existing
 ```
 
-`--env .env.local` is required. It **rewrites 7 variables** in `.env.local` — back it up, and confirm
-`DATABASE_URL` is still the **pooled** host (`…-pooler.c-4.us-east-2.aws.neon.tech`) afterwards;
-verified fine all five times. **Claude Code cannot run this** — the permission classifier blocks it.
-A human runs it, prefixed with `!` in Claude Code.
+`--env .env.local` is required; it **rewrites 7 variables** in `.env.local` — back it up and confirm
+`DATABASE_URL` is still the **pooled** host (`…-pooler.c-4.us-east-2.aws.neon.tech`) afterwards.
+**Claude Code cannot run this** — the permission classifier blocks it. A human runs it, prefixed with
+`!`. Not needed for the current package.

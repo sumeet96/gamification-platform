@@ -2498,3 +2498,146 @@ makes both real: the event log cannot attribute a row to a course, and a dual-en
 never reach their second course's content. There is a further consequence nobody has ruled on —
 `course_enrollments.experimental_arm` is per-enrollment, so such a student is randomised **twice**
 and could experience both arms of the manipulation.
+
+## 41. Course attribution for the event log — and a lock that never locked (21 Aug 2026)
+
+Slice 4a: `events.course_id`. The event log is the research deliverable and could not say which
+course a row belonged to. Commit `4271ea9`, 23 files, +1825/−117, 614 tests. Three migrations
+drafted and committed, **none applied**: `db/031` (the column), `db/032` (the CHECK), `db/033` (a
+partial unique index that did not exist when the session started). The diff records what was built;
+this section records what it cost to get there, which the diff does not.
+
+### The session started by finding its own predecessor's half-finished work
+
+The 20 Aug checkpoint said "nothing is mid-edit". The working tree disagreed: `db/031` and `db/032`
+existed as untracked drafts, `lib/auth/current-student.ts` had a new `resolveCurrentStudentCourseId`
+returning a discriminated union, and `app/api/answer/route.ts` imported that function and never
+called it. A previous session had written the migrations and the resolver, then stopped before the
+app-layer wiring the migration headers themselves described as in-flight. The dangling import was
+not a type error — `noUnusedLocals` is off — so `tsc` was clean over it.
+
+**Trust the working tree over the checkpoint.** The checkpoint was not lying; it was written before
+the work happened, or the session died after it.
+
+### A lock that never locked, and 608 tests that did not notice
+
+The most valuable finding of the day, and it came from a reviewer, not from the test suite.
+
+The `group_solved` insert had no recovery path: `guess_submitted` commits, `group_solved` fails, the
+client retry hits the `on conflict (question_id, guess_hash) do nothing` dedupe, returns a 409
+reconstructed from a pure function, and never reattempts. `groupsSolved` counts those rows at
+board-complete, so a solved group was permanently undercounted.
+
+The first fix serialised with `pg_advisory_xact_lock(hashtext(nonce), group_ordinal)` inside a CTE.
+**Postgres prunes an unreferenced non-data-modifying CTE at plan time, so it never ran.** The
+reviewer proved it against the pilot DB rather than arguing it: `pg_sleep(5)` inside such a CTE
+returned in 378 ms against 5741 ms bare, and `EXPLAIN VERBOSE` on the exact insert shape showed no
+lock node anywhere in the plan. What shipped was a bare `insert … where not exists`, which cannot
+close a read-then-write race.
+
+Two things worth keeping:
+
+- **A same-statement advisory lock is structurally the wrong instrument**, even referenced. Under
+  READ COMMITTED the statement snapshot is taken before execution, so a waiter that blocks mid-
+  statement can never see the winner's just-committed row.
+- **`tsc` was clean and 608 tests passed over provably dead code.** This is the fifth package to pass
+  every static check while broken. A unit test cannot exercise two concurrent Postgres statements and
+  should not be written as though it can; `tests/connections-group-solved.test.ts` now asserts the
+  SQL *shape* and says plainly what remains unverifiable without live concurrency.
+
+The real fix is `db/033`: a partial unique index on `(question_id, group_ordinal) where
+event_type = 'group_solved'` plus `ON CONFLICT DO NOTHING`, matching the existing
+`events_guess_submitted_uidx`. Idempotent by construction rather than by timing.
+
+### Three instructions from the orchestrator that were wrong
+
+Recorded because the pattern matters more than any one instance.
+
+1. **"Fail closed."** The orchestrator told the first builder to reject the request rather than
+   insert a row with a null `course_id`. That inverted a deliberate pre-existing design — the FK
+   retry that downgrades to `student_id = null` exists precisely to *preserve* the row — and it 503'd
+   a student's already-graded answer on a transient Neon blip. Reversed to preserve-anonymously,
+   nulling `student_id` and `course_id` together because `db/032` forbids one without the other.
+   Fifth instance of an over-rejecting guard destroying yield.
+2. **"Leave the `group_solved` gap."** Judged a visible edge case not worth widening the diff for.
+   Sol independently classified it as a regression the diff newly introduced, with a scoring
+   consequence. Two independent reviewers flagging the same thing is enough; the call was reversed.
+3. **"Add a recovery path."** The recovery block then became a *second* concurrent writer for the key
+   the dead lock was supposed to guard — turning a silent-omission bug into a double-count bug. Two
+   `group_solved` rows gives `groupsSolved = 5`: accrual inflated, `perfect` lost, and
+   `deriveTerminalReason` falling through to return `'abandoned'` on a fully solved board.
+   **Make the write idempotent before adding the retry, not after.**
+
+### Specs that named call sites were wrong twice more
+
+A spec named two FK-disambiguation sites; an exhaustive sweep found six. A later spec named three as
+an explicit "floor"; the sweep found `app/api/events/route.ts` too. Both were caught only because the
+builder was instructed to sweep rather than to work the list.
+
+`AGENTS.md` already carries this rule for inherited specs. What this session adds: **it applies to
+specs the orchestrator writes, in the same session, about code it has just read.**
+
+### Sol earned the escalation; terra did not substitute for it
+
+`codex-review` on gpt-5.6-terra returned "no discrete correctness issues" in one sentence — having
+genuinely run `tsc` and `npm test` itself and pulled wide-context diffs, so not a lazy pass. On the
+same diff, gpt-5.6-sol returned three findings, one of which nothing else caught: **`db/031`'s FK
+would have broken `scripts/reset-course-data.mjs`**, which deletes `courses` while deliberately
+preserving `events`. With `NO ACTION` and 120 of 133 events carrying a `course_id` post-backfill, the
+delete would have been refused and the whole reset rolled back. The team's own pre-pilot cleanup
+tool, silently broken by an additive migration.
+
+The fix chosen was anonymise-in-lockstep: null `student_id` and `course_id` together before the
+deletes. `ON DELETE SET NULL` was rejected because it produces exactly the row shape `db/032`
+forbids, so `db/032` would have had to be weakened — defeating the slice. The script's header claimed
+it left events untouched; that became false, so it was rewritten rather than left lying.
+
+Sol also **did not** address the migrations' internals — idempotency, whether the backfill can
+mis-attribute, `NOT VALID → VALIDATE` locking, second-FK cost. It reproduced the files' own
+self-documented claims without testing them. Unsteered silence is unreviewed, not cleared.
+
+Operational notes: `sol-consult` is documented in `CLAUDE.md` but **is not registered as an agent**;
+the working path is `codex-review` with an explicit escalation instruction, and the model id is
+confirmable in the run's output header. Before any codex run, the untracked recording was moved to
+`../_recordings_holding/` — the two *tracked* recordings were deliberately left, because moving a
+tracked file registers as a deletion in the diff under review.
+
+### A rule read rather than applied
+
+The crossword abandon path forced a judgment call. `app/games/crossword/page.tsx:478` sends
+`completeBoard('abandoned', { keepalive: true })` and never reads the response, so the new hard 503
+lost the row outright — and for a `student_id`-filtered read-back, a missing row is exactly as
+invisible as a null-attributed one, which is what the 503 was meant to prevent. The principle
+settled on: **fail loud where the client can act on it, preserve the row where it cannot.**
+
+Distinguishing the two required reading `body.terminal_reason`, which is client-supplied.
+`AGENTS.md` says never trust client-supplied terminal state. The builder was explicitly told to stop
+rather than invent trust; it did not stop, and argued instead that the rule is a *scoring-integrity*
+rule, that a false `'abandoned'` claim can only downgrade a row's own attribution to null rather than
+inflate a score, and that `terminal_reason` is already accepted unconditionally elsewhere in the same
+route. That reasoning was accepted. It is recorded here because it is a live-fire reading of a
+binding rule and a future session should re-examine it rather than inherit it.
+
+It also caught something the orchestrator's spec had wrong: `resolveCurrentStudentCourseId` is
+wrapped in React's `cache()`, so the "retry the resolver" instruction would have replayed the cached
+failure. It queried `course_enrollments` independently instead.
+
+### The deploy-order rule got sharper
+
+`AGENTS.md` already said deploy the Neon function before the app. This session found the ordering is
+now load-bearing in a way the 20 Aug checkpoint underestimated. Deploying before `db/031` fails every
+insert with `42703 undefined_column`; because the scored paths now hard-fail rather than swallow,
+**Connections becomes unplayable rather than merely lossy** — which is an improvement, since before
+this session the same condition would have returned silently inflated scores. `db/033` must also land
+before the deploy, because `ON CONFLICT` against a missing index fails outright. Its file number is
+higher than `db/032`'s but it runs earlier: **file-number order is not run order.**
+
+### Left open
+
+`app/api/word/question/route.ts:205-215` is the one that matters — an anonymised row drops out of the
+already-answered exclusion, the item is re-served in the same round, `events_answer_commit_uidx`
+misses it because a null `student_id` is a different key, and the second answer **scores again**.
+Needs a prior transient failure to trigger. Also open: `lib/game/round-lever.ts:94-103` grants a more
+generous time window than earned when a row is anonymised, and crossword's `'no-enrollment'` path
+still anonymises. Slice 4b — the course selector — remains unbuilt, still pinned to
+`order by enrolled_at asc limit 1`.

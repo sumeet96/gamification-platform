@@ -124,22 +124,24 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 - **When a design decision changes, delete the machinery it obsoleted** — except where `DECISIONS.md`
   says otherwise (the adaptive lever is parked deliberately, not dead).
 - **Exercise the artifact against real data before believing a package is done.** Static review and
-  unit tests are necessary and not sufficient. **Four** packages have passed every static check
+  unit tests are necessary and not sufficient. **Five** packages have passed every static check
   while broken: A1 locked a student out after 8 boards, A3 computed a value and never sent it, A5
-  passed eleven live API checks while unplayable, and signup's stray `required` attributes stopped
-  the form ever reaching the network. **API-level verification is structurally blind to UI failure —
-  open a browser**; `spike-data/browser-walkthrough.mjs` and `student-crossword-walkthrough.mjs`
+  passed eleven live API checks while unplayable, signup's stray `required` attributes stopped
+  the form ever reaching the network, and an advisory lock inside an unreferenced CTE was pruned
+  dead by Postgres while 608 tests passed over it. **API-level verification is structurally blind
+  to UI failure — open a browser**; `spike-data/browser-walkthrough.mjs` and `student-crossword-walkthrough.mjs`
   drive both flows (gitignored).
 - **An over-rejecting validator is not automatically the safe direction.** A guard that is too
   strict destroys yield as surely as a loose one lets bad data through. Check yield, not just
-  precision. Four instances so far.
+  precision. Five instances so far — the fifth dropped event rows rather than keeping them
+  anonymously.
 - **A rejection gate is meaningless until a capability control has passed on the same instrument.**
   Ship a trivially-solvable control alongside any new gate and run it first.
 
 ## Conventions
 
 - `npm test` runs `node --test tests/*.test.ts`. **No external test framework** — do not add vitest
-  or jest. 482 tests as of 16 Aug 2026. `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
+  or jest. 614 tests as of 21 Aug 2026. `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
 - Prefer small, verifiable increments. Match the existing style; do not reformat unrelated files.
 - Both adaptivity levers must never be active at once, enforced structurally: games consume
   `resolveLever()` from `lib/game/engine.ts` and never branch on `config.lever` themselves.
