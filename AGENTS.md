@@ -125,12 +125,13 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 - **When a design decision changes, delete the machinery it obsoleted** — except where `DECISIONS.md`
   says otherwise (the adaptive lever is parked deliberately, not dead).
 - **Exercise the artifact against real data before believing a package is done.** Static review and
-  unit tests are necessary and not sufficient. **Six** packages have passed every static check
+  unit tests are necessary and not sufficient. **Seven** packages have passed every static check
   while broken: A1 locked a student out after 8 boards, A3 computed a value and never sent it, A5
   passed eleven live API checks while unplayable, signup's stray `required` attributes stopped
   the form ever reaching the network, and an advisory lock inside an unreferenced CTE was pruned
-  dead by Postgres while 608 tests passed over it, and the dashboard reported three metrics wrong for
-  weeks because nobody opened it after playing a board game. **API-level verification is structurally
+  dead by Postgres while 608 tests passed over it, the dashboard reported three metrics wrong for weeks
+  because nobody opened it after playing a board game, and two round-token builds were clean and fully
+  exploitable (`HANDOFF.md` §43). **API-level verification is structurally
   blind to UI failure — open a browser**; `spike-data/browser-walkthrough.mjs` and `student-crossword-walkthrough.mjs`
   drive both flows (gitignored).
 - **An over-rejecting validator is not automatically the safe direction.** A guard that is too

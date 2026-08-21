@@ -2748,3 +2748,90 @@ evidence of status.**
   report, not the code. Read reports as claims.
 - **A subagent reported "another process is concurrently editing these files".** It was reading a
   previous agent's completed work. Agents ran strictly in sequence all session.
+
+## 43. Two designs that failed the same way, and why the second was worse (22 Aug 2026)
+
+Nothing in this section shipped. That is the point of writing it: two full build → review cycles were
+spent on one hole, both rejected, and the value left behind is the reason they failed rather than the
+code they produced. The working tree still holds attempt 2, uncommitted.
+
+### The hole
+
+The quiz/choose-word per-round dedupe keys on `(session_id, round, content_item_id)`. **Both**
+components were client-supplied: `session_id` minted in the browser
+(`lib/game/game-context.tsx`, `crypto.randomUUID()` in `sessionStorage`), `round` computed in the
+browser (`app/quiz/page.tsx`, `session.roundsPlayed + 1`) and accepted unvalidated. Rotate either and
+the same item is re-servable and re-scorable without limit.
+
+Crossword, connections and match were never affected — they dedupe on a signed board-token nonce. The
+20 Aug checkpoint had already recorded that "quiz and word have no token concept"; this is what that
+gap was worth.
+
+**Finding `round` was forgeable too came from asking.** The first scout brief asked explicitly whether
+`round` was also client-supplied, on the reasoning that fixing one component of a composite key while
+another stays forgeable is a fix that looks right and changes nothing. It was. Had that not been
+asked, attempt 1 would have shipped as a complete fix and closed nothing.
+
+### Attempt 1 — a signed round token
+
+Design: mint `{ sittingId, round, studentId, gameType, iat }` with the existing
+`signPayload`/`verifySignedPayload` from `lib/auth/session.ts`, matching the board-token pattern the
+other three games already use. Serve routes mint, answer routes read `session_id`/`round` from the
+verified token only.
+
+Rejected. Quiz's `GET /api/questions` advanced the round on **every** GET with no gate, so the farm
+still ran at a cost of one extra GET per iteration. Word gated on `answeredInRound >= roundLength`;
+quiz had no equivalent, behind a shared header comment implying both were handled. Also: a
+missing/expired token re-minted round 1 of the *existing* sitting, and the resulting duplicate-409 left
+the quiz UI with no forward move — feedback never resolved, the Next button never rendered, options
+stayed enabled, every re-click 409'd.
+
+### Attempt 2 — the server owns `(sittingId, round)`
+
+The rework brief tried to fix the shape rather than the six symptoms: the server mints both, decides
+when either changes, and hands them to the client only as labels. Added a fullness gate to quiz, a
+fresh server-minted sitting when no valid token is presented, per-game token slots, and
+`POST /api/round/advance`.
+
+Rejected again, and the review was blunt that it was worse:
+
+**The fresh-sitting fallback IS the exploit.** The fullness gate only ran inside `if (presented)`.
+Present no token at all and `decideQuizRoundToken` short-circuits to
+`{ sittingId: crypto.randomUUID(), round: 1 }` and signs it. Loop the serve with no token and answer
+the same item: every iteration carries an unseen `session_id`, so the `where not exists` guard and
+`events_answer_commit_uidx` both pass. The attack got **easier** — omit a field instead of rotating one.
+
+Two further defects of its own making: `POST /api/round/advance` was authenticated and otherwise
+unguarded, re-exposing as an endpoint exactly the condition the fullness gate had just closed; and
+lifecycle events (written via `/api/events` with the client's id) and `question_answered` (written with
+the server's `sittingId`, which the client never learns) could now **never** carry the same
+`session_id` — destroying the join between the persistence measure, which is the study's primary
+outcome, and the answers it describes.
+
+### The design conclusion
+
+**A server-minted identifier is worthless if the server mints an unlimited number on demand.** Both
+attempts assumed the token was the trust anchor and then defined a permissive behaviour for its
+absence. Freshness has to be bounded by something the student cannot rotate or withhold: derive the key
+from `student_id` — which comes from the session cookie and cannot be forged — plus a round the server
+computes from that student's own `events` history. A third variation of "trust a token the client may
+simply not send" should not be attempted.
+
+### The browser caught it independently, and the harness lied first
+
+`spike-data/quiz-round-token-walkthrough.mjs` (new, gitignored) observed two serves inside ONE round
+returning two different `sittingId`s, both round 1, with the client holding no token — the defect,
+spotted before the second review reported and confirmed by it.
+
+But the first harness run reported **four PASSes having exercised nothing**: `/quiz` is not directly
+reachable (it bounces to `/dashboard`; a round starts from a game tile → `/game-setup?mode=…` →
+"Start Round"), so no question was ever served, and the assertions were written to pass on empty data.
+That is the same failure the 20 Aug session recorded — "two of the four failures were wrong assertions
+in the harness". **A harness assertion must fail when it collected no data.**
+
+### The number that should stop a future session
+
+Both rejected builds had `npx tsc --noEmit` clean and the full suite green — 658 tests on attempt 1,
+680 on attempt 2 — over code that was fully exploitable both times. Combined with §42's dashboard
+metrics and §41's pruned advisory-lock CTE, that is seven packages in this project that have passed
+every static check while broken. The rule in `AGENTS.md` is not advice.
