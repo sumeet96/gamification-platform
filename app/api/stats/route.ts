@@ -1,6 +1,7 @@
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent } from '@/lib/auth/current-student'
 import { potentialForGame } from '@/lib/games/potential'
+import { playSummaryForGame } from '@/lib/games/play-summary'
 
 // GET /api/stats — lifetime totals for the signed-in student, read straight from the
 // events table. This is what makes the dashboard survive logout/login: session.ts state
@@ -53,6 +54,22 @@ export async function GET() {
           count(*) filter (where event_type = 'question_answered')::int as answered,
           count(*) filter (where event_type = 'question_answered' and is_correct)::int as correct,
           count(*) filter (where event_type = 'board_complete')::int as boards,
+          -- Connections and Crossword never write question_answered (see
+          -- app/api/connections/submit/route.ts and
+          -- app/api/crossword/submit/route.ts's headers) -- these four extra
+          -- aggregates are what lib/games/play-summary.ts's playSummaryForGame
+          -- needs to compute "played" and "% correct" from THEIR OWN event
+          -- vocabulary instead of reading a permanently-zero answered/correct.
+          -- guess_submitted/check_spent are genuine per-item play activity
+          -- (unlike board_token_issued, which is mere serving); groups_solved/
+          -- entries_* live only on board_complete rows (db/schema.sql, the
+          -- events table's Connections/Crossword columns).
+          count(*) filter (where event_type = 'guess_submitted')::int as guesses,
+          count(*) filter (where event_type = 'check_spent')::int as checks,
+          coalesce(sum(groups_solved) filter (where event_type = 'board_complete'), 0)::int as groups_solved_sum,
+          coalesce(sum(entries_correct) filter (where event_type = 'board_complete'), 0)::int as entries_correct_sum,
+          coalesce(sum(entries_wrong) filter (where event_type = 'board_complete'), 0)::int as entries_wrong_sum,
+          coalesce(sum(entries_not_attempted) filter (where event_type = 'board_complete'), 0)::int as entries_not_attempted_sum,
           -- Package A5 FIX 3 (adversarial review, 7 Aug 2026): Connections'
           -- accrual (perGroup x groupsSolved) lives on group_solved, not on
           -- question_answered or board_complete -- see app/api/connections/
@@ -68,7 +85,16 @@ export async function GET() {
             0
           )::int as net
         from base
-        where event_type in ('question_answered', 'board_complete', 'group_solved')
+        -- Widened to also admit guess_submitted/check_spent rows into this CTE
+        -- so the two new count() aggregates above have something to count.
+        -- Safe: every OTHER aggregate here (net, answered, correct, boards)
+        -- already scopes itself with its own filter (where event_type = ...)
+        -- clause, so admitting more event types into the FROM/WHERE cannot
+        -- change any of their values -- it only adds rows those filters were
+        -- already excluding anyway.
+        where event_type in (
+          'question_answered', 'board_complete', 'group_solved', 'guess_submitted', 'check_spent'
+        )
         group by coalesce(game_type, 'unknown')
       )
       select
@@ -106,7 +132,19 @@ export async function GET() {
       continues: number
       sessions: number
       last_played_at: string | null
-      by_game: Array<{ game_id: string; answered: number; correct: number; boards: number; net: number }>
+      by_game: Array<{
+        game_id: string
+        answered: number
+        correct: number
+        boards: number
+        guesses: number
+        checks: number
+        groups_solved_sum: number
+        entries_correct_sum: number
+        entries_wrong_sum: number
+        entries_not_attempted_sum: number
+        net: number
+      }>
     }>
 
     const row = rows[0] ?? {
@@ -120,7 +158,32 @@ export async function GET() {
       ...rest,
       potential,
       lastPlayedAt: last_played_at,
-      byGame: by_game.map((g) => ({ gameId: g.game_id, answered: g.answered, correct: g.correct, net: g.net })),
+      // played/pctCorrect come from lib/games/play-summary.ts's playSummaryForGame,
+      // not from answered/correct directly -- Connections and Crossword never write
+      // question_answered, so a naive `answered > 0` reads permanently unplayed for
+      // both even after real play (see that module's header for the full bug).
+      byGame: by_game.map((g) => {
+        const summary = playSummaryForGame(g.game_id, {
+          answered: g.answered,
+          correct: g.correct,
+          boards: g.boards,
+          guesses: g.guesses,
+          checks: g.checks,
+          groupsSolvedSum: g.groups_solved_sum,
+          entriesCorrectSum: g.entries_correct_sum,
+          entriesWrongSum: g.entries_wrong_sum,
+          entriesNotAttemptedSum: g.entries_not_attempted_sum,
+        })
+        return {
+          gameId: g.game_id,
+          answered: g.answered,
+          correct: g.correct,
+          boards: g.boards,
+          net: g.net,
+          played: summary.played,
+          pctCorrect: summary.pctCorrect,
+        }
+      }),
     })
   } catch (err) {
     console.error('stats: lifetime aggregate query failed', err)

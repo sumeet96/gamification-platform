@@ -1,0 +1,106 @@
+// Bug fix: app/api/stats/route.ts used to derive every game's "played"/"% correct"
+// signal from question_answered/is_correct alone, which Connections and Crossword never
+// write (see app/api/connections/submit/route.ts and app/api/crossword/submit/route.ts).
+// playSummaryForGame (lib/games/play-summary.ts) is the pure function that replaced that
+// -- this test exercises the real exported function directly, per stats-potential.test.ts's
+// own precedent for why a hand-copied mirror of the logic would be worthless.
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { playSummaryForGame, type GameActivityCounts } from '../lib/games/play-summary.ts'
+
+const ZERO: GameActivityCounts = {
+  answered: 0,
+  correct: 0,
+  boards: 0,
+  guesses: 0,
+  checks: 0,
+  groupsSolvedSum: 0,
+  entriesCorrectSum: 0,
+  entriesWrongSum: 0,
+  entriesNotAttemptedSum: 0,
+}
+
+test('quiz-normal/quiz-rapid/choose-word/match: unplayed with zero question_answered rows', () => {
+  for (const gameId of ['quiz-normal', 'quiz-rapid', 'choose-word', 'match']) {
+    const summary = playSummaryForGame(gameId, ZERO)
+    assert.equal(summary.played, false)
+    assert.equal(summary.pctCorrect, null)
+  }
+})
+
+test('quiz-normal: played and % correct come from answered/correct', () => {
+  const summary = playSummaryForGame('quiz-normal', { ...ZERO, answered: 20, correct: 15 })
+  assert.equal(summary.played, true)
+  assert.equal(summary.pctCorrect, 75)
+})
+
+test('match: a board issued but never submitted (board_token_issued only) reads unplayed', () => {
+  // board_token_issued never reaches this function at all (it isn't one of the counted
+  // fields) -- this pins that issuance alone, with every real counter at 0, is unplayed.
+  const summary = playSummaryForGame('match', ZERO)
+  assert.equal(summary.played, false)
+  assert.equal(summary.pctCorrect, null)
+})
+
+test('connections: unplayed with zero guesses and zero completed boards', () => {
+  const summary = playSummaryForGame('connections', ZERO)
+  assert.equal(summary.played, false)
+  assert.equal(summary.pctCorrect, null)
+})
+
+test('connections: guesses without a completed board count as played, but % correct is null (denominator 0)', () => {
+  const summary = playSummaryForGame('connections', { ...ZERO, guesses: 17 })
+  assert.equal(summary.played, true)
+  assert.equal(summary.pctCorrect, null)
+})
+
+test('connections: % correct is sum(groups_solved) / (4 * boards)', () => {
+  // Mirrors the bug report's live numbers: board_complete n=7, group_solved n=16.
+  const summary = playSummaryForGame('connections', { ...ZERO, guesses: 17, boards: 7, groupsSolvedSum: 16 })
+  assert.equal(summary.played, true)
+  assert.equal(summary.pctCorrect, Math.round((16 / (4 * 7)) * 100))
+})
+
+test('connections: an instant-abandon board_complete with zero guesses still counts as played', () => {
+  const summary = playSummaryForGame('connections', { ...ZERO, boards: 1, groupsSolvedSum: 0 })
+  assert.equal(summary.played, true)
+  assert.equal(summary.pctCorrect, 0)
+})
+
+test('crossword: unplayed with zero checks and zero completed boards', () => {
+  const summary = playSummaryForGame('crossword', ZERO)
+  assert.equal(summary.played, false)
+  assert.equal(summary.pctCorrect, null)
+})
+
+test('crossword: a check spent without a completed board counts as played, but % correct is null', () => {
+  const summary = playSummaryForGame('crossword', { ...ZERO, checks: 1 })
+  assert.equal(summary.played, true)
+  assert.equal(summary.pctCorrect, null)
+})
+
+test('crossword: % correct is sum(entries_correct) / sum(entries_correct + entries_wrong + entries_not_attempted)', () => {
+  const summary = playSummaryForGame('crossword', {
+    ...ZERO,
+    checks: 1,
+    boards: 2,
+    entriesCorrectSum: 30,
+    entriesWrongSum: 6,
+    entriesNotAttemptedSum: 8,
+  })
+  assert.equal(summary.played, true)
+  assert.equal(summary.pctCorrect, Math.round((30 / (30 + 6 + 8)) * 100))
+})
+
+test('crossword: a fully-not-attempted completed board does not divide by zero', () => {
+  const summary = playSummaryForGame('crossword', { ...ZERO, boards: 1, entriesNotAttemptedSum: 22 })
+  assert.equal(summary.played, true)
+  assert.equal(summary.pctCorrect, 0)
+})
+
+test("unknown (legacy pre-game_type) bucket uses the question_answered vocabulary", () => {
+  const summary = playSummaryForGame('unknown', { ...ZERO, answered: 4, correct: 2 })
+  assert.equal(summary.played, true)
+  assert.equal(summary.pctCorrect, 50)
+})

@@ -27,7 +27,15 @@ interface StatsOk {
   continues: number
   sessions: number
   lastPlayedAt: string | null
-  byGame: Array<{ gameId: string; answered: number; correct: number; net: number }>
+  byGame: Array<{
+    gameId: string
+    answered: number
+    correct: number
+    boards: number
+    net: number
+    played: boolean
+    pctCorrect: number | null
+  }>
 }
 interface ApiErr {
   ok: false
@@ -88,6 +96,30 @@ function pointsBlurb(entry: GameEntry): string {
       throw new Error(`pointsBlurb: unhandled points kind ${JSON.stringify(exhaustive)}`)
     }
   }
+}
+
+// BUG FIX: this used to be an inline `played.answered > 0` check at the tile-render
+// call site below, which is only true for the four games that write question_answered
+// (quiz-normal, quiz-rapid, choose-word, match) -- Connections and Crossword write
+// guess_submitted/group_solved/board_complete and check_spent/board_complete instead
+// (see app/api/connections/submit/route.ts and app/api/crossword/submit/route.ts), so
+// both permanently read "Not played yet" no matter how much a student actually played.
+// `played`/`pctCorrect` on each byGame row now come from the server
+// (lib/games/play-summary.ts's playSummaryForGame, via app/api/stats/route.ts), computed
+// from each game's own event vocabulary -- this function only decides how to word it.
+function gameActivityBlurb(gameId: string, g: StatsOk['byGame'][number] | undefined): string {
+  if (!g || !g.played) return 'Not played yet'
+  if (gameId === 'connections' || gameId === 'crossword') {
+    // No "items answered" concept for these two -- boards completed is the
+    // analogous count. `pctCorrect` is null (never shown as "0%") until at
+    // least one board_complete row exists, even if the student has already
+    // made guesses/checks (played === true) on the current board.
+    if (g.boards === 0) return 'In progress'
+    const noun = gameId === 'connections' ? 'board' : 'grid'
+    const boardsLabel = `${g.boards} ${noun}${g.boards === 1 ? '' : 's'} completed`
+    return g.pctCorrect !== null ? `${boardsLabel} · ${g.pctCorrect}% correct` : boardsLabel
+  }
+  return g.pctCorrect !== null ? `${g.answered} answered · ${g.pctCorrect}% correct` : `${g.answered} answered`
 }
 
 function formatLastPlayed(iso: string | null): string {
@@ -250,11 +282,7 @@ export default async function DashboardPage() {
               // every student over one missing route entry.
               const playable = entry.enabled && Boolean(href)
               const played = byGameMap.get(entry.id)
-              const blurb = playable
-                ? played && played.answered > 0
-                  ? `${played.answered} answered · ${Math.round((played.correct / played.answered) * 100)}% correct`
-                  : 'Not played yet'
-                : pointsBlurb(entry)
+              const blurb = playable ? gameActivityBlurb(entry.id, played) : pointsBlurb(entry)
               return (
                 <GameTile
                   key={entry.id}
