@@ -15,8 +15,21 @@ import { NeonDbError } from '@neondatabase/serverless'
 import { insertAnswerAtomic, findCommittedAnswer } from '../lib/game/answer-commit.ts'
 
 function fkViolation(): NeonDbError {
-  const err = new NeonDbError('insert or update on table "events" violates foreign key constraint')
+  const err = new NeonDbError('insert or update on table "events" violates foreign key constraint "events_student_id_fkey"')
   err.code = '23503'
+  err.constraint = 'events_student_id_fkey'
+  return err
+}
+
+// events now carries a SECOND foreign key (course_id -> courses(id),
+// db/031-in-flight) alongside student_id -> students(id) -- a courses FK
+// violation must NOT be mistaken for a student_id violation and trigger the
+// null-student retry (see insertAnswerAtomic's disambiguation-by-constraint-
+// name comment in the source file).
+function coursesFkViolation(): NeonDbError {
+  const err = new NeonDbError('insert or update on table "events" violates foreign key constraint "events_course_id_fkey"')
+  err.code = '23503'
+  err.constraint = 'events_course_id_fkey'
   return err
 }
 
@@ -99,6 +112,18 @@ test('insertAnswerAtomic: a plain (non-NeonDbError) throw is also "error", not r
   const result = await insertAnswerAtomic(insert, 's_1', 'test')
   assert.deepEqual(result, { outcome: 'error', studentIdUsed: 's_1' })
   assert.equal(call, 1, 'must not retry on a non-FK error')
+})
+
+test('insertAnswerAtomic: a courses FK violation (23503, different constraint) is "error" with the ORIGINAL student id, never the null-student retry', async () => {
+  let call = 0
+  const insert = async (studentId: string | null) => {
+    call += 1
+    assert.equal(studentId, 's_1', 'must not have been retried with a null student id')
+    throw coursesFkViolation()
+  }
+  const result = await insertAnswerAtomic(insert, 's_1', 'test')
+  assert.deepEqual(result, { outcome: 'error', studentIdUsed: 's_1' })
+  assert.equal(call, 1, 'a courses FK violation must not trigger the student_id retry')
 })
 
 // ---- findCommittedAnswer ----------------------------------------------------

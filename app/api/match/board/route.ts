@@ -222,11 +222,14 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'failed to issue board' }, { status: 500 })
   }
   try {
+    // courseId is guaranteed non-null here -- the course-scoping check above
+    // already returns 409 when it can't be resolved, before this point is
+    // ever reached. events.course_id (db/031-in-flight).
     await sql`
       insert into events
-        (session_id, student_id, event_type, game_type, question_id)
+        (session_id, student_id, course_id, event_type, game_type, question_id)
       values
-        (${sessionId}, ${student.id}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE}, 'match', ${nonce})
+        (${sessionId}, ${student.id}, ${courseId}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE}, 'match', ${nonce})
     `
   } catch (err) {
     console.error('match/board: failed to record issued-token marker', err)

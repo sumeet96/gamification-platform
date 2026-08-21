@@ -269,17 +269,20 @@ export async function GET(req: Request) {
   // entry positions are fixed by authoring, not served in a randomised
   // order, so there is nothing to reproduce from a seed.
   try {
+    // courseId is guaranteed non-null here -- the course-scoping check above
+    // already returns 409 when it can't be resolved, before this point is
+    // ever reached. events.course_id (db/031-in-flight).
     await sql`
       insert into events
-        (session_id, student_id, event_type, game_type, question_id, time_limit)
+        (session_id, student_id, course_id, event_type, game_type, question_id, time_limit)
       values
-        (${sessionId}, ${student.id}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE}, 'crossword', ${nonce}, ${timeLimitSeconds})
+        (${sessionId}, ${student.id}, ${courseId}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE}, 'crossword', ${nonce}, ${timeLimitSeconds})
     `
     await sql`
       insert into events
-        (session_id, student_id, event_type, game_type, question_id, board_id, adapt_granularity)
+        (session_id, student_id, course_id, event_type, game_type, question_id, board_id, adapt_granularity)
       values
-        (${sessionId}, ${student.id}, 'board_served', 'crossword', ${nonce}, ${selection.boardId}, 'board')
+        (${sessionId}, ${student.id}, ${courseId}, 'board_served', 'crossword', ${nonce}, ${selection.boardId}, 'board')
     `
   } catch (err) {
     console.error('crossword/board: failed to record issued-token/board_served marker', err)

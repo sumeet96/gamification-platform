@@ -16,9 +16,20 @@
 // that order because every FK is NO ACTION and will otherwise refuse.
 //
 // Leaves alone, on purpose:
-//   - students and events. Asked for explicitly: the existing test student and
-//     the event history are the only record of prior end-to-end runs. Note the
-//     enrollment rows DO go, so surviving students are left unenrolled.
+//   - students and event ROWS. Asked for explicitly: the existing test student
+//     and the event history are the only record of prior end-to-end runs. Note
+//     the enrollment rows DO go, so surviving students are left unenrolled.
+//
+//     CAVEAT since db/031 (21 Aug 2026): events are no longer left untouched.
+//     events.course_id FKs to courses with NO ACTION, so `delete from courses`
+//     is refused while any event still points at a course. Before the deletes,
+//     this script therefore ANONYMISES those rows -- student_id and course_id
+//     are nulled together, in lockstep. Both, never one: db/032's CHECK is
+//     `student_id is null or course_id is not null`, so nulling course_id alone
+//     on a student-attributed row is precisely the shape it forbids. No event
+//     row is deleted and the count is unchanged; what is lost is the link from
+//     a surviving student to their prior events. That was chosen deliberately
+//     over deleting the rows.
 //   - sources. There is no retirement mechanism for them (status is only
 //     pending/processing/ready/failed) and retained content_items FK into
 //     them, so they cannot be deleted without breaking the retire decision.
@@ -59,11 +70,19 @@ try {
         set retired_at = now(), retired_reason = 'pre-pilot-reset'
       where retired_at is null`
   )
+  // db/031: nulls student_id and course_id TOGETHER. Never one without the
+  // other -- db/032's CHECK forbids student_id NOT NULL + course_id NULL.
+  const anon = await client.query(
+    `update events
+        set student_id = null, course_id = null
+      where course_id is not null`
+  )
   const enr = await client.query('delete from course_enrollments')
   const crs = await client.query('delete from courses')
   const ins = await client.query('delete from instructors')
 
   console.log('content_items retired :', retired.rowCount)
+  console.log('events anonymised     :', anon.rowCount)
   console.log('enrollments deleted   :', enr.rowCount)
   console.log('courses deleted       :', crs.rowCount)
   console.log('instructors deleted   :', ins.rowCount)
@@ -73,6 +92,19 @@ try {
 
   if (after.events !== before.events || after.students !== before.students) {
     throw new Error('guard: events or students changed; this script must never touch them')
+  }
+  const stragglers = (
+    await client.query(
+      `select count(*)::int as n from events
+        where course_id is not null
+           or (student_id is not null and course_id is null)`
+    )
+  ).rows[0].n
+  if (stragglers !== 0) {
+    throw new Error(
+      `guard: ${stragglers} event row(s) still reference a course, or hold the ` +
+        'db/032-forbidden shape student_id NOT NULL + course_id NULL'
+    )
   }
   if (after.sources !== before.sources) {
     throw new Error('guard: sources changed; this script must never touch them')

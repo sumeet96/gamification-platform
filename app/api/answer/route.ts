@@ -2,7 +2,7 @@ import { getSql } from '@/lib/db/client'
 import { getGame } from '@/lib/games/registry'
 import { findSeedAnswer } from '@/lib/game/questions.server'
 import { attributeStudent, insertAnswerAtomic, findCommittedAnswer } from '@/lib/game/answer-commit'
-import { getCurrentStudentArm } from '@/lib/auth/current-student'
+import { getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
 
@@ -71,10 +71,59 @@ export async function POST(req: Request) {
   // see that file's header. Same log line, same downgrade-to-null rule as
   // before this refactor.
   const clientStudentId = typeof body.client_student_id === 'string' ? body.client_student_id : null
-  const { student, studentIdForInsert } = await attributeStudent(clientStudentId, 'answer', {
+  const attribution = await attributeStudent(clientStudentId, 'answer', {
     session_id: sessionId,
     item_id: itemId,
   })
+  const student = attribution.student
+  let studentIdForInsert = attribution.studentIdForInsert
+
+  // events.course_id: resolved server-side, never from the client -- same
+  // rule as student_id, see attributeStudent's own header. Only attempted
+  // when sql is configured (a null sql means the seed-fallback path below,
+  // which never inserts anything -- resolving a course here would be a
+  // wasted Neon round-trip at best, and could spuriously break the "always
+  // playable with no DATABASE_URL" contract at worst) and when this row will
+  // actually carry a non-null student_id (studentIdForInsert survives
+  // attributeStudent's mismatch guard).
+  //
+  // REVERSED (adversarial review of the course_id wiring, 21 Aug 2026): this
+  // used to fail closed (403/503) on 'no-enrollment'/'error', which inverted
+  // the FK-retry's own purpose -- preserving an event when attribution fails,
+  // never rejecting it. 'error' (a transient Neon fetch) and 'no-enrollment'
+  // now downgrade this commit to student_id = null, course_id = null instead
+  // of refusing the request -- exactly the shape db/032's CHECK constraint
+  // (`student_id is null or course_id is not null`) exists to allow. A
+  // student must never have an already-graded answer rejected mid-quiz
+  // because of a transient enrollment SELECT; a countable anonymous row beats
+  // a gap in the research dataset. 'no-session' is unchanged: genuine auth,
+  // not an attribution failure, and stays a hard 401 (not expected to be
+  // reachable here anyway, since studentIdForInsert non-null already implies
+  // getCurrentStudent() succeeded, the same cached call resolveCurrentStudentCourseId uses).
+  let courseId: string | null = null
+  if (sql && studentIdForInsert) {
+    const courseResult = await resolveCurrentStudentCourseId()
+    if (!courseResult.ok) {
+      if (courseResult.reason === 'no-session') {
+        console.error('answer: could not resolve a course for this student, refusing to score an unattributable event', {
+          student_id: studentIdForInsert,
+          reason: courseResult.reason,
+          session_id: sessionId,
+          item_id: itemId,
+        })
+        return Response.json({ ok: false, error: 'cannot attribute event to a course', reason: courseResult.reason }, { status: 401 })
+      }
+      console.warn('answer: could not resolve a course for this student, preserving the event anonymously', {
+        student_id: studentIdForInsert,
+        reason: courseResult.reason,
+        session_id: sessionId,
+        item_id: itemId,
+      })
+      studentIdForInsert = null
+    } else {
+      courseId = courseResult.courseId
+    }
+  }
 
   // HIGH 1 fix (14 Aug 2026, second independent adversarial review of the
   // experimental-arm package): `lever`/`time_limit` written below are now
@@ -164,11 +213,11 @@ export async function POST(req: Request) {
     const insertAnswerEvent = (studentId: string | null) =>
       sql`
         insert into events
-          (session_id, student_id, event_type, game_type, mode, lever, round, question_id,
+          (session_id, student_id, course_id, event_type, game_type, mode, lever, round, question_id,
            content_item_id, selected_option, difficulty_level, time_limit, time_taken_ms,
            is_correct, points_delta, negative_applied, net_after)
         values
-          (${sessionId}, ${studentId}, 'question_answered', ${gameId},
+          (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'question_answered', ${gameId},
            ${typeof body.mode === 'string' ? body.mode : null},
            ${serverLever},
            ${round},
@@ -222,12 +271,21 @@ export async function POST(req: Request) {
       }
       return Response.json({ ok: false, error: 'already answered', duplicate: true }, { status: 409 })
     }
-    // commit.outcome is 'inserted' or 'error' -- FIX 4's original contract:
-    // scoring is still returned to the student even if the log write failed.
-    // A lost log row (the DSR dataset's granularity) is worth less than
-    // silently failing a student's already-decided answer. 'error' must
-    // never be treated the same as 'conflict' -- an insert failure is not
-    // evidence of a duplicate.
+    // REVERSED (adversarial review of the course_id wiring, 21 Aug 2026):
+    // FIX 4's original contract silently returned a score even when
+    // commit.outcome === 'error', reasoning that a lost log row was worth
+    // less than failing a student's already-decided answer. That trade-off
+    // stops being safe now that a pre-migration deploy (events.course_id not
+    // yet applied to live Neon) makes EVERY insert fail with the same
+    // non-retryable 42703 undefined_column -- silently discarding the ENTIRE
+    // research dataset while every student keeps seeing ok:true. Scoring
+    // correctness (making that condition loud) now outranks best-effort
+    // logging: 'error' is a hard failure, never folded into a success
+    // response. 'error' must still never be treated the same as 'conflict' --
+    // an insert failure is not evidence of a duplicate.
+    if (commit.outcome === 'error') {
+      return Response.json({ ok: false, error: 'failed to record answer' }, { status: 500 })
+    }
   }
 
   return Response.json({ ok: true, correct, correctIndex: answerIndex, pointsDelta, netAfter })

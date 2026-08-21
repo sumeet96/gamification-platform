@@ -1,6 +1,6 @@
-import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent } from '@/lib/auth/current-student'
+import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
+import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { CLIENT_EMITTABLE_EVENT_TYPES } from '@/lib/log/logEvent'
 
 type Sql = NonNullable<ReturnType<typeof getSql>>
@@ -18,14 +18,21 @@ type Sql = NonNullable<ReturnType<typeof getSql>>
 // backstop cannot diverge the way two independently-maintained lists could.
 const ALLOWED_EVENT_TYPES = new Set<string>(CLIENT_EMITTABLE_EVENT_TYPES)
 
-function insertEvent(sql: Sql, e: Record<string, unknown>, studentId: string | null) {
+// courseId is passed in separately, never read off `e` -- see the header
+// comment on POST below for why: a client-supplied course would be exactly
+// the kind of forgeable attribution AGENTS.md forbids for student_id, and
+// the same rule applies here. `courseId` MUST be null whenever `studentId` is
+// null (events.course_id, db/031-in-flight): a null-student row keeps a null
+// course regardless of what course this request's cookie resolved to before
+// the FK retry below nulled the student out.
+function insertEvent(sql: Sql, e: Record<string, unknown>, studentId: string | null, courseId: string | null) {
   return sql`
     insert into events
-      (session_id, student_id, event_type, game_type, mode, lever, round, question_id,
+      (session_id, student_id, course_id, event_type, game_type, mode, lever, round, question_id,
        board_id, difficulty_level, time_limit, time_taken_ms, is_correct, points_delta,
        negative_applied, net_after)
     values
-      (${e.session_id}, ${studentId}, ${e.event_type}, ${e.game_type ?? null}, ${e.mode ?? null},
+      (${e.session_id}, ${studentId}, ${studentId === null ? null : courseId}, ${e.event_type}, ${e.game_type ?? null}, ${e.mode ?? null},
        ${e.lever ?? null}, ${e.round ?? null}, ${e.question_id ?? null}, ${e.board_id ?? null},
        ${e.difficulty_level ?? null}, ${e.time_limit ?? null}, ${e.time_taken_ms ?? null},
        ${e.is_correct ?? null}, ${e.points_delta ?? null}, ${e.negative_applied ?? null},
@@ -114,21 +121,75 @@ export async function POST(req: Request) {
     studentId = null
   }
 
+  // events.course_id: resolved server-side, never from the request body --
+  // same rule as student_id. Only attempted when this row is actually going
+  // to carry a non-null student_id (a session resolved to a student, and the
+  // mismatch guard above didn't null it back out) -- a student_id-null row
+  // keeps course_id null by design (rule 4, db/032's CHECK), so resolving a
+  // course for it would be wasted work at best and a constraint-violating
+  // shape at worst if resolution somehow disagreed.
+  //
+  // REVERSED (adversarial review of the course_id wiring, 21 Aug 2026): this
+  // used to fail closed with a 403/503, which destroys the very row the
+  // FK-retry a few lines down exists to save -- logEvent (lib/log/logEvent.ts)
+  // is fire-and-forget, so the client never even sees that rejection, it just
+  // silently loses the event. 'error' (a transient Neon fetch) and
+  // 'no-enrollment' now downgrade this write to student_id = null,
+  // course_id = null instead of refusing it -- exactly the shape db/032's
+  // CHECK (`student_id is null or course_id is not null`) exists to allow. A
+  // countable anonymous row beats a gap in the research dataset. 'no-session'
+  // is unchanged: genuine auth, not an attribution failure, and stays a hard
+  // 401 (not expected to be reachable here anyway -- studentId being non-null
+  // already implies getCurrentStudent() succeeded, and
+  // resolveCurrentStudentCourseId shares that same cached call).
+  let courseId: string | null = null
+  if (studentId) {
+    const courseResult = await resolveCurrentStudentCourseId()
+    if (!courseResult.ok) {
+      if (courseResult.reason === 'no-session') {
+        console.error('events: could not resolve a course for this student, refusing to log an unattributable event', {
+          student_id: studentId,
+          reason: courseResult.reason,
+          event_type: e.event_type,
+        })
+        return Response.json({ ok: false, error: 'cannot attribute event to a course', reason: courseResult.reason }, { status: 401 })
+      }
+      console.warn('events: could not resolve a course for this student, preserving the event anonymously', {
+        student_id: studentId,
+        reason: courseResult.reason,
+        event_type: e.event_type,
+      })
+      studentId = null
+    } else {
+      courseId = courseResult.courseId
+    }
+  }
+
   try {
-    await insertEvent(sql, e, studentId)
+    await insertEvent(sql, e, studentId, courseId)
     return Response.json({ ok: true, stored: true })
   } catch (err) {
     // The cookie is stateless — if the students row it points at is gone (branch
     // reset, re-seed, manual cleanup) the FK on student_id rejects the insert.
     // Retry once with a null student_id so the event is still captured; losing
-    // attribution on a row is recoverable, losing the row is not.
-    if (err instanceof NeonDbError && err.code === '23503') {
+    // attribution on a row is recoverable, losing the row is not. courseId is
+    // NOT carried into the retry -- insertEvent's own studentId===null guard
+    // nulls it regardless, but passed through here for clarity.
+    //
+    // events now carries a SECOND foreign key (course_id -> courses(id),
+    // db/031-in-flight) alongside the pre-existing student_id -> students(id)
+    // one, so a bare `err.code === '23503'` is no longer unambiguously a
+    // student_id violation -- isEventsStudentFkViolation (lib/db/fk-violation.ts)
+    // disambiguates by the violated constraint's own name so a courses FK
+    // violation can never trigger this retry and misfile a real student's
+    // event as anonymous.
+    if (isEventsStudentFkViolation(err)) {
       console.error('events: student_id fk violation, retrying with null student_id', {
         student_id: student?.id,
         message: err.message,
       })
       try {
-        await insertEvent(sql, e, null)
+        await insertEvent(sql, e, null, null)
         return Response.json({ ok: true, stored: true })
       } catch (retryErr) {
         console.error('events: retry insert with null student_id also failed', retryErr)

@@ -1,6 +1,7 @@
 import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, getCurrentStudentArm } from '@/lib/auth/current-student'
+import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
+import { getCurrentStudent, getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever } from '@/lib/game/experimental-arm'
 import {
   readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS,
@@ -305,7 +306,14 @@ async function insertBestEffort(
     await insert(studentId)
     return true
   } catch (err) {
-    if (err instanceof NeonDbError && err.code === '23503') {
+    // events now carries a SECOND foreign key (course_id -> courses(id),
+    // db/031-in-flight) alongside the pre-existing student_id -> students(id)
+    // one, so a bare `err.code === '23503'` is no longer unambiguously a
+    // student_id violation -- isEventsStudentFkViolation (lib/db/fk-violation.ts)
+    // disambiguates by the violated constraint's own name so a courses FK
+    // violation can never trigger this retry and misfile a real student's
+    // row as anonymous.
+    if (isEventsStudentFkViolation(err)) {
       console.error(`crossword/submit: student_id fk violation on ${label}, retrying with null student_id`, {
         student_id: studentId,
         message: err.message,
@@ -507,10 +515,142 @@ export async function POST(req: Request) {
     })
     return Response.json({ ok: false, error: 'client/session student mismatch' }, { status: 400 })
   }
-  const { studentIdForInsert } = await attributeStudent(clientStudentId, 'crossword/submit', {
+  const attribution = await attributeStudent(clientStudentId, 'crossword/submit', {
     session_id: sessionId,
     board_id: tokenPayload.boardId,
   })
+  let studentIdForInsert = attribution.studentIdForInsert
+
+  // events.course_id: mostly the same resolution + preserve-anonymously
+  // posture as app/api/answer/route.ts -- see that file's identical comment
+  // for the full reasoning -- shared by both the 'check' and 'complete'
+  // operations below. 'no-enrollment' still downgrades to null (course_id
+  // null too) rather than rejecting the request, matching every other route;
+  // 'no-session' is unchanged (hard 401, genuine auth).
+  //
+  // 'error' DIVERGES from answer/route.ts on purpose (HIGH finding, GPT-5.6
+  // Sol review, 21 Aug 2026): anonymizing on a transient course-resolution
+  // failure is fine for question_answered (nothing reads it back keyed on
+  // student_id across a course boundary), but crossword's OWN board_complete
+  // rows are read back filtered on student_id by
+  // resolveCrosswordTimeWindowSeconds (lib/games/crossword-lever.ts) to
+  // reconstruct this student's rolling time-dose history, and check_spent /
+  // board_served rows are read back the same way by
+  // lib/games/crossword-serve-anchor.ts to gate the check budget and
+  // forced-wrong grading for THIS anchored cycle. A null-attributed row is
+  // permanently invisible to both lookups -- for crossword that corrupts the
+  // experimental time-dose record and the check-budget gate, not merely an
+  // unattributable log row. So 'error' here fails loud (503, retryable)
+  // instead of anonymizing: preserving the student_id linkage outranks
+  // preserving a row for this game specifically. Other games sharing this
+  // same student_id-keyed read-back shape (round-lever.ts's loadRoundHistory,
+  // used by quiz/word/match's 'time' lever; match/board.ts's and
+  // word/question/route.ts's least-recently-served lookups) were NOT changed
+  // here -- flagged in the build report, out of scope for this fix.
+  //
+  // ABANDON-PATH CARVE-OUT (21 Aug 2026, targeted fix to a MED finding on the
+  // 503 above): the 503 is correct for an INTERACTIVE completion --
+  // completeBoard('solved') (app/games/crossword/page.tsx) awaits the
+  // response and retryComplete() lets the student re-fire the exact same
+  // request. It is wrong for the ABANDON path: exitMidRound() fires
+  // completeBoard('abandoned', { keepalive: true }) and returns WITHOUT ever
+  // reading the response -- the page is unloading, there is no retry. A 503
+  // there means no `board_complete` row is EVER written, and for a
+  // student_id-filtered read-back a missing row is exactly as invisible as a
+  // null-attributed one -- so the 503 buys nothing on this path while costing
+  // the row outright.
+  //
+  // `isAbandonComplete` is the only signal available to tell the two apart:
+  // there is no server-visible keepalive marker (fetch's `keepalive` option
+  // is browser-request-lifetime plumbing, never forwarded to the server) and
+  // no other flag the client sends. AGENTS.md's "never trust a client-
+  // supplied ... terminal state" is a SCORING rule -- it stops a client
+  // inflating credit it did not earn. This use cannot do that: terminal_reason
+  // is already accepted unconditionally and stored as-is a few hundred lines
+  // below (see "ASYMMETRY WITH CONNECTIONS" above) precisely because nothing
+  // in GridPoints reads it, and gating THIS choice on it is strictly weaker
+  // than that -- a false 'abandoned' claim can only ever DOWNGRADE this row's
+  // own attribution (to null/null, never to a student_id it would not
+  // otherwise get) on top of an already-rare transient failure. It cannot
+  // inflate a score, fabricate correctness, or grant anything, so it is
+  // trustworthy for this narrow purpose specifically.
+  //
+  // The retry below does NOT call resolveCurrentStudentCourseId() again --
+  // that function is wrapped in React's cache() (lib/auth/current-student.ts,
+  // not touched here), which memoizes per request: a second call in the same
+  // request returns the SAME cached rejection instantly, never re-hits Neon.
+  // A genuine retry needs an independent query, done inline below with the
+  // exact same select that function runs internally.
+  const isAbandonComplete = kind === 'complete' && body.terminal_reason === 'abandoned'
+  let courseId: string | null = null
+  if (studentIdForInsert) {
+    const courseResult = await resolveCurrentStudentCourseId()
+    if (!courseResult.ok) {
+      if (courseResult.reason === 'no-session') {
+        console.error('crossword/submit: could not resolve a course for this student, refusing to score an unattributable event', {
+          student_id: studentIdForInsert,
+          reason: courseResult.reason,
+          session_id: sessionId,
+          board_id: tokenPayload.boardId,
+        })
+        return Response.json({ ok: false, error: 'cannot attribute event to a course', reason: courseResult.reason }, { status: 401 })
+      }
+      if (courseResult.reason === 'error' && !isAbandonComplete) {
+        console.error('crossword/submit: transient course-resolution failure, refusing to orphan a student_id-keyed crossword event', {
+          student_id: studentIdForInsert,
+          reason: courseResult.reason,
+          session_id: sessionId,
+          board_id: tokenPayload.boardId,
+        })
+        return Response.json({ ok: false, error: 'failed to resolve course, please retry', reason: courseResult.reason }, { status: 503 })
+      }
+      if (courseResult.reason === 'error' && isAbandonComplete) {
+        console.warn('crossword/submit: transient course-resolution failure on the abandon (fire-and-forget) path, retrying once before falling back to an anonymous write', {
+          student_id: studentIdForInsert,
+          session_id: sessionId,
+          board_id: tokenPayload.boardId,
+        })
+        let retryCourseId: string | null = null
+        try {
+          const retryRows = (await sql`
+            select course_id from course_enrollments
+            where student_id = ${studentIdForInsert}
+            order by enrolled_at asc
+            limit 1
+          `) as Array<{ course_id: number | string }>
+          retryCourseId = retryRows.length > 0 ? String(retryRows[0].course_id) : null
+        } catch (retryErr) {
+          console.error('crossword/submit: abandon-path course-resolution retry failed', retryErr)
+        }
+        if (retryCourseId) {
+          courseId = retryCourseId
+        } else {
+          // Still unresolved (no enrollment row, or the retry query itself
+          // failed) -- null BOTH student_id and course_id together, never
+          // one without the other (db/032's CHECK forbids student_id set with
+          // course_id null). A row with lost attribution beats no row at all.
+          console.warn('crossword/submit: abandon-path course resolution still unavailable after retry, preserving the board_complete row anonymously (student_id=null, course_id=null) rather than losing it', {
+            student_id: studentIdForInsert,
+            session_id: sessionId,
+            board_id: tokenPayload.boardId,
+          })
+          studentIdForInsert = null
+        }
+        // Falls through to the insert below with either a resolved courseId
+        // or a nulled-out studentIdForInsert -- never returns early here.
+      } else {
+        console.warn('crossword/submit: could not resolve a course for this student, preserving the event anonymously', {
+          student_id: studentIdForInsert,
+          reason: courseResult.reason,
+          session_id: sessionId,
+          board_id: tokenPayload.boardId,
+        })
+        studentIdForInsert = null
+      }
+    } else {
+      courseId = courseResult.courseId
+    }
+  }
 
   // The board, reconstructed server-side WITH answers -- never trusted from
   // anything the client sent, and never returned to the client wholesale
@@ -713,11 +853,11 @@ export async function POST(req: Request) {
     const insertCheckSpent = (studentId: string | null) =>
       sql`
         insert into events
-          (session_id, student_id, event_type, game_type, mode, lever, round,
+          (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
            question_id, board_id, content_item_id, is_correct, adapt_granularity, time_taken_ms,
            corrected_cell_count, corrected_cells, check_ordinal, check_tier, check_anchor_nonce)
         values
-          (${sessionId}, ${studentId}, 'check_spent', 'crossword', ${null}, 'none', ${round},
+          (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'check_spent', 'crossword', ${null}, 'none', ${round},
            ${tokenPayload.nonce}, ${tokenPayload.boardId}, ${contentItemId}, ${correct}, 'board', ${timeTakenMs},
            ${correctedCells.length}, ${JSON.stringify(correctedCells)}::jsonb, ${checkOrdinal}, ${tier},
            ${anchor.nonce})
@@ -865,12 +1005,12 @@ export async function POST(req: Request) {
   const insertBoardComplete = (studentId: string | null) =>
     sql`
       insert into events
-        (session_id, student_id, event_type, game_type, mode, lever, round, question_id,
+        (session_id, student_id, course_id, event_type, game_type, mode, lever, round, question_id,
          board_id, adapt_granularity, checks_used, entries_correct, entries_wrong,
          entries_not_attempted, time_limit, time_taken_ms, server_time_taken_ms, terminal_reason,
          is_correct, points_delta, negative_applied, net_after)
       values
-        (${sessionId}, ${studentId}, 'board_complete', 'crossword', ${null}, ${boardCompleteLever}, ${round}, ${anchor.nonce},
+        (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'board_complete', 'crossword', ${null}, ${boardCompleteLever}, ${round}, ${anchor.nonce},
          ${tokenPayload.boardId}, 'board', ${checksUsed}, ${grading.correct}, ${grading.wrong},
          ${grading.notAttempted}, ${timeLimitSeconds}, ${timeTakenMs}, ${serverElapsedMs}, ${terminalReason},
          ${scored.perfect}, ${scored.net}, ${grading.wrong > 0}, ${netAfter})

@@ -144,7 +144,14 @@ export async function insertAnswerAtomic(
     const rows = await insert(studentId)
     return { outcome: rows.length > 0 ? 'inserted' : 'conflict', studentIdUsed: studentId }
   } catch (err) {
-    if (err instanceof NeonDbError && err.code === '23503') {
+    // events now carries a SECOND foreign key (course_id -> courses(id),
+    // db/031-in-flight) alongside the pre-existing student_id -> students(id)
+    // one, so a bare `err.code === '23503'` is no longer unambiguously a
+    // student_id violation -- disambiguate by the violated constraint's own
+    // name (Postgres's default single-column inline-FK naming convention:
+    // `<table>_<column>_fkey`) so a courses FK violation can never trigger
+    // this retry and misfile a real student's scored answer as anonymous.
+    if (err instanceof NeonDbError && err.code === '23503' && err.constraint === 'events_student_id_fkey') {
       console.error(`${logLabel}: student_id fk violation, retrying with null student_id`, {
         student_id: studentId,
         message: err.message,

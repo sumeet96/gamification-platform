@@ -97,6 +97,16 @@ create index if not exists events_type_idx            on events (event_type);
 create index if not exists events_student_idx         on events (student_id);
 create index if not exists events_session_round_idx   on events (session_id, round);
 
+-- events.course_id is added further down, by db/031_add_events_course_id.sql
+-- (folded in below the courses table, which it references and which is
+-- defined much later in this file -- see that block for the full comment).
+-- db/032_add_events_course_attribution_check.sql adds a CHECK tying it to
+-- student_id, but is deliberately NOT folded in here yet -- it is a draft,
+-- not yet applied to live Neon, and its own header gates its apply order
+-- behind an app redeploy that hasn't shipped. See the comment beside
+-- events.course_id's fold-in below for why running this file must not
+-- reintroduce that hazard.
+
 -- The following events columns were added in db/004_add_event_metrics.sql, all
 -- nullable and additive. question_id (above) is unchanged; content_item_id
 -- coexists as the forward path to content_items.
@@ -604,6 +614,30 @@ create unique index if not exists events_guess_submitted_uidx
   nulls not distinct
   where event_type = 'guess_submitted';
 
+-- db/033_add_group_solved_unique_index.sql: DRAFT, NOT YET APPLIED -- see
+-- that file for the full write-up, the read-only preflight probes already
+-- run against live Neon (0 existing duplicates, 4 pre-pilot group_solved
+-- rows, none null in either column, 133 events rows total), and the apply
+-- order (must land before the app deploy that switches
+-- lib/games/connections-group-solved.ts to `on conflict ... do nothing`
+-- against this index; independent of db/031/db/032's own ordering).
+-- Same shape as events_guess_submitted_uidx immediately above: the INSERT
+-- becomes the lock via ON CONFLICT, closing a proven gap where
+-- insertGroupSolvedIfMissing's `with lock as (select
+-- pg_advisory_xact_lock(...)), already as (...) ...` CTE was dead code --
+-- Postgres prunes an unreferenced, non-data-modifying CTE at plan time, so
+-- the lock never executed and the shipped statement was a bare
+-- `insert ... where not exists (...)`, which cannot close a
+-- read-then-write race between two concurrent requests for the same
+-- (question_id, group_ordinal). question_id holds the board token's
+-- per-serve nonce on group_solved rows (same repurposing as
+-- events_guess_submitted_uidx above), so no session_id component is needed
+-- for the same reason that index's own comment gives.
+create unique index if not exists events_group_solved_uidx
+  on events (question_id, group_ordinal)
+  nulls not distinct
+  where event_type = 'group_solved';
+
 -- db/013_add_crossword.sql: NOT YET APPLIED as of this snapshot -- see that
 -- file for the full preflight, the authoring-time-invariant verification
 -- queries, and the FK evaluations. Board/grid AUTHORING persistence for
@@ -1005,6 +1039,55 @@ alter table crossword_boards
 
 alter table connection_boards
   add column if not exists course_id bigint references courses(id);
+
+-- db/031_add_events_course_id.sql: attributes each event row to the course
+-- it was generated in -- events is the research dataset (see its own comment
+-- above), and until this migration no row in it could be joined to a course
+-- at all. Nullable and bigint for the same reasons as sources.course_id and
+-- crossword_boards/connection_boards.course_id above: courses.id is
+-- bigserial, and events.student_id is itself nullable (app/api/events/
+-- route.ts deliberately writes student_id = null when a tab's
+-- client_student_id disagrees with the session cookie, rather than
+-- discarding the row -- see db/032's header), so any row with no student
+-- has no course_enrollments row to attribute a course from either. db/031
+-- backfilled every pre-existing student-attributed row by joining
+-- course_enrollments on student_id (`order by enrolled_at asc limit 1`,
+-- matching lib/auth/current-student.ts:104's own tiebreak for a student
+-- holding more than one enrollment), refusing outright rather than guess if
+-- more than one course exists when it runs, or if any student-attributed
+-- event's student turns out to have no enrollment row at all -- see that
+-- file. Indexed (events_course_idx, below), unlike sources'/the board
+-- tables' course_id: events is the table research queries actually filter
+-- and group by course on, not a small serving-filter table.
+alter table events
+  add column if not exists course_id bigint references courses(id);
+
+create index if not exists events_course_idx on events (course_id);
+
+-- db/032_add_events_course_attribution_check.sql: an event attributed to a
+-- student is always attributed to a course -- student and course are
+-- attributed together or not at all, never half. NOT a bare `course_id not
+-- null`: that would silently break the student_id = null downgrade path
+-- above (a row with neither is still valid; only student_id set with
+-- course_id null is rejected).
+--
+-- DELIBERATELY NOT FOLDED IN HERE YET, unlike every other applied migration
+-- in this file. db/032 carries its own explicit apply-order gate (see that
+-- file's header): it must not be applied until the app that populates
+-- course_id on insert is deployed and confirmed writing it, because even
+-- `... not valid` starts enforcing the CHECK against every NEW row the
+-- instant it is added -- old rows are exempt until the separate VALIDATE
+-- CONSTRAINT step, but new ones are not. Folding the ADD CONSTRAINT (even
+-- NOT VALID) into this canonical snapshot would mean running
+-- `psql "$DATABASE_URL" -f db/schema.sql` against live Neon today -- before
+-- that app redeploy has shipped -- immediately breaks every
+-- student-attributed event insert the currently-deployed app makes. This
+-- comment stays in the present tense ("is deliberately NOT folded in") on
+-- purpose, unlike a past-tense "was applied" that would misstate the live
+-- database's actual state. Once db/032 is confirmed applied against live
+-- Neon, replace this comment with the folded-in ADD CONSTRAINT ... NOT VALID
+-- + VALIDATE CONSTRAINT pair -- see db/032_add_events_course_attribution_check.sql
+-- directly for the exact, guarded statements.
 
 -- Enrollments: maps students to courses and assigns experimental lever.
 create table if not exists course_enrollments (

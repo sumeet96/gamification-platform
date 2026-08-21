@@ -216,17 +216,20 @@ export async function GET(req: Request) {
   // migration was ever applied) -- it does NOT ride in submitted_text; see
   // db/011's header for why that first draft was rejected.
   try {
+    // courseId is guaranteed non-null here -- the course-scoping check above
+    // already returns 409 when it can't be resolved, before this point is
+    // ever reached. events.course_id (db/031-in-flight).
     await sql`
       insert into events
-        (session_id, student_id, event_type, game_type, question_id)
+        (session_id, student_id, course_id, event_type, game_type, question_id)
       values
-        (${sessionId}, ${student.id}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE}, 'connections', ${nonce})
+        (${sessionId}, ${student.id}, ${courseId}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE}, 'connections', ${nonce})
     `
     await sql`
       insert into events
-        (session_id, student_id, event_type, game_type, question_id, board_id, shuffle_seed, adapt_granularity)
+        (session_id, student_id, course_id, event_type, game_type, question_id, board_id, shuffle_seed, adapt_granularity)
       values
-        (${sessionId}, ${student.id}, 'board_served', 'connections', ${nonce}, ${selection.boardId}, ${seed}, 'board')
+        (${sessionId}, ${student.id}, ${courseId}, 'board_served', 'connections', ${nonce}, ${selection.boardId}, ${seed}, 'board')
     `
   } catch (err) {
     console.error('connections/board: failed to record issued-token/board_served marker', err)

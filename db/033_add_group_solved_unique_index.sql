@@ -1,0 +1,199 @@
+-- Migration 033: events_group_solved_uidx -- partial unique index on
+-- events (question_id, group_ordinal) where event_type = 'group_solved'.
+--
+-- DRAFT -- NOT YET APPLIED. Read-only work only; no DDL has been run against
+-- live Neon for this file. This header records the preflight probes already
+-- run (see PREFLIGHT below) and the exact statements a human should execute.
+--
+-- WHY
+--
+-- lib/games/connections-group-solved.ts's insertGroupSolvedIfMissing used to
+-- claim it serialized concurrent inserts for the same (nonce, group_ordinal)
+-- via `pg_advisory_xact_lock` inside a `with lock as (...)` CTE. That CTE was
+-- never referenced by the statement's final SELECT/INSERT, so Postgres prunes
+-- it at plan time (SS_process_ctes: an unreferenced, non-data-modifying CTE
+-- in a CMD_SELECT-shaped statement is never executed) -- confirmed against
+-- the live pilot DB: `EXPLAIN VERBOSE` on the exact insert shape shows
+-- `Insert on public.events -> InitPlan 1 -> Result + One-Time Filter`, no
+-- advisory-lock node anywhere in the plan, and a timed comparison
+-- (`with lock as (select pg_sleep(5)), already as (...) select 1 where not
+-- exists (...)` returned in 378ms vs 5741ms for a bare `select pg_sleep(5)`)
+-- proved the lock never blocked anything. What actually shipped was a bare
+-- `insert ... where not exists (...)`, which cannot close a read-then-write
+-- race: two overlapping statements can each pass the not-exists check before
+-- either commits, and a same-statement advisory lock is the wrong instrument
+-- regardless -- under READ COMMITTED the statement's snapshot is taken before
+-- execution, so a waiter blocking mid-statement can never see the winner's
+-- just-committed row even if the lock genuinely serialized.
+--
+-- The real fix is a database-enforced uniqueness constraint plus
+-- `insert ... on conflict (...) do nothing`, exactly the pattern
+-- events_guess_submitted_uidx (db/007) already established for the sibling
+-- guess_submitted dedupe on this same table. This migration adds that index;
+-- the lib/games/connections-group-solved.ts rewrite that targets it in an
+-- ON CONFLICT clause ships separately (same PR, not a DB change).
+--
+-- ONE ROW PER (question_id, group_ordinal), NOT PER (question_id,
+-- group_ordinal, session_id)
+--
+-- question_id holds the board token's per-serve nonce on group_solved rows,
+-- the same column-repurposing events_guess_submitted_uidx and
+-- events_board_nonce_uidx already rely on for this table. A nonce is unique
+-- per board serve, so (question_id, group_ordinal) already uniquely
+-- identifies "this group, on this specific serve" without session_id --
+-- adding it would not loosen or tighten anything, it would just be a
+-- redundant key component, exactly the same reasoning events_guess_submitted_uidx's
+-- own header (schema.sql) gives for keying on (question_id, guess_hash) and
+-- not (session_id, board_id, guess_hash).
+--
+-- NULLS NOT DISTINCT, MATCHING events_guess_submitted_uidx
+--
+-- Postgres's default unique-index semantics treat every NULL as distinct
+-- from every other NULL, so a plain unique index would silently allow
+-- unlimited duplicate rows with a null question_id or null group_ordinal --
+-- exactly the gap events_guess_submitted_uidx's own `nulls not distinct`
+-- closes for guess_submitted. group_solved rows should never carry a null in
+-- either column (question_id is always the serving nonce,
+-- events_group_ordinal_check already requires group_ordinal between 0 and 3
+-- whenever it is set), and PREFLIGHT below confirms zero group_solved rows
+-- currently have either null live -- but matching the sibling index's
+-- semantics exactly, rather than relying on that always holding, costs
+-- nothing and removes one more way this index could silently stop doing its
+-- job.
+--
+-- WHY NOT CREATE INDEX CONCURRENTLY
+--
+-- Considered and rejected for this file, for the same reason db/031's plain
+-- (non-concurrent) `create index if not exists events_course_idx` was judged
+-- fine and db/032 reached instead for NOT VALID + VALIDATE CONSTRAINT: the
+-- lock a plain CREATE UNIQUE INDEX takes (ACCESS EXCLUSIVE, for the
+-- statement's duration) is only actually costly against a large, actively-
+-- written table -- PREFLIGHT below confirms events holds 133 rows total (4
+-- of them group_solved) as of this writing, so the lock window here is
+-- sub-millisecond, not the "thousands of rows on the live write path" case
+-- db/032's header describes for its own CHECK constraint. CONCURRENTLY would
+-- also change how this file must be run, not just how it performs:
+-- `CREATE INDEX CONCURRENTLY` cannot execute inside a transaction block, so
+-- it cannot be one statement among several in a single psql -f script that
+-- a transaction wraps, and it cannot appear inside a `do $$ ... $$` block
+-- (the DUPLICATE-CHECK guard below is exactly such a block). If this table's
+-- size and traffic profile change materially before this file is applied --
+-- a live cohort mid-pilot, not the current 4-row pre-pilot state -- re-derive
+-- this decision rather than assuming the answer still holds, and run
+-- CREATE INDEX CONCURRENTLY IF NOT EXISTS as its own standalone statement
+-- (no surrounding do-block, no explicit BEGIN/COMMIT) if so.
+--
+-- APPLY ORDER -- THIS FILE IS NOT "AFTER db/032"
+--
+-- File numbering here does NOT mean run-order. This index must exist BEFORE
+-- the app deploy that switches lib/games/connections-group-solved.ts's
+-- insert to `on conflict (question_id, group_ordinal) where event_type =
+-- 'group_solved' do nothing` -- an ON CONFLICT clause with no matching
+-- unique/exclusion constraint present fails outright at query time ("there
+-- is no unique or exclusion constraint matching the ON CONFLICT
+-- specification"), so deploying that app change before this index exists
+-- breaks group_solved logging entirely, on every request, immediately.
+--
+-- Correct order:
+--   1. db/031 (events.course_id column + backfill + events_course_idx) --
+--      unrelated to this file's subject but independently in flight; no
+--      ordering dependency between the two beyond both being pre-deploy.
+--   2. db/033 (THIS FILE) -- must land before step 3.
+--   3. Deploy the app carrying the ON CONFLICT rewrite of
+--      lib/games/connections-group-solved.ts.
+--   4. db/032 (events_course_attribution CHECK) -- deliberately LAST; that
+--      file's own header explains why it must wait for a separate,
+--      unrelated app deploy (the one that populates course_id on insert) to
+--      go out and be confirmed first. Nothing in that ordering constrains
+--      when relative to step 3 above db/032 runs -- they are independent
+--      concerns that happen to be mid-flight at the same time -- but db/032
+--      is numbered after this file and must NOT be read as "therefore runs
+--      after it": each of these three migrations' own header states its own
+--      true dependency; number order is not a substitute for reading them.
+-- This file has no dependency on db/031 or db/032 in either direction and
+-- can be applied independently of both, at any point before step 3.
+--
+-- IDEMPOTENT
+--
+-- `create unique index if not exists` -- safe to re-run after a successful
+-- apply.
+--
+-- WHAT THIS FILE DELIBERATELY DOES NOT DO
+--
+-- * No column changes, no backfill -- group_ordinal and question_id already
+--   exist on every group_solved row (PREFLIGHT below).
+-- * No touch to lib/games/connections-group-solved.ts or
+--   app/api/connections/submit/route.ts -- the ON CONFLICT rewrite that
+--   targets this index ships as a separate code change, not part of this
+--   schema-only file.
+--
+-- PREFLIGHT -- READ-ONLY, ALREADY RUN against the live pilot DB, 21 Aug 2026:
+--
+--   select indexname, indexdef from pg_indexes
+--   where tablename = 'events' and indexdef ilike '%group_ordinal%';
+--     -- ran; returned zero rows -- no index on group_ordinal exists yet in
+--     -- any form.
+--
+--   select indexname from pg_indexes
+--   where tablename = 'events' and indexname ilike '%group_solved%';
+--     -- ran; returned zero rows -- no index of this name exists yet.
+--
+--   select question_id, group_ordinal, count(*) as n
+--   from events
+--   where event_type = 'group_solved'
+--   group by question_id, group_ordinal
+--   having count(*) > 1;
+--     -- ran; returned zero rows -- NO DUPLICATES EXIST. This is the query
+--     -- that matters most: `create unique index` fails outright, for the
+--     -- whole statement, if even one duplicate (question_id, group_ordinal)
+--     -- pair exists. IF THIS EVER RETURNS ROWS ON A RE-RUN BEFORE APPLYING:
+--     -- do not apply this file as-is. Each returned row is direct evidence
+--     -- of the exact race this migration exists to close having already
+--     -- fired live -- investigate which of the duplicate rows is the
+--     -- earlier/authoritative one (lowest id / created_at) before deciding
+--     -- whether to delete the later duplicate by hand (a one-off, reviewed,
+--     -- targeted DELETE by primary key -- NOT part of this file, which
+--     -- stays additive-only) or to widen the key. Do not silently drop a
+--     -- duplicate without a human confirming which row is authoritative;
+--     -- it is a research data point either way.
+--
+--   select count(*) as total,
+--     count(*) filter (where question_id is null) as null_question_id,
+--     count(*) filter (where group_ordinal is null) as null_group_ordinal
+--   from events where event_type = 'group_solved';
+--     -- ran; returned total=4, null_question_id=0, null_group_ordinal=0 --
+--     -- all 4 pre-pilot group_solved rows carry both key columns, so
+--     -- `nulls not distinct` changes nothing about today's data; it only
+--     -- guards a shape that has never occurred.
+--
+--   select count(*) as n from events;
+--     -- ran; returned 133 -- see WHY NOT CREATE INDEX CONCURRENTLY above.
+--
+--   select indexname, indexdef from pg_indexes
+--   where tablename = 'events' and indexname = 'events_guess_submitted_uidx';
+--     -- ran; confirmed the sibling index's exact live definition this file's
+--     -- shape matches: CREATE UNIQUE INDEX events_guess_submitted_uidx ON
+--     -- public.events USING btree (question_id, guess_hash) NULLS NOT
+--     -- DISTINCT WHERE (event_type = 'guess_submitted'::text)
+
+create unique index if not exists events_group_solved_uidx
+  on events (question_id, group_ordinal)
+  nulls not distinct
+  where event_type = 'group_solved';
+
+-- Verify after running (read-only, safe to run anytime).
+--
+--   select indexname, indexdef from pg_indexes
+--   where tablename = 'events' and indexname = 'events_group_solved_uidx';
+--     -- expect one row: CREATE UNIQUE INDEX events_group_solved_uidx ON
+--     -- public.events USING btree (question_id, group_ordinal) NULLS NOT
+--     -- DISTINCT WHERE (event_type = 'group_solved'::text)
+--
+--   select question_id, group_ordinal, count(*) as n
+--   from events
+--   where event_type = 'group_solved'
+--   group by question_id, group_ordinal
+--   having count(*) > 1;
+--     -- expect zero rows -- the index itself now makes this permanently true
+--     -- going forward; this query stops being merely a snapshot and becomes
+--     -- an invariant the database enforces.

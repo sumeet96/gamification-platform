@@ -1,0 +1,93 @@
+// Covers the abandon-path fallback in app/api/crossword/submit/route.ts's
+// events.course_id resolution.
+//
+// THE BUG (MED finding, 21 Aug 2026 adversarial review): a transient
+// resolveCurrentStudentCourseId() 'error' hard-503'd unconditionally,
+// including on the ABANDON path -- app/games/crossword/page.tsx's
+// exitMidRound() fires completeBoard('abandoned', { keepalive: true }) and
+// returns WITHOUT ever reading the response (the page is unloading), so
+// there is no retry. A 503 there means no `board_complete` row is EVER
+// written, and for a student_id-filtered read-back (crossword-lever.ts's
+// timing-dose reconstruction) a missing row is exactly as invisible as a
+// null-attributed one -- so the 503 bought nothing on that path while
+// costing the row outright. The interactive 'solved' path DOES retry
+// (retryComplete) so its 503 is correct and must stay; 'check' never touches
+// this at all and must also keep the 503.
+//
+// THE FIX: `isAbandonComplete` (kind === 'complete' && terminal_reason ===
+// 'abandoned') is the only signal available to tell the two apart -- there
+// is no server-visible keepalive marker. On that path only, a transient
+// 'error' now retries with an independent query (NOT a second call to
+// resolveCurrentStudentCourseId, which is wrapped in React's cache() and
+// would just replay the same cached rejection) and, if still unresolved,
+// falls back to an anonymous write (student_id = null, course_id = null
+// together, never one without the other -- db/032's CHECK forbids it)
+// instead of returning nothing.
+//
+// WHY THIS IS A SOURCE-TEXT TEST, NOT AN EXECUTION TEST -- same reasoning as
+// tests/signup-route-invite-gate.test.ts: the route imports next/headers
+// (via lib/auth/current-student.ts) and @neondatabase/serverless, both of
+// which fail to resolve under plain `node --test` with no bundler. This
+// cannot prove the route writes a row at runtime; it catches exactly the
+// class of regression an adversarial review already found once: the abandon
+// path reverting to an unconditional 503, the interactive/'check' paths
+// losing their hard-fail, or a "retry" that is actually a no-op cache hit.
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+const ROUTE = 'app/api/crossword/submit/route.ts'
+const src = readFileSync(ROUTE, 'utf8')
+
+test('the abandon signal is derived from kind + terminal_reason, not a made-up client flag', () => {
+  assert.match(src, /const isAbandonComplete = kind === 'complete' && body\.terminal_reason === 'abandoned'/,
+    `${ROUTE} must gate the fallback on kind === 'complete' && body.terminal_reason === 'abandoned' -- ` +
+    `there is no other server-visible signal that distinguishes the fire-and-forget abandon request ` +
+    `from an interactive completion.`)
+})
+
+test("'check' and the interactive 'solved' path still hard-503 on a transient course-resolution error", () => {
+  assert.match(src,
+    /if \(courseResult\.reason === 'error' && !isAbandonComplete\) \{[\s\S]{0,700}status: 503 \}\)/,
+    `${ROUTE} must still return 503 when the failure is not on the abandon path -- 'check' and ` +
+    `completeBoard('solved') both await the response and can retry.`)
+})
+
+test('the abandon path never 503s and never returns early -- it falls through to the insert', () => {
+  const block = src.match(/if \(courseResult\.reason === 'error' && isAbandonComplete\) \{([\s\S]*?)\n      \} else \{/)
+  assert.ok(block, `${ROUTE} must have an isAbandonComplete branch distinct from the hard-503 branch`)
+  const body = block![1]
+  assert.doesNotMatch(body, /status: 503/, 'the abandon branch must never respond 503 -- the client never reads it')
+  assert.doesNotMatch(body, /return Response\.json/,
+    'the abandon branch must fall through to the board_complete insert, never return early, or the row is still lost')
+})
+
+test('the abandon-path retry is an independent query, not a second call to the cache()-wrapped resolver', () => {
+  const block = src.match(/if \(courseResult\.reason === 'error' && isAbandonComplete\) \{([\s\S]*?)\n      \} else \{/)
+  assert.ok(block)
+  const body = block![1]
+  assert.match(body, /select course_id from course_enrollments/,
+    'the retry must run its own course_enrollments lookup')
+  assert.doesNotMatch(body, /resolveCurrentStudentCourseId\(\)/,
+    'resolveCurrentStudentCourseId is wrapped in React cache() (lib/auth/current-student.ts) -- calling ' +
+    'it again in the same request replays the SAME cached rejection instantly, it is not a real retry')
+})
+
+test('a still-failed abandon-path retry nulls student_id, never leaving student_id set with course_id null', () => {
+  const block = src.match(/if \(courseResult\.reason === 'error' && isAbandonComplete\) \{([\s\S]*?)\n      \} else \{/)
+  assert.ok(block)
+  const body = block![1]
+  assert.match(body, /if \(retryCourseId\) \{\s*courseId = retryCourseId\s*\} else \{[\s\S]*?studentIdForInsert = null/,
+    'on a failed retry, courseId must stay null (its declared default) AND studentIdForInsert must be ' +
+    "nulled in the same branch -- db/032's CHECK forbids student_id set with course_id null")
+})
+
+test("'no-session' stays an unconditional hard 401, not gated by the abandon signal", () => {
+  assert.match(src,
+    /if \(courseResult\.reason === 'no-session'\) \{[\s\S]{0,700}status: 401 \}\)/,
+    `${ROUTE} must keep 'no-session' as a plain 401 -- genuine auth failures are never eligible for the ` +
+    `anonymized fallback, abandon path or not.`)
+  assert.doesNotMatch(src, /reason === 'no-session'[^)]*isAbandonComplete/,
+    "the no-session branch must not reference isAbandonComplete at all")
+})

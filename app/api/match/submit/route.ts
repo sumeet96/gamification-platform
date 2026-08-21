@@ -1,6 +1,6 @@
-import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, getCurrentStudentArm } from '@/lib/auth/current-student'
+import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
+import { getCurrentStudent, getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
 import { readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
@@ -62,7 +62,14 @@ async function insertWithFkRetry(
     await insert(studentId)
     return true
   } catch (err) {
-    if (err instanceof NeonDbError && err.code === '23503') {
+    // events now carries a SECOND foreign key (course_id -> courses(id),
+    // db/031-in-flight) alongside the pre-existing student_id -> students(id)
+    // one, so a bare `err.code === '23503'` is no longer unambiguously a
+    // student_id violation -- isEventsStudentFkViolation (lib/db/fk-violation.ts)
+    // disambiguates by the violated constraint's own name so a courses FK
+    // violation can never trigger this retry and misfile a real student's
+    // row as anonymous.
+    if (isEventsStudentFkViolation(err)) {
       console.error(`match/submit: student_id fk violation on ${label}, retrying with null student_id`, {
         student_id: studentId,
         message: err.message,
@@ -114,7 +121,10 @@ async function insertBoardCompleteAtomic(
     const rows = await insert(studentId)
     return rows.length > 0 ? 'inserted' : 'conflict'
   } catch (err) {
-    if (err instanceof NeonDbError && err.code === '23503') {
+    // Same disambiguation as insertWithFkRetry above -- events' second FK
+    // (course_id -> courses(id)) means a bare 23503 is no longer
+    // unambiguously a student_id violation.
+    if (isEventsStudentFkViolation(err)) {
       console.error('match/submit: student_id fk violation on board_complete, retrying with null student_id', {
         student_id: studentId,
         message: err.message,
@@ -262,6 +272,35 @@ export async function POST(req: Request) {
     studentIdForInsert = null
   }
 
+  // events.course_id: same resolution + preserve-anonymously posture as
+  // app/api/answer/route.ts -- see that file's identical comment for the full
+  // reasoning. Only attempted when this commit will actually carry a
+  // non-null student_id (studentIdForInsert survives the mismatch guard
+  // above); 'error'/'no-enrollment' downgrade it to null (course_id null too)
+  // rather than rejecting the request; 'no-session' is unchanged.
+  let courseId: string | null = null
+  if (studentIdForInsert) {
+    const courseResult = await resolveCurrentStudentCourseId()
+    if (!courseResult.ok) {
+      if (courseResult.reason === 'no-session') {
+        console.error('match/submit: could not resolve a course for this student, refusing to score an unattributable event', {
+          student_id: studentIdForInsert,
+          reason: courseResult.reason,
+          session_id: sessionId,
+        })
+        return Response.json({ ok: false, error: 'cannot attribute event to a course', reason: courseResult.reason }, { status: 401 })
+      }
+      console.warn('match/submit: could not resolve a course for this student, preserving the event anonymously', {
+        student_id: studentIdForInsert,
+        reason: courseResult.reason,
+        session_id: sessionId,
+      })
+      studentIdForInsert = null
+    } else {
+      courseId = courseResult.courseId
+    }
+  }
+
   // review-2 FIX 1: the dedupe on the TOKEN'S NONCE now happens atomically at
   // the board_complete INSERT itself (insertBoardCompleteAtomic, below) --
   // see that function's comment for why the old check-then-insert SELECT that
@@ -347,11 +386,11 @@ export async function POST(req: Request) {
   const insertBoardComplete = (studentId: string | null) =>
     sql`
       insert into events
-        (session_id, student_id, event_type, game_type, mode, lever, round, question_id,
+        (session_id, student_id, course_id, event_type, game_type, mode, lever, round, question_id,
          adapt_granularity, boards_completed, difficulty_level, time_limit, time_taken_ms,
          is_correct, points_delta, negative_applied, net_after)
       values
-        (${sessionId}, ${studentId}, 'board_complete', 'match', ${mode}, ${lever}, ${round}, ${tokenPayload.nonce},
+        (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'board_complete', 'match', ${mode}, ${lever}, ${round}, ${tokenPayload.nonce},
          'board', ${boardsCompleted}, ${difficultyLevel}, ${timeLimit}, ${timeTakenMs},
          ${boardSucceeded(scored.correctCount, scored.total)}, ${scored.bonus + scored.floor},
          ${scored.floor !== 0}, ${netAfter})
@@ -390,11 +429,11 @@ export async function POST(req: Request) {
   for (const pair of scored.pairs) {
     const insertPairEvent = (studentId: string | null) => sql`
       insert into events
-        (session_id, student_id, event_type, game_type, mode, lever, round,
+        (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
          content_item_id, selected_option, submitted_text, adapt_granularity, boards_completed,
          difficulty_level, is_correct, points_delta)
       values
-        (${sessionId}, ${studentId}, 'question_answered', 'match', ${mode}, ${lever}, ${round},
+        (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'question_answered', 'match', ${mode}, ${lever}, ${round},
          ${pair.itemId}, ${null}, ${pair.submitted}, 'board', ${boardsCompleted},
          ${difficultyLevel}, ${pair.correct}, ${pair.correct ? points.perPair : 0})
     `

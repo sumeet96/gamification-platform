@@ -98,37 +98,75 @@ export const getCurrentStudentArm = cache(async (): Promise<ExperimentalArm | nu
  *
  *  `order by enrolled_at asc limit 1` mirrors getCurrentStudentArm's own
  *  comment on why: a student enrolled in two courses would otherwise get a
- *  non-deterministic course between calls. Returns null on no session, no
- *  DB, no enrollment row, or a query error -- callers must fail closed on
- *  that, never fall back to an unscoped serve. */
+ *  non-deterministic course between calls.
+ *
+ *  Added for events.course_id (db/031-in-flight): a write path that fails
+ *  closed on a resolution failure cannot afford this function's collapsed
+ *  `null` -- it hides "genuinely unenrolled" behind the exact same value as
+ *  "transient Neon fetch failed", and this project sees the latter
+ *  regularly. The real logic now lives in resolveCurrentStudentCourseId
+ *  below, which keeps the three failure causes apart; this function is a
+ *  thin wrapper over it so the five existing course-scoped serving routes
+ *  (db/030) keep their `string | null` contract unchanged. Returns null on
+ *  no session, no DB, no enrollment row, or a query error -- callers must
+ *  fail closed on that, never fall back to an unscoped serve. */
 export const getCurrentStudentCourseId = cache(async (): Promise<string | null> => {
-  const current = await getCurrentStudent()
-  if (!current) return null
+  const result = await resolveCurrentStudentCourseId()
+  return result.ok ? result.courseId : null
+})
 
-  const sql = getSql()
-  if (!sql) return null
+/** Same resolution as getCurrentStudentCourseId above, but keeps the four
+ *  reasons a course id can fail to resolve apart instead of collapsing them
+ *  to `null`: no session, no DB configured, no enrollment row, or a query
+ *  error. "No DB configured" is folded into 'error', not 'no-enrollment' --
+ *  it is not evidence the student lacks an enrollment, it is evidence
+ *  nothing was checked at all.
+ *
+ *  Built for events.course_id (db/031-in-flight), whose write path must
+ *  fail closed: a transient Neon `fetch failed` and a genuinely unenrolled
+ *  student have to produce different HTTP statuses (503 vs 403) rather than
+ *  both silently dropping the event as getCurrentStudentCourseId's
+ *  collapsed null would force. 'no-session' is likewise kept apart from
+ *  the other two so a caller can return 401 instead of guessing.
+ *
+ *  Wrapped in cache() same as the other exports here, and safe to call
+ *  alongside getCurrentStudentCourseId() in the same request: React's
+ *  cache() memoizes by function identity within the request store, so the
+ *  wrapper calling this function is just another cache hit against the
+ *  same entry, not a second query. */
+export const resolveCurrentStudentCourseId = cache(
+  async (): Promise<{ ok: true; courseId: string } | { ok: false; reason: 'no-session' | 'no-enrollment' | 'error' }> => {
+    const current = await getCurrentStudent()
+    if (!current) return { ok: false, reason: 'no-session' }
 
-  try {
-    const rows = (await sql`
-      select course_id from course_enrollments
-      where student_id = ${current.id}
-      order by enrolled_at asc
-      limit 1
-    `) as Array<{ course_id: number | string }>
-
-    if (rows.length === 0) {
-      console.warn('getCurrentStudentCourseId: student has no enrollment, refusing to resolve a course', {
-        student_id: current.id,
-      })
-      return null
+    const sql = getSql()
+    if (!sql) {
+      console.error('resolveCurrentStudentCourseId: no DB configured, refusing to resolve a course')
+      return { ok: false, reason: 'error' }
     }
 
-    return String(rows[0].course_id)
-  } catch (err) {
-    // Loud, not silent -- same reasoning as getCurrentStudentArm's catch: a
-    // lookup failure here must never be mistaken for "resolved to nothing to
-    // filter on", it has to read as an actual failure a caller refuses on.
-    console.error('getCurrentStudentCourseId: enrollment lookup failed, refusing to resolve a course', err)
-    return null
+    try {
+      const rows = (await sql`
+        select course_id from course_enrollments
+        where student_id = ${current.id}
+        order by enrolled_at asc
+        limit 1
+      `) as Array<{ course_id: number | string }>
+
+      if (rows.length === 0) {
+        console.warn('resolveCurrentStudentCourseId: student has no enrollment, refusing to resolve a course', {
+          student_id: current.id,
+        })
+        return { ok: false, reason: 'no-enrollment' }
+      }
+
+      return { ok: true, courseId: String(rows[0].course_id) }
+    } catch (err) {
+      // Loud, not silent -- same reasoning as getCurrentStudentArm's catch: a
+      // lookup failure here must never be mistaken for "resolved to nothing to
+      // filter on", it has to read as an actual failure a caller refuses on.
+      console.error('resolveCurrentStudentCourseId: enrollment lookup failed, refusing to resolve a course', err)
+      return { ok: false, reason: 'error' }
+    }
   }
-})
+)

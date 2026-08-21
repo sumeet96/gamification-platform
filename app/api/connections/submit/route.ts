@@ -1,6 +1,6 @@
 import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent } from '@/lib/auth/current-student'
+import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
 import { getGame } from '@/lib/games/registry'
 import { attributeStudent, insertAnswerAtomic } from '@/lib/game/answer-commit'
@@ -8,6 +8,7 @@ import {
   evaluateGuess, guessHash, scoreBoard, isMistakeBudgetExhausted, deriveTerminalReason,
   type ConnectionsBoard, type ConnectionsGroup, type TerminalReason,
 } from '@/lib/games/connections'
+import { insertGroupSolvedIfMissing } from '@/lib/games/connections-group-solved'
 
 // POST /api/connections/submit -- scores Connections play (package A5).
 // Mirrors app/api/match/submit/route.ts's security shape (board-token
@@ -42,12 +43,18 @@ import {
  *  file's header on why lib/game/answer-commit.ts's insertAnswerAtomic isn't
  *  reused here): a best-effort insert with one retry under a null student_id
  *  on an FK violation (a stale session cookie pointing at a students row
- *  that's gone). Used only for the group_solved event below, which -- unlike
- *  guess_submitted and board_complete -- has no unique index to dedupe
- *  against (a correct guess for a given group can only ever have one
- *  guess_hash, so group_solved can only ever be attempted once per group per
- *  serve; see this route's report for the full reasoning), so it never needs
- *  insertAnswerAtomic's ON CONFLICT ... RETURNING contract. */
+ *  that's gone). Used only for the group_solved event below.
+ *
+ *  REVISED (Finding 2 fix, GPT-5.6 Sol review, 21 Aug 2026): this file used
+ *  to reason that group_solved "can only ever be attempted once per group
+ *  per serve" because a correct guess's guess_hash is unique -- true for the
+ *  FIRST attempt, but false once a retry is possible. guess_submitted dedupes
+ *  on (question_id, guess_hash) (see insertGuessEvent's own ON CONFLICT), so
+ *  a client that retries after THIS insert fails lands on that dedupe and
+ *  never reaches this call again -- see insertGroupSolvedIfMissing below,
+ *  which is what actually closes that gap now. This helper itself is
+ *  unchanged; it just no longer gets to assume its insert body is only ever
+ *  invoked once. */
 async function insertBestEffort(
   insert: (studentId: string | null) => Promise<unknown>,
   studentId: string | null,
@@ -57,7 +64,15 @@ async function insertBestEffort(
     await insert(studentId)
     return true
   } catch (err) {
-    if (err instanceof NeonDbError && err.code === '23503') {
+    // events now carries a SECOND foreign key (course_id -> courses(id),
+    // db/031-in-flight) alongside the pre-existing student_id -> students(id)
+    // one, so a bare `err.code === '23503'` is no longer unambiguously a
+    // student_id violation -- disambiguate by the violated constraint's own
+    // name (Postgres's default single-column inline-FK naming convention:
+    // `<table>_<column>_fkey`, same reasoning as lib/game/answer-commit.ts's
+    // insertAnswerAtomic) so a courses FK violation can never trigger this
+    // retry and misfile a real student's scored answer as anonymous.
+    if (err instanceof NeonDbError && err.code === '23503' && err.constraint === 'events_student_id_fkey') {
       console.error(`connections/submit: student_id fk violation on ${label}, retrying with null student_id`, {
         student_id: studentId,
         message: err.message,
@@ -123,6 +138,16 @@ async function boardProgress(
     mistakes: Number(rows[0]?.mistakes ?? 0),
   }
 }
+
+// insertGroupSolvedIfMissing (Finding 2 fix, GPT-5.6 Sol review, 21 Aug
+// 2026) lives in lib/games/connections-group-solved.ts, not here -- pulled
+// out to a plain-relative-import-free, next/headers-free module so it can be
+// exercised with a fake `sql` under `node --test`, same relationship
+// lib/games/crossword-lever.ts has to its route callers. See that file's
+// header for the full failure mode and why the fix is a CTE'd
+// advisory-lock-guarded conditional insert rather than a migration. Called
+// from both the first correct-guess path and the retry-recovery path below,
+// so group_solved is written from exactly one place.
 
 const TERMINAL_REASONS = ['solved', 'budget', 'abandoned'] as const
 
@@ -199,10 +224,42 @@ export async function POST(req: Request) {
 
   const round = typeof body.round === 'number' ? body.round : null
   const clientStudentId = typeof body.client_student_id === 'string' ? body.client_student_id : null
-  const { studentIdForInsert } = await attributeStudent(clientStudentId, 'connections/submit', {
+  const attribution = await attributeStudent(clientStudentId, 'connections/submit', {
     session_id: sessionId,
     board_id: tokenPayload.boardId,
   })
+  let studentIdForInsert = attribution.studentIdForInsert
+
+  // events.course_id: same resolution + preserve-anonymously posture as
+  // app/api/answer/route.ts -- see that file's identical comment for the full
+  // reasoning. Shared by both the 'guess' and 'complete' operations below.
+  // 'error'/'no-enrollment' downgrade this commit to student_id = null,
+  // course_id = null rather than rejecting the request; 'no-session' is
+  // unchanged (genuine auth, not an attribution failure).
+  let courseId: string | null = null
+  if (studentIdForInsert) {
+    const courseResult = await resolveCurrentStudentCourseId()
+    if (!courseResult.ok) {
+      if (courseResult.reason === 'no-session') {
+        console.error('connections/submit: could not resolve a course for this student, refusing to score an unattributable event', {
+          student_id: studentIdForInsert,
+          reason: courseResult.reason,
+          session_id: sessionId,
+          board_id: tokenPayload.boardId,
+        })
+        return Response.json({ ok: false, error: 'cannot attribute event to a course', reason: courseResult.reason }, { status: 401 })
+      }
+      console.warn('connections/submit: could not resolve a course for this student, preserving the event anonymously', {
+        student_id: studentIdForInsert,
+        reason: courseResult.reason,
+        session_id: sessionId,
+        board_id: tokenPayload.boardId,
+      })
+      studentIdForInsert = null
+    } else {
+      courseId = courseResult.courseId
+    }
+  }
 
   // The board, reconstructed server-side WITH group ids/labels -- never
   // trusted from anything the client sent, and never returned to the client
@@ -309,11 +366,11 @@ export async function POST(req: Request) {
     const insertGuessEvent = (studentId: string | null) =>
       sql`
         insert into events
-          (session_id, student_id, event_type, game_type, mode, lever, round,
+          (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
            question_id, board_id, guess_hash, submitted_text, is_correct, points_delta,
            is_forced, one_away, negative_applied, adapt_granularity, time_taken_ms)
         values
-          (${sessionId}, ${studentId}, 'guess_submitted', 'connections', ${null}, 'none', ${round},
+          (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'guess_submitted', 'connections', ${null}, 'none', ${round},
            ${tokenPayload.nonce}, ${tokenPayload.boardId}, ${hash}, ${submittedText}, ${evaluation.correct}, ${null},
            ${evaluation.forced}, ${evaluation.oneAway}, ${!evaluation.correct}, 'board', ${timeTakenMs})
         on conflict (question_id, guess_hash) where event_type = 'guess_submitted' do nothing
@@ -344,6 +401,35 @@ export async function POST(req: Request) {
       } catch (err) {
         console.error('connections/submit: stored-guess lookup failed', err)
       }
+      // RETRY RECOVERY (Finding 2 fix): this dedupe hit means guess_submitted
+      // already committed on some earlier attempt -- but that attempt's own
+      // group_solved insert may be exactly what failed and drove the client
+      // to retry in the first place (see insertGroupSolvedIfMissing's header
+      // for the full failure mode). Ensure the row exists before returning
+      // the "already guessed" response, using storedForced (the ORIGINAL
+      // attempt's own state) rather than a freshly re-evaluated `forced`, and
+      // the same idempotent insert the first-attempt path uses below -- if
+      // the row was already written, this is a no-op; if it wasn't, this is
+      // the only remaining chance to record it.
+      if (evaluation.correct) {
+        const committed = await insertBestEffort(
+          insertGroupSolvedIfMissing(sql, {
+            sessionId,
+            courseId,
+            nonce: tokenPayload.nonce,
+            boardId: tokenPayload.boardId,
+            round,
+            groupOrdinal: evaluation.groupOrdinal!,
+            forced: storedForced,
+            pointsPerGroup: points.perGroup,
+          }),
+          studentIdForInsert,
+          'group_solved (retry recovery)'
+        )
+        if (!committed) {
+          return Response.json({ ok: false, error: 'failed to record group solved' }, { status: 500 })
+        }
+      }
       const group = evaluation.correct ? board.groups[evaluation.groupOrdinal!] : null
       return Response.json(
         {
@@ -366,25 +452,47 @@ export async function POST(req: Request) {
     }
 
     // 'inserted': a genuinely new guess. Only now does a correct guess reveal
-    // its group's label and only fire group_solved -- best-effort (see
-    // insertBestEffort's doc comment above for why a failure here is a
-    // missing diagnostic row, not inflated or lost points: board_complete
-    // recomputes groupsSolved/mistakes by counting these rows fresh, so a
-    // dropped group_solved would undercount rather than overcount).
+    // its group's label and only fire group_solved.
+    //
+    // REVERSED (adversarial review of the course_id wiring, 21 Aug 2026): this
+    // insert's result used to be discarded entirely -- the doc comment here
+    // reasoned that a dropped group_solved row would only ever UNDERcount
+    // groupsSolved at board_complete time, "never inflated points". That
+    // reasoning missed board_complete's own terminal-reason/score derivation:
+    // deriveTerminalReason and scoreBoard both read groupsSolved straight off
+    // this same count, so a silently-lost group_solved is not a harmless
+    // diagnostic gap, it corrupts the actual scored outcome -- and a
+    // pre-migration deploy (events.course_id not yet applied) would drop
+    // EVERY group_solved row the same non-retryable way. Scoring correctness
+    // outranks best-effort logging here: a failed commit is now a hard 500,
+    // never silently swallowed.
     let groupLabel: string | null = null
     if (evaluation.correct) {
       const group = board.groups[evaluation.groupOrdinal!]
       groupLabel = group.label
-      const insertGroupSolved = (studentId: string | null) =>
-        sql`
-          insert into events
-            (session_id, student_id, event_type, game_type, mode, lever, round,
-             question_id, board_id, group_ordinal, is_forced, points_delta, adapt_granularity)
-          values
-            (${sessionId}, ${studentId}, 'group_solved', 'connections', ${null}, 'none', ${round},
-             ${tokenPayload.nonce}, ${tokenPayload.boardId}, ${evaluation.groupOrdinal}, ${evaluation.forced}, ${points.perGroup}, 'board')
-        `
-      await insertBestEffort(insertGroupSolved, studentIdForInsert, 'group_solved')
+      // Same idempotent insert the retry-recovery path above uses (Finding 2
+      // fix) -- a plain unconditional insert here would leave the FIRST
+      // attempt's own group_solved un-recoverable if it failed while
+      // guess_submitted still committed, exactly the bug this fix closes.
+      // On this path there is nothing "stored" yet to prefer, so `forced`
+      // is this evaluation's own freshly-computed value, same as before.
+      const committed = await insertBestEffort(
+        insertGroupSolvedIfMissing(sql, {
+          sessionId,
+          courseId,
+          nonce: tokenPayload.nonce,
+          boardId: tokenPayload.boardId,
+          round,
+          groupOrdinal: evaluation.groupOrdinal!,
+          forced: evaluation.forced,
+          pointsPerGroup: points.perGroup,
+        }),
+        studentIdForInsert,
+        'group_solved'
+      )
+      if (!committed) {
+        return Response.json({ ok: false, error: 'failed to record group solved' }, { status: 500 })
+      }
     }
 
     return Response.json({
@@ -455,12 +563,12 @@ export async function POST(req: Request) {
   const insertBoardComplete = (studentId: string | null) =>
     sql`
       insert into events
-        (session_id, student_id, event_type, game_type, mode, lever, round, question_id,
+        (session_id, student_id, course_id, event_type, game_type, mode, lever, round, question_id,
          board_id, adapt_granularity, boards_completed, groups_solved, mistakes_made,
          deselect_count, shuffle_count, time_taken_ms, terminal_reason,
          is_correct, points_delta, negative_applied, net_after)
       values
-        (${sessionId}, ${studentId}, 'board_complete', 'connections', ${null}, 'none', ${round}, ${tokenPayload.nonce},
+        (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'board_complete', 'connections', ${null}, 'none', ${round}, ${tokenPayload.nonce},
          ${tokenPayload.boardId}, 'board', ${boardsCompleted}, ${groupsSolved}, ${mistakes},
          ${deselectCount}, ${shuffleCount}, ${timeTakenMs}, ${terminalReason},
          ${groupsSolved === 4}, ${scored.mistakeCost + scored.bonus + scored.floor}, ${scored.floor !== 0}, ${netAfter})

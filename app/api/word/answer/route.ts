@@ -3,7 +3,7 @@ import { getGame } from '@/lib/games/registry'
 import { matchesTerm } from '@/lib/games/match'
 import { isOfferedOption } from '@/lib/games/word'
 import { attributeStudent, insertAnswerAtomic, findCommittedAnswer } from '@/lib/game/answer-commit'
-import { getCurrentStudentArm } from '@/lib/auth/current-student'
+import { getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
 
@@ -67,10 +67,41 @@ export async function POST(req: Request) {
   const round = typeof body.round === 'number' ? body.round : null
 
   const clientStudentId = typeof body.client_student_id === 'string' ? body.client_student_id : null
-  const { studentIdForInsert } = await attributeStudent(clientStudentId, 'word/answer', {
+  const attribution = await attributeStudent(clientStudentId, 'word/answer', {
     session_id: sessionId,
     item_id: itemId,
   })
+  let studentIdForInsert = attribution.studentIdForInsert
+
+  // events.course_id: same resolution + preserve-anonymously posture as
+  // app/api/answer/route.ts -- see that file's identical comment for the full
+  // reasoning. 'error'/'no-enrollment' downgrade this commit to
+  // student_id = null, course_id = null rather than rejecting the request;
+  // 'no-session' is unchanged (genuine auth, not an attribution failure).
+  let courseId: string | null = null
+  if (studentIdForInsert) {
+    const courseResult = await resolveCurrentStudentCourseId()
+    if (!courseResult.ok) {
+      if (courseResult.reason === 'no-session') {
+        console.error('word/answer: could not resolve a course for this student, refusing to score an unattributable event', {
+          student_id: studentIdForInsert,
+          reason: courseResult.reason,
+          session_id: sessionId,
+          item_id: itemId,
+        })
+        return Response.json({ ok: false, error: 'cannot attribute event to a course', reason: courseResult.reason }, { status: 401 })
+      }
+      console.warn('word/answer: could not resolve a course for this student, preserving the event anonymously', {
+        student_id: studentIdForInsert,
+        reason: courseResult.reason,
+        session_id: sessionId,
+        item_id: itemId,
+      })
+      studentIdForInsert = null
+    } else {
+      courseId = courseResult.courseId
+    }
+  }
 
   // The answer key, looked up server-side only -- never trusted from the
   // client. `difficulty` is re-read here (not just term/variants) so
@@ -163,12 +194,12 @@ export async function POST(req: Request) {
   const insertAnswerEvent = (studentId: string | null) =>
     sql`
       insert into events
-        (session_id, student_id, event_type, game_type, mode, lever, round,
+        (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
          content_item_id, selected_option, submitted_text, adapt_granularity,
          difficulty_level, time_limit, time_taken_ms,
          is_correct, points_delta, negative_applied, net_after)
       values
-        (${sessionId}, ${studentId}, 'question_answered', 'choose-word', ${mode}, ${lever}, ${round},
+        (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'question_answered', 'choose-word', ${mode}, ${lever}, ${round},
          ${itemId}, ${null}, ${selectedText}, 'item',
          ${difficultyLevel}, ${timeLimit}, ${timeTakenMs},
          ${correct}, ${pointsDelta}, ${!correct}, ${netAfter})
@@ -205,9 +236,15 @@ export async function POST(req: Request) {
     }
     return Response.json({ ok: false, error: 'already answered', duplicate: true }, { status: 409 })
   }
-  // commit.outcome is 'inserted' or 'error' -- mirrors app/api/answer/route.ts:
-  // scoring is still returned even if the log write failed; 'error' must
-  // never be folded into the 'conflict' (duplicate) path.
+  // REVERSED, mirrors app/api/answer/route.ts's identical fix: 'error' used
+  // to fall through to a success response (a lost log row traded for not
+  // failing an already-decided answer). That trade-off stops being safe once
+  // a pre-migration deploy makes every insert fail the same non-retryable
+  // way -- 'error' is now a hard failure, never folded into the 'conflict'
+  // (duplicate) path or a success response.
+  if (commit.outcome === 'error') {
+    return Response.json({ ok: false, error: 'failed to record answer' }, { status: 500 })
+  }
 
   return Response.json({ ok: true, correct, correctText: item.term, pointsDelta, netAfter })
 }

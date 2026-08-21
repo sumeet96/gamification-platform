@@ -70,10 +70,12 @@ generous is a 2× time dilation of tight. Until 15 Aug there was **no assignment
 picked their own lever per round in client state, and `experimental_arm` was a hardcoded `'none'`
 that nothing read. Design and rationale: `DECISIONS.md` § "The experimental contrast".
 
-**The pilot database holds content plus deliberate pre-pilot test data** (20 Aug 2026): 1 instructor,
-1 course (id `8`, `DT-2026`), 9 sources, 81 items — and 110 dummy roster rows, 1 dummy student with an
-arm assigned, ~95 self-test events. None of it is real. **No real student has signed up; the point of
-no return has NOT passed.** Do not read the roster or that arm as research data. `HANDOFF.md` §33.
+**The pilot database holds content plus deliberate pre-pilot test data** (measured 21 Aug 2026):
+1 instructor, 1 course (id `8`, `DT-2026`), 9 sources, 81 items — and 110 dummy roster rows, **3 dummy
+students, all with an arm assigned, and 133 self-test events** (120 attributable to course 8 via
+enrollment, 13 with a null `student_id`). None of it is real. **No real student has signed up; the
+point of no return has NOT passed.** Do not read the roster or those arms as research data.
+`HANDOFF.md` §33.
 
 **Three things still need Prof. Singh**, because they shape what the paper can claim: dose rather
 than timer-vs-no-timer, the 2× magnitude, and that crossword's net score is arm-confounded so
@@ -114,7 +116,8 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
   retired, never deleted, because `events.content_item_id` would otherwise dangle and the event log
   is the deliverable. **This is a convention the database does not enforce** — there is no FK from
   `events` to `content_items` (verified 15 Aug 2026); a delete will succeed silently. `events` has
-  exactly one FK, to `students`, which is why a student cannot be deleted while their events exist.
+  an FK to `students`, which is why a student cannot be deleted while their events exist, and — once
+  `db/031` is applied — a second one to `courses`. It was exactly one FK until then.
 - **Any claim destined for the paper cites a source in `docs/literature/` or is marked unverified.**
 - **Read the transcript, not the summary.** Anything stated as a supervisor decision cites a file in
   `docs/meeting/`. Five drifts were found on 30 Jul by re-reading one.
