@@ -7,7 +7,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { playSummaryForGame, type GameActivityCounts } from '../lib/games/play-summary.ts'
+import { playSummaryForGame, pooledAccuracyPct, type GameActivityCounts } from '../lib/games/play-summary.ts'
 
 const ZERO: GameActivityCounts = {
   answered: 0,
@@ -103,4 +103,60 @@ test("unknown (legacy pre-game_type) bucket uses the question_answered vocabular
   const summary = playSummaryForGame('unknown', { ...ZERO, answered: 4, correct: 2 })
   assert.equal(summary.played, true)
   assert.equal(summary.pctCorrect, 50)
+})
+
+// pooledAccuracyPct backs the dashboard's top-level "Accuracy" stat
+// (app/dashboard/page.tsx) -- one ratio across every game the student has played,
+// summing numerators and denominators (never averaging per-game percentages, which
+// would weight a 4-item Connections board the same as a 100-question quiz).
+
+test('pooledAccuracyPct: no activity at all returns null', () => {
+  assert.equal(pooledAccuracyPct([]), null)
+  assert.equal(pooledAccuracyPct([{ gameId: 'quiz-normal', ...ZERO }]), null)
+})
+
+test('pooledAccuracyPct: board-only student (connections + crossword) sums across both games', () => {
+  const byGame = [
+    { gameId: 'connections', ...ZERO, guesses: 17, boards: 7, groupsSolvedSum: 16 },
+    {
+      gameId: 'crossword',
+      ...ZERO,
+      checks: 1,
+      boards: 2,
+      entriesCorrectSum: 30,
+      entriesWrongSum: 6,
+      entriesNotAttemptedSum: 8,
+    },
+  ]
+  // numerator 16 + 30 = 46, denominator (4*7=28) + (30+6+8=44) = 72
+  assert.equal(pooledAccuracyPct(byGame), Math.round((46 / 72) * 100))
+})
+
+test('pooledAccuracyPct: question-only student (quiz + choose-word) sums across both games', () => {
+  const byGame = [
+    { gameId: 'quiz-normal', ...ZERO, answered: 20, correct: 6 },
+    { gameId: 'choose-word', ...ZERO, answered: 20, correct: 7 },
+  ]
+  // numerator 6 + 7 = 13, denominator 20 + 20 = 40
+  assert.equal(pooledAccuracyPct(byGame), Math.round((13 / 40) * 100))
+})
+
+test('pooledAccuracyPct: mixed student -- question-based and board-based games pool into one ratio', () => {
+  // Mirrors the bug report's live numbers for s_nRRI3O8-QB-xzxMc: quiz-normal 6/20,
+  // choose-word 7/20, connections 16/28, crossword 1/35 -- pooled numerator 30,
+  // denominator 103, ~29%.
+  const byGame = [
+    { gameId: 'quiz-normal', ...ZERO, answered: 20, correct: 6 },
+    { gameId: 'choose-word', ...ZERO, answered: 20, correct: 7 },
+    { gameId: 'connections', ...ZERO, boards: 7, groupsSolvedSum: 16 },
+    {
+      gameId: 'crossword',
+      ...ZERO,
+      boards: 5,
+      entriesCorrectSum: 1,
+      entriesWrongSum: 0,
+      entriesNotAttemptedSum: 34,
+    },
+  ]
+  assert.equal(pooledAccuracyPct(byGame), Math.round((30 / 103) * 100))
 })

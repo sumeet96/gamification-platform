@@ -53,26 +53,62 @@ export interface GamePlaySummary {
   pctCorrect: number | null // 0-100, rounded; null when the denominator is zero
 }
 
-export function playSummaryForGame(gameId: string, c: GameActivityCounts): GamePlaySummary {
+// The one definition of "correct" per game, as a raw (numerator, denominator) pair --
+// not yet turned into a percentage. Added so the dashboard's top-level "Accuracy" stat
+// (app/dashboard/page.tsx) can pool these across every game a student has played (sum
+// numerators, sum denominators, divide once) instead of averaging per-game percentages,
+// which would wrongly weight a 4-item Connections board the same as a 100-question quiz.
+// playSummaryForGame below is now a thin wrapper: it calls this and turns the ratio into
+// a rounded percentage. Do not reintroduce a second copy of these expressions anywhere
+// else -- this function is the only place "correct" is defined.
+export interface CorrectRatio {
+  numerator: number
+  denominator: number
+}
+
+export function correctRatioForGame(gameId: string, c: GameActivityCounts): CorrectRatio {
   switch (gameId) {
-    case 'connections': {
-      const played = c.guesses > 0 || c.boards > 0
-      const denom = 4 * c.boards
-      const pctCorrect = denom > 0 ? Math.round((c.groupsSolvedSum / denom) * 100) : null
-      return { played, pctCorrect }
-    }
-    case 'crossword': {
-      const played = c.checks > 0 || c.boards > 0
-      const denom = c.entriesCorrectSum + c.entriesWrongSum + c.entriesNotAttemptedSum
-      const pctCorrect = denom > 0 ? Math.round((c.entriesCorrectSum / denom) * 100) : null
-      return { played, pctCorrect }
-    }
-    default: {
+    case 'connections':
+      return { numerator: c.groupsSolvedSum, denominator: 4 * c.boards }
+    case 'crossword':
+      return {
+        numerator: c.entriesCorrectSum,
+        denominator: c.entriesCorrectSum + c.entriesWrongSum + c.entriesNotAttemptedSum,
+      }
+    default:
       // quiz-normal, quiz-rapid, choose-word, match, and the legacy 'unknown'
       // (pre-db/004) bucket all share the question_answered/is_correct vocabulary.
-      const played = c.answered > 0
-      const pctCorrect = c.answered > 0 ? Math.round((c.correct / c.answered) * 100) : null
-      return { played, pctCorrect }
-    }
+      return { numerator: c.correct, denominator: c.answered }
   }
+}
+
+export function playSummaryForGame(gameId: string, c: GameActivityCounts): GamePlaySummary {
+  const { numerator, denominator } = correctRatioForGame(gameId, c)
+  const pctCorrect = denominator > 0 ? Math.round((numerator / denominator) * 100) : null
+  switch (gameId) {
+    case 'connections':
+      return { played: c.guesses > 0 || c.boards > 0, pctCorrect }
+    case 'crossword':
+      return { played: c.checks > 0 || c.boards > 0, pctCorrect }
+    default:
+      return { played: c.answered > 0, pctCorrect }
+  }
+}
+
+// The dashboard's top-level "Accuracy" stat (app/dashboard/page.tsx), pooled across every
+// game the student has played. Sums each game's own numerator and denominator
+// (correctRatioForGame above -- the SAME definition the per-game tiles use, never a second
+// copy of it) and divides once, so a 4-item Connections board and a 100-question quiz
+// contribute proportionally to their size instead of being averaged as equal percentages.
+// Null (never 0) when nothing is countable yet, so the caller renders nothing rather than
+// a misleading "0%".
+export function pooledAccuracyPct(byGame: Array<{ gameId: string } & GameActivityCounts>): number | null {
+  const totals = byGame.reduce(
+    (acc, g) => {
+      const { numerator, denominator } = correctRatioForGame(g.gameId, g)
+      return { numerator: acc.numerator + numerator, denominator: acc.denominator + denominator }
+    },
+    { numerator: 0, denominator: 0 }
+  )
+  return totals.denominator > 0 ? Math.round((totals.numerator / totals.denominator) * 100) : null
 }

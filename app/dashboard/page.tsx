@@ -26,6 +26,7 @@ interface StatsOk {
   rounds_played: number
   continues: number
   sessions: number
+  accuracyPct: number | null
   lastPlayedAt: string | null
   byGame: Array<{
     gameId: string
@@ -165,7 +166,12 @@ export default async function DashboardPage() {
 
   const stats = statsData
   const name = meData.ok ? meData.name : null
-  const accuracy = stats.answered > 0 ? Math.round((stats.correct / stats.answered) * 100) : 0
+  // Pooled across every game the student has played (app/api/stats/route.ts's
+  // accuracyPct, from lib/games/play-summary.ts's correctRatioForGame) -- no longer
+  // lifetime question_answered/is_correct alone, which left Connections and Crossword
+  // activity out of this headline number even after the per-game tiles were fixed to
+  // read from their own event vocabulary (see that module's header). Null, not 0%, when
+  // the student has no countable activity at all.
   // Negative marking is real: gross is what was earned before penalties, net is what
   // was kept, and the gap between them is what negative marking actually cost.
   const gap = stats.gross - stats.net
@@ -248,7 +254,9 @@ export default async function DashboardPage() {
             </GlassPanel>
             <GlassPanel className="p-4 text-center">
               <p className="text-slate-400 text-xs uppercase font-semibold mb-1">Accuracy</p>
-              <p className="text-2xl font-black text-white">{accuracy}%</p>
+              <p className="text-2xl font-black text-white">
+                {stats.accuracyPct !== null ? `${stats.accuracyPct}%` : '—'}
+              </p>
             </GlassPanel>
             <GlassPanel className="p-4 text-center">
               <p className="text-slate-400 text-xs uppercase font-semibold mb-1">Continues</p>

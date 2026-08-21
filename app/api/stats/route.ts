@@ -1,7 +1,7 @@
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent } from '@/lib/auth/current-student'
 import { potentialForGame } from '@/lib/games/potential'
-import { playSummaryForGame } from '@/lib/games/play-summary'
+import { playSummaryForGame, pooledAccuracyPct } from '@/lib/games/play-summary'
 
 // GET /api/stats — lifetime totals for the signed-in student, read straight from the
 // events table. This is what makes the dashboard survive logout/login: session.ts state
@@ -153,27 +153,44 @@ export async function GET() {
     }
     const { last_played_at, by_game, ...rest } = row
     const potential = by_game.reduce((sum, g) => sum + potentialForGame(g.game_id, g.answered, g.boards), 0)
+    // One GameActivityCounts per game, built once and reused below by both
+    // pooledAccuracyPct (the headline "Accuracy" stat) and playSummaryForGame (the
+    // per-tile played/pctCorrect) -- same shape the db row already carries, just renamed
+    // to the camelCase field names those two functions expect.
+    const activity = by_game.map((g) => ({
+      gameId: g.game_id,
+      answered: g.answered,
+      correct: g.correct,
+      boards: g.boards,
+      guesses: g.guesses,
+      checks: g.checks,
+      groupsSolvedSum: g.groups_solved_sum,
+      entriesCorrectSum: g.entries_correct_sum,
+      entriesWrongSum: g.entries_wrong_sum,
+      entriesNotAttemptedSum: g.entries_not_attempted_sum,
+    }))
+    // Top-level "Accuracy" (app/dashboard/page.tsx) used to come from lifetime
+    // question_answered/is_correct alone, which -- same bug as the per-game tiles above --
+    // left Connections and Crossword activity out of the headline number entirely. It's now
+    // lib/games/play-summary.ts's pooledAccuracyPct: one ratio across every game the
+    // student has played, summing each game's own numerator/denominator
+    // (correctRatioForGame -- the same definition the tiles use, not a second copy of it)
+    // and dividing once. Deliberately NOT an average of per-game percentages, which would
+    // weight a 4-item Connections board the same as a 100-question quiz. Null (never 0%)
+    // when nothing is countable yet.
+    const accuracyPct = pooledAccuracyPct(activity)
     return Response.json({
       ok: true,
       ...rest,
       potential,
+      accuracyPct,
       lastPlayedAt: last_played_at,
       // played/pctCorrect come from lib/games/play-summary.ts's playSummaryForGame,
       // not from answered/correct directly -- Connections and Crossword never write
       // question_answered, so a naive `answered > 0` reads permanently unplayed for
       // both even after real play (see that module's header for the full bug).
-      byGame: by_game.map((g) => {
-        const summary = playSummaryForGame(g.game_id, {
-          answered: g.answered,
-          correct: g.correct,
-          boards: g.boards,
-          guesses: g.guesses,
-          checks: g.checks,
-          groupsSolvedSum: g.groups_solved_sum,
-          entriesCorrectSum: g.entries_correct_sum,
-          entriesWrongSum: g.entries_wrong_sum,
-          entriesNotAttemptedSum: g.entries_not_attempted_sum,
-        })
+      byGame: by_game.map((g, i) => {
+        const summary = playSummaryForGame(g.game_id, activity[i])
         return {
           gameId: g.game_id,
           answered: g.answered,
