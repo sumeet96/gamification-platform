@@ -1,0 +1,219 @@
+-- Migration 034: events_answer_commit_session_uidx -- a SECOND partial
+-- unique index on events, additive alongside the existing
+-- events_answer_commit_uidx (db/008), that drops student_id from the key.
+--
+-- DRAFT -- NOT YET APPLIED. Read-only work only; no DDL has been run against
+-- live Neon for this file. This header records the preflight probes already
+-- run (see PREFLIGHT below) and the exact statement a human should execute.
+--
+-- WHAT THIS CLOSES
+--
+-- Since commit 4271ea9, app/api/word/answer/route.ts and app/api/answer/route.ts
+-- can legitimately write a `question_answered` row with student_id = null
+-- (course_id nulled alongside it, per db/032's CHECK) when the authenticated
+-- student's course cannot be resolved -- "preserve anonymously" rather than
+-- drop the row. The existing events_answer_commit_uidx keys on
+-- (session_id, round, content_item_id, student_id, boards_completed): a
+-- student_id of null and a student_id of some real uuid are DIFFERENT values
+-- to that index, even under NULLS NOT DISTINCT (which only collapses NULL
+-- against NULL, never NULL against a real value). Concretely:
+--   1. item X answered in (session S, round R) -> row committed with
+--      student_id = null (transient course-resolution failure).
+--   2. app/api/word/question/route.ts's per-round exclusion used to filter on
+--      `student_id = student.id`, so it missed the null row and re-served X.
+--   3. The student answers X again; course resolution succeeds this time, so
+--      this row gets student_id = the real id.
+--   4. events_answer_commit_uidx does not fire -- (S, R, X, null, null) and
+--      (S, R, X, real_id, null) are different keys -- and the second insert
+--      commits. X is now scored twice for the same round.
+--
+-- The application-side fix for step 2 (app/api/word/question/route.ts, FIX 6)
+-- and an application-side INSERT ... WHERE NOT EXISTS guard for step 4
+-- (app/api/word/answer/route.ts and app/api/answer/route.ts, FIX 2/FIX 6) are
+-- both already shipped and do not depend on this file -- they close the
+-- SEQUENTIAL case above (steps 1-4 in order) without any schema change. What
+-- application code alone cannot close is a genuinely CONCURRENT pair of
+-- requests for the same item where one resolves to student_id = null and the
+-- other to student_id = real: both can pass the NOT EXISTS check before
+-- either commits, and only a database-enforced uniqueness constraint that
+-- does not distinguish student_id values can serialize that case. This file
+-- is that constraint.
+--
+-- WHY A SECOND INDEX, NOT ALTER THE EXISTING ONE
+--
+-- Migrations are additive only (AGENTS.md). Dropping and recreating
+-- events_answer_commit_uidx in place would leave a window -- however
+-- short -- with no unique constraint enforcing this shape at all, and would
+-- require the app's `on conflict (session_id, round, content_item_id,
+-- student_id, boards_completed)` clause to be rewritten in the SAME deploy
+-- as this migration (an ON CONFLICT clause with no matching unique index
+-- fails outright, exactly the trap db/033's header documents for its own
+-- sibling index). Adding a second, narrower index alongside the first has
+-- neither problem: both indexes enforce their own uniqueness independently
+-- and immediately on apply, the existing app keeps working unmodified
+-- (it still targets the OLD index by column list, which still exists), and
+-- the app-side ON CONFLICT rewrite to target THIS index's column list --
+-- (session_id, round, content_item_id, boards_completed), dropping
+-- student_id -- can ship as its own separate, later change, at which point
+-- the old index becomes redundant and can be retired in a follow-up
+-- migration. This file does not retire it.
+--
+-- NULLS NOT DISTINCT, MATCHING events_answer_commit_uidx
+--
+-- Same reasoning as db/008's own comment: without it, a NULL round or a NULL
+-- content_item_id (never happens for content_item_id, guarded by the WHERE
+-- clause; round is genuinely nullable, e.g. match's board-level rows have
+-- their own separate dedupe and never reach this index's WHERE predicate at
+-- all since they are `board_complete`, not `question_answered`) would each be
+-- treated as distinct from every other NULL, silently reopening exactly the
+-- gap this file exists to close.
+--
+-- WHY NOT CREATE INDEX CONCURRENTLY
+--
+-- Same reasoning as db/033's identical section: PREFLIGHT below confirms 181
+-- total events rows as of this writing -- a plain CREATE UNIQUE INDEX's
+-- ACCESS EXCLUSIVE lock is sub-millisecond at this size, not the
+-- "thousands of rows on the live write path" case that would justify it.
+-- Re-derive this decision (and use CREATE INDEX CONCURRENTLY IF NOT EXISTS as
+-- its own standalone statement, no surrounding do-block) if table size/
+-- traffic have materially changed by the time this is applied.
+--
+-- APPLY ORDER
+--
+-- CORRECTED 21 Aug 2026 (adversarial review): this section previously said
+-- the migration "can be applied independently, at any time." That was false
+-- and dangerous. Verified failure scenario:
+--
+-- Two concurrent POST /api/word/answer (or /api/answer) for the same
+-- (session_id, round, item_id). Request A's resolveCurrentStudentCourseId()
+-- returns 'no-enrollment' so it writes student_id = null; request B resolves
+-- and writes the real id. Both pass the app's `where not exists (...)` guard
+-- (a same-session/round/item application-level check, distinct from either
+-- index). A commits. B's row violates THIS FILE'S new
+-- events_answer_commit_session_uidx (student_id dropped from the key), but
+-- B's own `on conflict (session_id, round, content_item_id, student_id,
+-- boards_completed)` clause still names the OLD events_answer_commit_uidx as
+-- its arbiter -- a DIFFERENT index than the one that actually collided.
+-- Postgres only suppresses a conflict against the index an ON CONFLICT
+-- clause names; it does not know to treat a violation of some OTHER unique
+-- index as "do nothing" too, so it raises 23505 instead. Before this
+-- migration's companion app fix, `insertAnswerAtomic`
+-- (lib/game/answer-commit.ts) classified any 23505 as 'error' (it only
+-- special-cased 23503), so this became a hard 500 ("failed to record
+-- answer") at app/api/word/answer/route.ts:273 (identically in
+-- app/api/answer/route.ts) -- and B's answer was never logged. That is the
+-- OPPOSITE of what this index exists to guarantee: an idempotent 409 replay,
+-- not a lost event. Applying this file against an app still on that old
+-- classification converts the very race this migration targets into exactly
+-- the failure it is meant to close.
+--
+-- The fix ships as part of the same change as this corrected comment:
+-- `insertAnswerAtomic` now classifies 23505 as 'conflict' (matching the
+-- existing 'do nothing' semantics regardless of which of the two indexes
+-- actually arbitrated), and the idempotent-replay lookup
+-- (`findCommittedAnswer`) returns the ORIGINAL committed row's values exactly
+-- as it already does for an ordinary same-index conflict.
+--
+-- BINDING RULE: this app fix MUST BE DEPLOYED TO VERCEL AND CONFIRMED LIVE
+-- BEFORE this index is created against Neon. This file has no ordering
+-- dependency on db/031/032/033 (it touches neither course_id nor
+-- group_solved) -- that part of the original claim stands -- but it is NOT
+-- independent of the app's own 23505 handling, and must not be applied until
+-- that handling is live. The app-side ON CONFLICT rewrite that actually
+-- TARGETS this index (dropping student_id from the column list in
+-- lib/game/answer-commit.ts's callers, so the old index can eventually be
+-- retired) remains a separate, LATER change -- that rewrite is still not a
+-- prerequisite for applying this file, only the 23505 reclassification is.
+-- This file stays a DRAFT, NOT APPLIED, until both the app fix is confirmed
+-- live and a human runs the CREATE UNIQUE INDEX statement below.
+--
+-- IDEMPOTENT
+--
+-- `create unique index if not exists` -- safe to re-run after a successful
+-- apply.
+--
+-- WHAT THIS FILE DELIBERATELY DOES NOT DO
+--
+-- * Does not touch or drop events_answer_commit_uidx (db/008) -- see WHY A
+--   SECOND INDEX above.
+-- * Does not change any application code -- the app keeps targeting the OLD
+--   index's column list in its ON CONFLICT clauses until a separate,
+--   later change switches it over.
+-- * No column changes, no backfill -- every column this index covers already
+--   exists.
+--
+-- PREFLIGHT -- READ-ONLY, ALREADY RUN against the live pilot DB, 21 Aug 2026:
+--
+--   select indexname, indexdef from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_commit_uidx';
+--     -- ran; confirmed the CURRENT live definition this file adds a sibling
+--     -- to: CREATE UNIQUE INDEX events_answer_commit_uidx ON public.events
+--     -- USING btree (session_id, round, content_item_id, student_id,
+--     -- boards_completed) NULLS NOT DISTINCT WHERE ((event_type =
+--     -- 'question_answered'::text) AND (content_item_id IS NOT NULL))
+--
+--   select indexname from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_commit_session_uidx';
+--     -- ran; returned zero rows -- no index of this name exists yet.
+--
+--   select session_id, round, content_item_id, count(*) as n,
+--          array_agg(student_id) as student_ids, array_agg(id) as event_ids
+--   from events
+--   where event_type = 'question_answered' and content_item_id is not null
+--   group by session_id, round, content_item_id
+--   having count(*) > 1;
+--     -- ran; returned zero rows -- the exact failure shape described above
+--     -- (the same item answered twice in one session+round, under any
+--     -- student_id) has NOT yet occurred in the live pilot data. This
+--     -- migration closes a real, verified gap, not a hypothetical -- it
+--     -- just has not fired yet.
+--
+--   select session_id, round, content_item_id, boards_completed, count(*) as n
+--   from events
+--   where event_type = 'question_answered' and content_item_id is not null
+--   group by session_id, round, content_item_id, boards_completed
+--   having count(*) > 1;
+--     -- ran; returned zero rows -- confirms the NEW index's own key shape
+--     -- (dropping student_id) would not fail to build today: no existing
+--     -- rows would violate it.
+--
+--   select game_type, event_type, count(*) as n
+--   from events where student_id is null
+--   group by game_type, event_type order by n desc;
+--     -- ran; returned exactly one row: game_type=null, event_type=
+--     -- 'session_start', n=13 -- the 13 pre-pilot null-student_id rows
+--     -- AGENTS.md documents are all session_start rows (client-side,
+--     -- unauthenticated by design), not question_answered rows.
+--     -- preserve-anonymously has not yet fired for a real answer commit in
+--     -- this dataset; the race window closed here is real but unexercised
+--     -- so far.
+--
+--   select count(*) as n from events;
+--     -- ran; returned 181 -- see WHY NOT CREATE INDEX CONCURRENTLY above.
+
+create unique index if not exists events_answer_commit_session_uidx
+  on events (session_id, round, content_item_id, boards_completed)
+  nulls not distinct
+  where event_type = 'question_answered' and content_item_id is not null;
+
+-- Verify after running (read-only, safe to run anytime).
+--
+--   select indexname, indexdef from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_commit_session_uidx';
+--     -- expect one row: CREATE UNIQUE INDEX events_answer_commit_session_uidx
+--     -- ON public.events USING btree (session_id, round, content_item_id,
+--     -- boards_completed) NULLS NOT DISTINCT WHERE ((event_type =
+--     -- 'question_answered'::text) AND (content_item_id IS NOT NULL))
+--
+--   select session_id, round, content_item_id, boards_completed, count(*) as n
+--   from events
+--   where event_type = 'question_answered' and content_item_id is not null
+--   group by session_id, round, content_item_id, boards_completed
+--   having count(*) > 1;
+--     -- expect zero rows -- the index itself now makes this permanently true
+--     -- going forward, for every writer of this table (quiz, choose-word,
+--     -- AND match's per-pair rows, which already never collide on this
+--     -- shape -- see this file's own header discussion in the code review
+--     -- for why boards_completed alone already disambiguates match's
+--     -- legitimate same-item-twice-per-round writes independent of
+--     -- student_id).

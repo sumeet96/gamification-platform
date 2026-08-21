@@ -210,14 +210,28 @@ export async function POST(req: Request) {
       'answer'
     )
 
+    // FIX 6 (adversarial review, 21 Aug 2026, shared defect with
+    // app/api/word/answer/route.ts -- see that file's identical comment for
+    // the full reasoning): `on conflict` alone no longer catches a double
+    // score once a preserve-anonymously row (student_id null, added by
+    // 4271ea9) can exist for this same (session_id, round, item) -- the
+    // uidx keys on student_id too, so a null-student row and a real-student
+    // row for the same item are different keys to it. The `where not
+    // exists (...)` below is an additional, application-level guard on
+    // session_id + round + content_item_id alone (any student_id), run
+    // inside this one INSERT statement so it does not reopen the
+    // SELECT-then-INSERT race FIX 2 above closed. It closes the sequential
+    // case (an earlier commit must already be visible before this item can
+    // be re-served/re-submitted); the remaining narrow concurrent case is
+    // closed properly by db/034 (DRAFT, NOT YET APPLIED), which drops
+    // student_id from events_answer_commit_uidx's key.
     const insertAnswerEvent = (studentId: string | null) =>
       sql`
         insert into events
           (session_id, student_id, course_id, event_type, game_type, mode, lever, round, question_id,
            content_item_id, selected_option, difficulty_level, time_limit, time_taken_ms,
            is_correct, points_delta, negative_applied, net_after)
-        values
-          (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'question_answered', ${gameId},
+        select ${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'question_answered', ${gameId},
            ${typeof body.mode === 'string' ? body.mode : null},
            ${serverLever},
            ${round},
@@ -225,7 +239,15 @@ export async function POST(req: Request) {
            ${typeof body.difficulty_level === 'number' ? body.difficulty_level : null},
            ${serverTimeLimit},
            ${typeof body.time_taken_ms === 'number' ? body.time_taken_ms : null},
-           ${correct}, ${pointsDelta}, ${!correct}, ${netAfter})
+           ${correct}, ${pointsDelta}, ${!correct}, ${netAfter}
+        where not exists (
+          select 1 from events e2
+          where e2.event_type = 'question_answered'
+            and e2.game_type = ${gameId}
+            and e2.session_id = ${sessionId}
+            and e2.round is not distinct from ${round}
+            and e2.content_item_id = ${itemId}
+        )
         on conflict (session_id, round, content_item_id, student_id, boards_completed)
           where event_type = 'question_answered' and content_item_id is not null
           do nothing
@@ -254,7 +276,7 @@ export async function POST(req: Request) {
       // is the exact bug this fix exists to prevent. The extra fields here
       // are additive so a future client update can use them without a
       // breaking change to this contract.
-      const recorded = await findCommittedAnswer(sql, sessionId, round, itemId, commit.studentIdUsed, 'answer')
+      const recorded = await findCommittedAnswer(sql, sessionId, round, itemId, gameId, commit.studentIdUsed, 'answer')
       if (recorded) {
         return Response.json(
           {

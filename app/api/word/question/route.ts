@@ -199,8 +199,37 @@ export async function GET(req: Request) {
   // committed row per session/round/item). Scoped to this session+round
   // only, never the student's whole history -- a whole-history hard
   // exclusion is exactly the mistake match/board.ts's header documents and
-  // rejected (starves a student permanently at this pool size). Keyed on the
-  // AUTHENTICATED student, never anything from the request body.
+  // rejected (starves a student permanently at this pool size).
+  //
+  // FIX 6 (adversarial review, 21 Aug 2026): this used to ALSO filter on
+  // `student_id = student.id`, which is exactly what let a preserve-
+  // anonymously row (student_id null, added when 4271ea9 taught
+  // app/api/word/answer/route.ts to null student_id + course_id together on a
+  // course-resolution failure) evade this exclusion -- the row is real and
+  // belongs to this same authenticated request, but its stored student_id no
+  // longer matches `student.id`, so it silently dropped out of the WHERE
+  // clause and the item got served (and answered, and SCORED) a second time
+  // in the same round. `events_answer_commit_uidx` doesn't catch the replay
+  // either: a null student_id and a real one are different key values, not
+  // duplicates, even under NULLS NOT DISTINCT (see db/034 draft).
+  //
+  // The fix keys this exclusion on (session_id, round) alone -- no student_id
+  // filter at all -- so it matches the anonymized row regardless of what its
+  // student_id column holds. session_id is client-generated
+  // (crypto.randomUUID(), lib/game/game-context.tsx) and NOT authenticated:
+  // it is not signed, not tied to the session cookie, and nothing stops a
+  // hand-crafted request from sending an arbitrary string. That is still safe
+  // here, for two reasons verified against the code, not assumed: (1) a
+  // 122-bit random UUID cannot be practically guessed, so an unrelated
+  // student's row cannot be found this way by accident or by brute force, and
+  // (2) even a deliberately-shared session_id between two real students only
+  // ever makes this exclusion MORE conservative -- it can cause a false
+  // "already answered" (an availability annoyance, self-inflicted by whoever
+  // shared it) but can never let an item be served that was genuinely never
+  // answered, and can never help either student see more of another
+  // student's data than "an item id is currently excluded." It is not
+  // safe to use as an identity/authorization boundary anywhere else, only as
+  // a correlation key for this student's own already-authenticated request.
   let answeredThisRound = new Set<string>()
   try {
     const answered = (await sql`
@@ -208,7 +237,6 @@ export async function GET(req: Request) {
       from events
       where event_type = 'question_answered'
         and game_type = 'choose-word'
-        and student_id = ${student.id}
         and session_id = ${sessionId}
         and round = ${round}
         and content_item_id is not null

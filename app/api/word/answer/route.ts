@@ -191,6 +191,27 @@ export async function POST(req: Request) {
   // id` against db/008's events_answer_commit_uidx. See
   // lib/game/answer-commit.ts's insertAnswerAtomic for the three-way outcome
   // classification this shares with app/api/answer/route.ts.
+  //
+  // FIX 2 (adversarial review, 21 Aug 2026): `on conflict` alone stopped
+  // catching a real double-score once a preserve-anonymously row could exist
+  // for this same (session_id, round, item) under student_id = null --
+  // events_answer_commit_uidx keys on student_id too, so a null-student row
+  // and this attempt's real-student row are different keys to that index and
+  // both insert. The `where not exists (...)` below is an ADDITIONAL,
+  // application-level guard scoped to session_id + round + content_item_id
+  // ALONE (any student_id, any game_type other than this one excluded
+  // explicitly) -- it runs inside this single INSERT statement, so it closes
+  // the sequential case this defect actually depends on (an earlier commit
+  // must already be visible, i.e. committed, before this route can even be
+  // asked to re-serve the item -- see app/api/word/question/route.ts's FIX 6)
+  // without reopening the SELECT-then-INSERT race the atomic redesign above
+  // exists to prevent: a genuinely CONCURRENT pair of requests that both pass
+  // this NOT EXISTS check before either commits is still resolved by the
+  // pre-existing `on conflict` arbiter for same-student_id pairs, and remains
+  // a narrow gap only for concurrent+differing-student_id-outcome pairs --
+  // closed properly by widening events_answer_commit_uidx itself to drop
+  // student_id from its key (db/034, DRAFT, NOT YET APPLIED). Defence in
+  // depth, not a replacement for that migration.
   const insertAnswerEvent = (studentId: string | null) =>
     sql`
       insert into events
@@ -198,11 +219,18 @@ export async function POST(req: Request) {
          content_item_id, selected_option, submitted_text, adapt_granularity,
          difficulty_level, time_limit, time_taken_ms,
          is_correct, points_delta, negative_applied, net_after)
-      values
-        (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'question_answered', 'choose-word', ${mode}, ${lever}, ${round},
+      select ${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'question_answered', 'choose-word', ${mode}, ${lever}, ${round},
          ${itemId}, ${null}, ${selectedText}, 'item',
          ${difficultyLevel}, ${timeLimit}, ${timeTakenMs},
-         ${correct}, ${pointsDelta}, ${!correct}, ${netAfter})
+         ${correct}, ${pointsDelta}, ${!correct}, ${netAfter}
+      where not exists (
+        select 1 from events e2
+        where e2.event_type = 'question_answered'
+          and e2.game_type = 'choose-word'
+          and e2.session_id = ${sessionId}
+          and e2.round is not distinct from ${round}
+          and e2.content_item_id = ${itemId}
+      )
       on conflict (session_id, round, content_item_id, student_id, boards_completed)
         where event_type = 'question_answered' and content_item_id is not null
         do nothing
@@ -219,7 +247,7 @@ export async function POST(req: Request) {
     // on the failure path into a terminal 'duplicateAnswer' phase) keeps its
     // current behaviour unchanged -- the extra fields are additive for a
     // future client update, not a contract break today.
-    const recorded = await findCommittedAnswer(sql, sessionId, round, itemId, commit.studentIdUsed, 'word/answer')
+    const recorded = await findCommittedAnswer(sql, sessionId, round, itemId, 'choose-word', commit.studentIdUsed, 'word/answer')
     if (recorded) {
       return Response.json(
         {

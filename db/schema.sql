@@ -174,6 +174,42 @@ create unique index if not exists events_answer_commit_uidx
   nulls not distinct
   where event_type = 'question_answered' and content_item_id is not null;
 
+-- db/034_add_answer_commit_session_uidx.sql: DRAFT, NOT YET APPLIED -- see
+-- that file for the full write-up and the read-only preflight already run
+-- against live Neon (0 existing (session_id, round, content_item_id) dupes
+-- under ANY student_id, 0 dupes under this narrower key, 181 events rows
+-- total, the 13 pre-pilot null-student_id rows are all session_start, none
+-- question_answered). ADDITIVE alongside events_answer_commit_uidx above, not
+-- a replacement of it -- dropping student_id from the key is what closes the
+-- gap where a preserve-anonymously row (student_id null, course_id null,
+-- since commit 4271ea9) and a same-item real-student_id row for the same
+-- (session_id, round) read as different keys to the OLD index and both
+-- insert, double-scoring the item. The app's `on conflict` clauses keep
+-- targeting the OLD index's column list until a separate, later change
+-- switches them to this one -- see that file's APPLY ORDER section.
+--
+-- DELIBERATELY NOT FOLDED IN HERE AS EXECUTABLE DDL, unlike every other
+-- applied index in this file -- same treatment as db/032's CHECK constraint
+-- below (events_course_attribution) and for the same reason: db/034 carries
+-- its own explicit apply-order gate (that file's corrected APPLY ORDER
+-- section), namely that the app's 23505-as-'conflict' classification
+-- (lib/game/answer-commit.ts's insertAnswerAtomic) must be deployed and
+-- confirmed live BEFORE this index is created -- creating it first converts
+-- the very race it targets into a hard 500 plus a lost event against the
+-- currently-deployed app. `docs/architecture/data-layer.md` names this file
+-- canonical; a future preflight or a `psql "$DATABASE_URL" -f db/schema.sql`
+-- reader must not be able to conclude this index already exists live from
+-- reading this file, and inlining the `create unique index` statement here
+-- (even behind an `if not exists` guard) would let it draw exactly that
+-- wrong conclusion -- and, worse, `psql -f` would actually create it,
+-- unordered, the next time this file is applied. This comment stays in the
+-- present tense on purpose, unlike a past-tense "was applied" that would
+-- misstate the live database's actual state. Once db/034 is confirmed
+-- applied against live Neon, replace this comment with the folded-in
+-- `create unique index if not exists events_answer_commit_session_uidx`
+-- statement -- see db/034_add_answer_commit_session_uidx.sql directly for the
+-- exact statement.
+
 do $$
 begin
   if not exists (

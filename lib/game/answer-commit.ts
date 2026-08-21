@@ -160,9 +160,50 @@ export async function insertAnswerAtomic(
         const rows = await insert(null)
         return { outcome: rows.length > 0 ? 'inserted' : 'conflict', studentIdUsed: null }
       } catch (retryErr) {
+        // Same 23505 reasoning as the primary attempt below -- the retry's
+        // own insert can independently collide with an existing null-student
+        // row for this key, and once db/034 is applied that collision can
+        // surface as a raised 23505 (a different index than the retry's own
+        // ON CONFLICT arbiter fired) rather than a suppressed "do nothing".
+        // Still a conflict, not a lost answer.
+        if (retryErr instanceof NeonDbError && retryErr.code === '23505') {
+          return { outcome: 'conflict', studentIdUsed: null }
+        }
         console.error(`${logLabel}: retry insert with null student_id also failed`, retryErr)
         return { outcome: 'error', studentIdUsed: null }
       }
+    }
+    // 23505 (unique_violation): this INSERT is used by exactly two callers
+    // (app/api/answer/route.ts, app/api/word/answer/route.ts) and both write
+    // ONLY `question_answered` rows through it. The only unique indexes that
+    // can ever arbitrate a `question_answered` row are db/008's
+    // events_answer_commit_uidx (live, named in this insert's own ON
+    // CONFLICT clause) and, once db/034 is applied,
+    // events_answer_commit_session_uidx (a narrower key on the SAME columns
+    // minus student_id) -- both exist for the identical purpose of rejecting
+    // a second scored commit for a key that already has one. Unlike the
+    // 23503 branch above, no constraint-name disambiguation is needed: there
+    // is no OTHER, unrelated meaning a 23505 on this specific insert could
+    // have, because this insert's column list and WHERE clause are fixed and
+    // never touch any other unique-constrained table. Concretely, this is
+    // the case db/034 exists to close: request A commits with student_id =
+    // null, request B resolves the real student_id and passes the `where not
+    // exists` guard (a different session/round/item pairing check) and this
+    // same on-conflict-do-nothing insert, but B's row collides with A's under
+    // the NEW narrower index while B's own ON CONFLICT clause still names the
+    // OLD (wider) index as its arbiter -- Postgres does not suppress an error
+    // against an index the statement did not name, so it raises 23505 instead
+    // of silently doing nothing. Treating that as 'error' would turn the
+    // exact race this migration targets into a hard 500 plus a lost event
+    // the moment db/034 is applied (see that file's corrected APPLY ORDER
+    // section) -- classifying it as 'conflict' instead makes the idempotent
+    // 409 replay path fire whichever index actually arbitrated, matching the
+    // behaviour callers already get from a suppressed "do nothing". This can
+    // never mask a genuine defect because a 23505 is Postgres's own assertion
+    // that a matching row already exists -- there is nothing behind it for
+    // the caller to have handled differently.
+    if (err instanceof NeonDbError && err.code === '23505') {
+      return { outcome: 'conflict', studentIdUsed: studentId }
     }
     console.error(`${logLabel}: event insert failed`, err)
     return { outcome: 'error', studentIdUsed: studentId }
@@ -180,14 +221,45 @@ export interface CommittedAnswer {
 /**
  * Looks up the row that won a 'conflict' outcome above, so the caller can
  * make its duplicate response idempotent (same correct/pointsDelta/netAfter
- * the original commit returned) instead of a bare rejection. Keyed on
- * exactly the same tuple as the unique index, using `studentIdUsed` -- the
- * student_id THIS request's own insert attempt used, not necessarily the
- * caller's original studentIdForInsert (see insertAnswerAtomic's FK-retry
- * comment) -- so this can never surface a row committed under a different
- * identity. `boards_completed is null` narrows to quiz/choose-word rows
- * specifically (match's board rows share the same index but are never
- * looked up through this module -- see the file header).
+ * the original commit returned) instead of a bare rejection. `boards_completed
+ * is null` narrows to quiz/choose-word rows specifically (match's board rows
+ * share the same index but are never looked up through this module -- see the
+ * file header).
+ *
+ * FIX (adversarial review, 21 Aug 2026, same defect as
+ * app/api/word/question/route.ts's FIX 6): this used to also filter on
+ * `student_id is not distinct from studentIdUsed`, which is exactly what made
+ * this lookup MISS the winning row whenever a 'conflict' outcome came from
+ * insertAnswerAtomic's SELECT-WHERE-NOT-EXISTS guard finding an EARLIER row
+ * under a DIFFERENT student_id (typically: an earlier attempt preserved
+ * anonymously with student_id null, this attempt resolved to the real
+ * student_id) -- the two rows describe the same session+round+item, but a
+ * student_id-scoped lookup treats them as different keys and returns null,
+ * degrading a would-be idempotent replay into a bare rejection. Scoped now to
+ * (session_id, round, content_item_id, game_type, boards_completed is null),
+ * which is exactly the tuple that actually identifies "one commit for this
+ * playthrough's item" regardless of which student_id value won -- see
+ * app/api/word/question/route.ts's FIX 6 comment for why session_id is safe
+ * to use this way (client-generated but 122-bit random, and a shared value
+ * can only make matching MORE conservative, never leak a different student's
+ * row into a context that wasn't already theirs). `studentIdUsed` is kept as
+ * a parameter for the call sites' logging symmetry and in case a future
+ * caller wants it, but no longer narrows the query. `order by created_at asc
+ * limit 1` is defensive determinism (the FIRST commit is definitionally the
+ * one that won any conflict), not a correctness requirement given the
+ * dedupe guards upstream should never let more than one row exist here.
+ *
+ * `game_type` (adversarial review, 21 Aug 2026): the insert guard that
+ * creates the conflict this function looks up already scopes on game_type
+ * (see both call sites' `where not exists (... and e2.game_type = ...)`), but
+ * this lookup never did. No live collision today -- quiz draws `kind='mcq'`,
+ * choose-word draws `kind='term_definition'`, and match's rows always carry a
+ * non-null `boards_completed` so they never match this query's `boards_completed
+ * is null` filter -- but the gap is real: the moment a second game writes
+ * `question_answered` rows off the term pool with a null `boards_completed`
+ * (exactly the shape app/api/word/answer/route.ts already uses), a 409 for
+ * ONE game could echo the OTHER game's `points_delta` / `net_after` for the
+ * same session+round+item. Required, not optional, from both call sites.
  *
  * Returns null on a lookup error OR a genuine miss (e.g. the conflicting row
  * was deleted between the insert and this read) -- callers must fall back to
@@ -198,9 +270,11 @@ export async function findCommittedAnswer(
   sessionId: string,
   round: number | null,
   itemId: string,
+  gameType: string,
   studentIdUsed: string | null,
   logLabel: string
 ): Promise<CommittedAnswer | null> {
+  void studentIdUsed
   try {
     const rows = (await sql`
       select is_correct, points_delta, net_after
@@ -209,8 +283,9 @@ export async function findCommittedAnswer(
         and session_id = ${sessionId}
         and round is not distinct from ${round}
         and content_item_id = ${itemId}
-        and student_id is not distinct from ${studentIdUsed}
+        and game_type = ${gameType}
         and boards_completed is null
+      order by created_at asc
       limit 1
     `) as Array<{ is_correct: boolean | null; points_delta: number | null; net_after: number | null }>
     if (rows.length === 0) return null
