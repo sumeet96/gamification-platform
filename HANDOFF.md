@@ -2641,3 +2641,110 @@ Needs a prior transient failure to trigger. Also open: `lib/game/round-lever.ts:
 generous time window than earned when a row is anonymised, and crossword's `'no-enrollment'` path
 still anonymises. Slice 4b — the course selector — remains unbuilt, still pinned to
 `order by enrolled_at asc limit 1`.
+
+## 42. The migrations land, and the dashboard turns out to have been lying (21 Aug 2026, later)
+
+Section 41 covered building slice 4a. This covers applying it, deploying it, and what playing the
+game for ten minutes found that no test had. Commits `bc05688`, `559bd91` and the three dashboard
+fixes between them.
+
+### The migrations went in, and the verification was worth more than the migrations
+
+`db/031`, `db/033`, deploy, then `db/032` — the order held, and each step was probed read-only rather
+than assumed. `db/032` came back `convalidated = true` with `forbidden_shape` at zero.
+
+Then the real check: a human played Connections and Crossword in production. **48 events, every one
+carrying `student_id` and `course_id = 8`, exactly four `group_solved` rows per completed board and no
+duplicates.** The preserve-anonymously fallback never had to fire, and `db/033`'s unique index did the
+job the pruned advisory lock had not.
+
+That is the first end-to-end confirmation that the event log can attribute a row to a course. It is
+also the moment three other defects surfaced, none of which any of 614 tests had noticed.
+
+### One root cause, three symptoms, all in the read path
+
+The tiles said "Not played yet" for games that had just been played. The headline Accuracy ignored
+them. "Last played" was frozen on 16 Aug.
+
+All three were the same line of thinking: a metric computed from `event_type = 'question_answered'`,
+which **Connections and Crossword never emit**. They emit `guess_submitted` / `group_solved` /
+`board_complete` and `check_spent` / `board_complete`.
+
+The tell was already in the file. A comment in `app/api/stats/route.ts` recorded an earlier fix
+("Package A5 FIX 3") that had widened the **points** sum to include `group_solved` — and left the
+**answered** counter narrow. Half a fix, sitting there for weeks, which is exactly why the totals
+looked right while the tiles looked empty. Nobody had opened the dashboard after playing a board game.
+
+The three were fixed into ONE definition rather than three agreeing queries: `correctRatioForGame`
+returns `{numerator, denominator}`, `playSummaryForGame` rounds it for the tiles, `pooledAccuracyPct`
+pools it for the headline, `lastPlayedAt` shares the play-event vocabulary. The headline cannot drift
+from the tiles because both read the same function.
+
+Two judgment calls inside that worth keeping:
+
+- **"% correct" cannot be one arithmetic across six games.** It is defined as *proportion of available
+  items answered correctly*: `is_correct` over `question_answered` for quiz/word/match,
+  `groups_solved / (4 × boards)` for connections, `entries_correct / (correct + wrong + not_attempted)`
+  for crossword. Crossword counts unattempted cells against you — offered to the user, not overturned.
+- **The headline is a pooled ratio, not an average of the six percentages.** Averaging would weight a
+  four-group board the same as a twenty-question quiz.
+- **`round_stop` is not play.** For this student it fired one second AFTER `board_complete`, so
+  counting it would have reported the moment they declined another round.
+
+### The double-score path, and the bigger hole underneath it
+
+`app/api/word/question/route.ts` excluded items already answered in the current `(session_id, round)`
+but filtered on `student_id`. Since `4271ea9` a row can legitimately carry `student_id = null`. Such a
+row dropped out of the exclusion, the item was re-served in the same round, and
+`events_answer_commit_uidx` did not catch the second answer either — under `NULLS NOT DISTINCT` a null
+`student_id` is a different key. It scored twice.
+
+Closed at both layers, because a serve-side fix alone leaves a hand-crafted request able to
+double-score. Live probes confirmed **zero pre-existing duplicates** in the pilot data and that the 13
+null-`student_id` rows are all `session_start` — the defect never fired.
+
+**But the review found something larger while checking the fix.** `session_id` is generated
+client-side (`lib/game/game-context.tsx:123`, `crypto.randomUUID()` in `sessionStorage`) and sent as an
+unvalidated string — no signature, no cookie tie. The entire per-round answer dedupe rests on it, so
+**a client that rotates its `session_id` can re-answer and re-score the same item without limit.**
+Verified pre-existing and not widened by the fix, but it is a larger scoring hole than the one closed,
+and it sits under the dataset that is the deliverable. It is the top open item; it was deliberately not
+attempted as a wrap-up because it touches every answer path and needs its own review and browser run.
+
+### `db/034`, and a migration header that lied
+
+The fix drafted `db/034` (a second unique index dropping `student_id` from the key). Its header said it
+"can be applied independently, at any time". Review proved that false: applying it before the app knew
+about it means B's row violates the NEW index while B's `ON CONFLICT` names the OLD one as arbiter, so
+Postgres raises `23505` rather than suppressing it, `insertAnswerAtomic` classified only `23503`, and
+the student gets a 500 with the event lost.
+
+Fixed by classifying `23505` as `'conflict'` — safe because, unlike `23503` (ambiguous since `events`
+gained a second FK), a `23505` on that one fixed statement has exactly one meaning. `db/034` remains
+unapplied; its gate is now cleared but it only closes a narrow concurrent race.
+
+### The canonical schema was wrong in six places
+
+`db/schema.sql` is named canonical by `docs/architecture/data-layer.md:34`, and a reviewer pointed out
+the hazard: a preflight that reads it instead of the catalogue draws the wrong conclusion. It said
+`db/033` was a draft (applied), that `db/011`/`db/013`/`db/014` were unapplied (connections and
+crossword run in production), and that crossword was `enabled: false` (it is true). `db/032`'s block
+even carried its own instruction to fold the constraint in once applied — a condition that had by then
+been met.
+
+All corrected in `559bd91` against read-only probes of `pg_indexes`, `pg_constraint` and
+`information_schema`, never against the file's own comments. **Do not trust a status comment as
+evidence of status.**
+
+### Agent-behaviour notes
+
+- **A subagent died mid-task on a session limit and wrote nothing.** Confirmed by grepping for the
+  specific edits it would have made, rather than assuming either way. The re-dispatched agent started
+  from a clean tree.
+- **Three more incomplete specs**, all caught by instructing the builder to sweep instead of working a
+  list: 2 FK sites named when there were 6; 3 named as a "floor" that missed `app/api/events/route.ts`;
+  and a builder reporting 13 insert sites where a reviewer's sweep found 15.
+- **A builder that undercounted still produced correct work** — the 15-vs-13 discrepancy was in the
+  report, not the code. Read reports as claims.
+- **A subagent reported "another process is concurrently editing these files".** It was reading a
+  previous agent's completed work. Agents ran strictly in sequence all session.

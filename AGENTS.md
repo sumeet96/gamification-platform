@@ -116,20 +116,22 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
   retired, never deleted, because `events.content_item_id` would otherwise dangle and the event log
   is the deliverable. **This is a convention the database does not enforce** — there is no FK from
   `events` to `content_items` (verified 15 Aug 2026); a delete will succeed silently. `events` has
-  an FK to `students`, which is why a student cannot be deleted while their events exist, and — once
-  `db/031` is applied — a second one to `courses`. It was exactly one FK until then.
+  an FK to `students`, which is why a student cannot be deleted while their events exist, and since
+  `db/031` (applied 21 Aug 2026) a second one to `courses`. `23503` is therefore no longer
+  unambiguously a `student_id` violation — disambiguate on constraint name via `lib/db/fk-violation.ts`.
 - **Any claim destined for the paper cites a source in `docs/literature/` or is marked unverified.**
 - **Read the transcript, not the summary.** Anything stated as a supervisor decision cites a file in
   `docs/meeting/`. Five drifts were found on 30 Jul by re-reading one.
 - **When a design decision changes, delete the machinery it obsoleted** — except where `DECISIONS.md`
   says otherwise (the adaptive lever is parked deliberately, not dead).
 - **Exercise the artifact against real data before believing a package is done.** Static review and
-  unit tests are necessary and not sufficient. **Five** packages have passed every static check
+  unit tests are necessary and not sufficient. **Six** packages have passed every static check
   while broken: A1 locked a student out after 8 boards, A3 computed a value and never sent it, A5
   passed eleven live API checks while unplayable, signup's stray `required` attributes stopped
   the form ever reaching the network, and an advisory lock inside an unreferenced CTE was pruned
-  dead by Postgres while 608 tests passed over it. **API-level verification is structurally blind
-  to UI failure — open a browser**; `spike-data/browser-walkthrough.mjs` and `student-crossword-walkthrough.mjs`
+  dead by Postgres while 608 tests passed over it, and the dashboard reported three metrics wrong for
+  weeks because nobody opened it after playing a board game. **API-level verification is structurally
+  blind to UI failure — open a browser**; `spike-data/browser-walkthrough.mjs` and `student-crossword-walkthrough.mjs`
   drive both flows (gitignored).
 - **An over-rejecting validator is not automatically the safe direction.** A guard that is too
   strict destroys yield as surely as a loose one lets bad data through. Check yield, not just
@@ -141,7 +143,7 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 ## Conventions
 
 - `npm test` runs `node --test tests/*.test.ts`. **No external test framework** — do not add vitest
-  or jest. 614 tests as of 21 Aug 2026. `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
+  or jest. 641 tests as of 21 Aug 2026. `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
 - Prefer small, verifiable increments. Match the existing style; do not reformat unrelated files.
 - Both adaptivity levers must never be active at once, enforced structurally: games consume
   `resolveLever()` from `lib/game/engine.ts` and never branch on `config.lever` themselves.
