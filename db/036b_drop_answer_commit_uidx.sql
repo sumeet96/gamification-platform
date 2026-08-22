@@ -1,0 +1,136 @@
+-- Migration 036b: drops db/008's events_answer_commit_uidx -- step 4 of the
+-- migration sequence in docs/architecture/answer-scoring-anchor-design.md
+-- (revision 2). The last step of the db/008 -> v2 index swap db/036a began;
+-- after this file, quiz's ON CONFLICT clause resolves to
+-- events_answer_commit_v2_uidx alone, with no further app change required
+-- (see db/036a's header for why pkg 0's amended predicate already infers
+-- both indexes and therefore survives this drop unmodified).
+--
+-- DRAFT -- NOT YET APPLIED. Read-only work only; no DDL has been run against
+-- live Neon for this file.
+--
+-- HARD PREREQUISITE, IN ORDER -- do not apply this file until ALL THREE hold:
+--
+--   1. db/036a's events_answer_commit_v2_uidx exists AND verified
+--      indisvalid = true (db/036a's own VERIFY section). Dropping db/008's
+--      index before v2 is confirmed valid would leave quiz's ON CONFLICT
+--      clause naming zero live, valid arbiter indexes -- every quiz submit
+--      fails outright, the exact "quiz 500-ing during the migration window"
+--      failure pkg 0 exists to prevent, except triggered from the OTHER
+--      direction (the index vanishing instead of the predicate arriving
+--      early).
+--   2. pkg 0 (the design doc's step 3 -- app/api/answer/route.ts's ON
+--      CONFLICT predicate carrying `and answer_nonce is null`) is deployed
+--      to Vercel and confirmed live. Dropping db/008's original index while
+--      the OLD app code (predicate without the conjunct) is still live would
+--      leave that old predicate matching NEITHER index -- v2's predicate is
+--      strictly narrower (the conjunct) than what the old app states, and
+--      db/008's index is gone -- same outright-failure mode as above.
+--   3. pkg 1 (app/api/word/answer/route.ts's and app/api/word/question/route.ts's
+--      rekey to db/035's events_answer_nonce_uidx/events_serve_bucket_uidx,
+--      revision 3) is ALSO deployed to Vercel and confirmed live -- not
+--      merely pkg 0. **PRECONDITION, NOT A COMMENT: this file runs AFTER the
+--      COMBINED pkg 0 + pkg 1 deploy, never between them.** pkg 0 and pkg 1
+--      ship together in one commit in this design (this file's own APPLY
+--      ORDER section below), so #2 and #3 are normally satisfied by the same
+--      single deploy -- but if that commit is ever split across two deploys,
+--      this file still must not run until BOTH halves are independently
+--      confirmed live. Reasoning: word's OLD, pre-pkg-1 live code still
+--      dedupes on db/008's events_answer_commit_uidx exactly the way quiz
+--      does today (revision 2's rekey only exists in this uncommitted diff
+--      until pkg 1 actually deploys) -- dropping db/008 while that OLD word
+--      code is still the live code makes EVERY choose-word submit fail
+--      outright (its ON CONFLICT clause names a now-nonexistent index) and
+--      loses the event row, exactly the failure mode #1/#2 above describe for
+--      quiz, triggered from word instead. "pkg 1 never referenced db/008" is
+--      only true of the NEW word code this migration's own package ships --
+--      it is not true of whatever word code is live at the moment this file
+--      actually runs, which is the thing that matters.
+--
+-- WHY DROP AT ALL (MIGRATIONS ARE ADDITIVE-ONLY, AGENTS.md)
+--
+-- The additive-only rule exists to protect DATA -- specifically, content_items
+-- retirement and events.content_item_id, which would dangle if a referenced
+-- row were ever deleted (AGENTS.md's own wording). Dropping a now-redundant
+-- INDEX is a different class of change: no data is deleted, no row anywhere
+-- becomes unreachable or loses a foreign key, and events_answer_commit_v2_uidx
+-- (db/036a) already enforces the identical uniqueness guarantee (same
+-- columns, NULLS NOT DISTINCT, a predicate the old index's own predicate is
+-- STRICTLY IMPLIED BY) before this file ever runs. This is explicitly
+-- sanctioned by the design doc's own migration sequence table (the design of
+-- record for this package), not an ad hoc exception -- db/037 (pkg 2's own
+-- follow-up, out of this package's scope) does the same thing again to
+-- retire events_answer_commit_v2_uidx once quiz itself moves to the nonce
+-- scheme.
+--
+-- WHY DROP INDEX CONCURRENTLY
+--
+-- Same reasoning as db/036a's own CONCURRENTLY section: quiz and choose-word
+-- both keep taking live writes through this window, and CONCURRENTLY avoids
+-- an ACCESS EXCLUSIVE stall on `events` for the drop, matching the
+-- lock-avoidance posture db/036a already established for the create side of
+-- this same swap. DROP INDEX CONCURRENTLY cannot run inside a transaction
+-- block; the statement below must be executed on its own, exactly as
+-- written.
+--
+-- APPLY ORDER
+--
+-- Step 4 of the design doc's sequence table, CORRECTED (revision 3; the
+-- design doc's own table already reflects this -- this file's prose did not,
+-- until now): AFTER the COMBINED pkg 0 + pkg 1 deploy is live, never between
+-- them, and never merely after pkg 0. pkg 0 and pkg 1 ship together in one
+-- commit in this design, so design steps 3 and 5 have effectively merged into
+-- one deploy this file waits on; if that commit is ever split across two
+-- deploys, this file still runs only after BOTH halves are independently
+-- confirmed live -- see HARD PREREQUISITE #3 above for why "before pkg 1
+-- ships" (this section's own prior wording) was wrong: it reasoned correctly
+-- about the NEW pkg 1 code (which never references db/008) but not about
+-- whatever word code is actually LIVE at the moment this file runs -- if pkg
+-- 1 has not yet shipped, that is still the OLD, pre-rework word code, which
+-- dedupes on db/008 exactly like quiz does. Running this file against that
+-- old code makes every choose-word submit fail outright (its ON CONFLICT
+-- clause names a now-dropped index) and loses the event row -- discovered by
+-- adversarial review before this file was ever applied, not in production.
+-- Leaving both indexes live indefinitely after pkg 0 + pkg 1 ship is pure
+-- redundancy (identical enforcement, twice) once this file's precondition is
+-- met, which is the only reason this file exists at all.
+--
+-- WHAT THIS FILE DELIBERATELY DOES NOT DO
+--
+-- * Does not touch events_answer_commit_v2_uidx (db/036a) -- that index is
+--   what quiz's ON CONFLICT clause resolves to once this file runs, and
+--   stays live through pkg 1 and pkg 2 until db/037 (out of this package's
+--   scope) retires IT in turn.
+-- * Does not touch db/034's events_answer_commit_session_uidx (DRAFT, not
+--   applied, and not referenced anywhere in this design's migration
+--   sequence) -- orthogonal, untouched.
+-- * No application code change here -- pkg 0 (the app-side predicate change
+--   this drop depends on) is its own separate deploy, already sequenced
+--   before this file in the design doc's table.
+--
+-- PREFLIGHT (read-only, run before applying)
+--
+--   select indexrelid::regclass as index_name, indisvalid
+--   from pg_index
+--   where indexrelid = 'events_answer_commit_v2_uidx'::regclass;
+--     -- MUST return one row with indisvalid = true before proceeding --
+--     -- see HARD PREREQUISITE #1 above. If this query itself errors
+--     -- (relation does not exist), db/036a has not been applied yet -- stop.
+--
+--   select indexname from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_commit_uidx';
+--     -- expect one row -- confirms the index this file drops still exists
+--     -- (i.e. this file has not already been run).
+
+drop index concurrently if exists events_answer_commit_uidx;
+
+-- Verify after running (read-only, safe to run anytime):
+--
+--   select indexname from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_commit_uidx';
+--     -- expect (empty) -- the old index is gone.
+--
+--   select indexname from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_commit_v2_uidx';
+--     -- expect one row -- confirms the replacement is still standing and is
+--     -- now the ONLY partial unique index left covering this key shape.

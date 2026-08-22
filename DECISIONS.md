@@ -437,3 +437,46 @@ round-trip on every request, and the experimental manipulation is *time pressure
 lands directly inside measured response times and eats into per-item countdowns, systematically and
 in one direction. Harmless for a baseline environment. **Provision the actual pilot database in
 ap-southeast-1**, and treat any latency figure collected on us-east-2 as unusable for the paper.
+
+## Anti-abuse keys: never trust a client-controlled value (22 Aug 2026)
+
+**A dedupe or anti-abuse key must never be derived from a value the client can rotate, forge, or
+withhold.** Four designs for the answer-scoring hole were rejected in one session, and every one
+failed for this same reason wearing a different disguise:
+
+| Attempt | Key it trusted | How it broke |
+|---|---|---|
+| 1 | client `session_id` + client `round` | rotate either → unlimited re-scoring |
+| 2 | signed round token | omit the token → server minted a fresh sitting on demand |
+| 3 | server ordinal over the actor's whole commit stream | a filler request moved the ordinal between two duplicate submits |
+| 4 | per-request token nonce, superseded by `(student_id, session_id)` | rotate `session_id` → unlimited concurrently-valid nonces |
+
+**The pattern that works already existed in this repo and should be copied rather than re-derived.**
+`resolveCrosswordServeAnchor` (`lib/games/crossword-serve-anchor.ts:337-352`) resolves the scoring
+nonce from `(student_id, board_id)` with **no `session_id` in the WHERE clause**, so rotation buys
+nothing. Crossword is the only tile that was never re-scorable by rotation; connections and match
+write `tokenPayload.nonce` instead and are (`app/api/connections/submit/route.ts:571`,
+`app/api/match/submit/route.ts:393`).
+
+Two corollaries, both learned expensively:
+
+- **Put the exclusion on the serve path, not the commit path.** An over-strict commit guard destroys
+  an event row — the deliverable. An over-strict serve guard just picks a different item. This is the
+  seventh instance of the over-rejecting-guard failure and the first statement of where the guard
+  belongs.
+- **`student_id` from the signed session cookie is the only identity that cannot be rotated.**
+  Anything keyed on it survives; anything keyed beside it inherits the weaker component.
+
+## Design review is a gate, not an option (22 Aug 2026)
+
+**Adversarially review the DESIGN before dispatching a builder.** The three reworks above each cost a
+full build cycle (~850k subagent tokens across three builders) to discover a flaw that was present in
+the design document and would have been visible to a read-only reviewer in minutes. The pipeline is
+now:
+
+**survey → design → design review → build → code review (two model families) → browser verification.**
+
+**The survey step is mandatory and comes first**: before designing anything, scout the repo for a
+working solution to the same problem. Crossword had already solved this one; that scout was run after
+three failures instead of before the first. `AGENTS.md`'s "do not re-derive facts the repo already
+records" applies to security patterns, not just to documented facts.

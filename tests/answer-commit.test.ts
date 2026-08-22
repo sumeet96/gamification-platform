@@ -188,15 +188,23 @@ function fakeSql(rows: unknown[], onCall?: (values: unknown[]) => void) {
   }) as unknown as Parameters<typeof findCommittedAnswer>[0]
 }
 
+// REKEYED 22 Aug 2026 (package 1 of the rotating-session_id/round fix,
+// db/035): findCommittedAnswer is now nonce/actor_key-keyed, used only by
+// app/api/word/answer/route.ts -- app/api/answer/route.ts (quiz) is
+// UNCHANGED by this package and keeps its own local session/round-scoped
+// lookup (findCommittedQuizAnswer, defined in that route file, not exported
+// from this module) rather than share a helper whose key shape no longer
+// matches what it writes. See the source file's updated header.
+
 test('findCommittedAnswer: a matching row reconstructs the recorded result', async () => {
   const sql = fakeSql([{ is_correct: true, points_delta: 20, net_after: 60 }])
-  const result = await findCommittedAnswer(sql, 'sess-1', 2, 'item-1', 'quiz', 's_1', 'test')
+  const result = await findCommittedAnswer(sql, 'nonce-1', 's_1', 'test')
   assert.deepEqual(result, { isCorrect: true, pointsDelta: 20, netAfter: 60 })
 })
 
 test('findCommittedAnswer: no matching row -> null, caller must fall back to a bare rejection', async () => {
   const sql = fakeSql([])
-  const result = await findCommittedAnswer(sql, 'sess-1', 2, 'item-1', 'quiz', 's_1', 'test')
+  const result = await findCommittedAnswer(sql, 'nonce-1', 's_1', 'test')
   assert.equal(result, null)
 })
 
@@ -204,52 +212,50 @@ test('findCommittedAnswer: a query error -> null, never throws', async () => {
   const sql = (async () => {
     throw new Error('connection reset')
   }) as unknown as Parameters<typeof findCommittedAnswer>[0]
-  const result = await findCommittedAnswer(sql, 'sess-1', 2, 'item-1', 'quiz', 's_1', 'test')
+  const result = await findCommittedAnswer(sql, 'nonce-1', 's_1', 'test')
   assert.equal(result, null)
 })
 
-// FIX (adversarial review, 21 Aug 2026): findCommittedAnswer used to filter
-// on `student_id is not distinct from studentIdUsed`, which made this lookup
-// MISS the winning row whenever a 'conflict' outcome came from a row
-// committed under a DIFFERENT student_id than this attempt used -- exactly
-// what happens when an earlier attempt preserved anonymously (student_id
-// null) and this attempt resolved to the real student_id (or vice versa).
-// The query is now scoped to (session_id, round, content_item_id,
-// boards_completed is null) alone -- see the source file's updated header for
-// the full reasoning, including why session_id is safe to key this on.
-test('findCommittedAnswer: studentIdUsed is no longer interpolated into the query at all', async () => {
-  let seenValues: unknown[] = []
-  const sql = fakeSql([{ is_correct: true, points_delta: 10, net_after: 10 }], (values) => {
-    seenValues = values
+// A null nonce or actorKey must short-circuit WITHOUT querying at all --
+// neither can ever match a row db/035's index would find (its own WHERE
+// clause requires both non-null), so running the query would be a
+// meaningless scan, not a cheap no-op. Proven on the call count, not just the
+// return value.
+test('findCommittedAnswer: a null nonce short-circuits to null without querying at all', async () => {
+  let called = false
+  const sql = fakeSql([{ is_correct: true, points_delta: 10, net_after: 10 }], () => {
+    called = true
   })
-  await findCommittedAnswer(sql, 'sess-1', 1, 'item-9', 'quiz', 'some-student-id', 'test')
-  assert.deepEqual(seenValues, ['sess-1', 1, 'item-9', 'quiz'], 'the query must be scoped to session/round/item/game_type only')
+  const result = await findCommittedAnswer(sql, null, 's_1', 'test')
+  assert.equal(result, null)
+  assert.equal(called, false)
 })
 
-test('findCommittedAnswer: a row committed under a DIFFERENT student_id than studentIdUsed is still found (closes the preserve-anonymously evasion)', async () => {
-  // Simulates the exact defect: this attempt resolved to a real student_id,
-  // but the row that actually won the race (and that this 'conflict' outcome
-  // must look up) was committed earlier under student_id = null.
-  const sql = fakeSql([{ is_correct: false, points_delta: -10, net_after: -10 }])
-  const result = await findCommittedAnswer(sql, 'sess-1', 1, 'item-9', 'quiz', 'real-student-id', 'test')
-  assert.deepEqual(result, { isCorrect: false, pointsDelta: -10, netAfter: -10 })
+test('findCommittedAnswer: a null actorKey short-circuits to null without querying at all', async () => {
+  let called = false
+  const sql = fakeSql([{ is_correct: true, points_delta: 10, net_after: 10 }], () => {
+    called = true
+  })
+  const result = await findCommittedAnswer(sql, 'nonce-1', null, 'test')
+  assert.equal(result, null)
+  assert.equal(called, false)
 })
 
-// [LOW fix] findCommittedAnswer dropped student_id from its lookup (the fix
-// above) but never had game_type, while the insert guard that creates the
-// conflict (both call sites' `where not exists (... and e2.game_type = ...)`)
-// does. Proven here with the actual query parameters sent, not just the
-// returned value, since a fake sql stub would otherwise happily return a row
-// regardless of what game_type the real WHERE clause would have filtered on.
-test('findCommittedAnswer: game_type is threaded into the query, scoping the lookup to the calling game', async () => {
+test('findCommittedAnswer: nonce and actorKey are interpolated into the query, no session_id or round', async () => {
   let seenValues: unknown[] = []
   const sql = fakeSql([{ is_correct: true, points_delta: 5, net_after: 5 }], (values) => {
     seenValues = values
   })
-  await findCommittedAnswer(sql, 'sess-1', 1, 'item-9', 'choose-word', 's_1', 'test')
+  await findCommittedAnswer(sql, 'nonce-9', 's_1', 'test')
   assert.deepEqual(
     seenValues,
-    ['sess-1', 1, 'item-9', 'choose-word'],
-    'game_type must be interpolated into the query so two different games writing null boards_completed off the same item id cannot echo each other\'s recorded answer'
+    ['nonce-9', 's_1'],
+    'the query must be scoped to (answer_nonce, actor_key) only -- session_id/round no longer exist as a dedupe key for this game'
   )
+})
+
+test('findCommittedAnswer: order by id desc -- the MOST RECENT blocking row', async () => {
+  const sql = fakeSql([{ is_correct: false, points_delta: -10, net_after: 5 }])
+  const result = await findCommittedAnswer(sql, 'nonce-9', 's_1', 'test')
+  assert.deepEqual(result, { isCorrect: false, pointsDelta: -10, netAfter: 5 })
 })

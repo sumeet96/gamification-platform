@@ -59,28 +59,55 @@ export interface BoardTokenPayload {
   // to re-derive "which board has exactly these 16 tile ids" via a
   // set-equality query.
   boardId?: string
+  // Choose-the-right-word (db/035, package 1 of the rotating-session_id/round
+  // fix) only -- undefined for every match/connections token. Lets
+  // app/api/word/answer/route.ts refuse a token minted by a DIFFERENT game's
+  // serve route (e.g. a quiz token, once package 2 mints one) from being
+  // redeemed at this route -- the token's item id and student binding alone
+  // don't carry which route is allowed to accept it. Deliberately NOT read
+  // by anything else: match and connections never set or check it.
+  gameType?: string
 }
 
 /** Issue a signed token binding a board to the item ids actually served, the
  *  issuing student, and an issued-at timestamp. `itemIds` is sorted so the
- *  same board always produces the same claim regardless of serving order. */
+ *  same board always produces the same claim regardless of serving order.
+ *
+ *  `iatOverride` (package 1 of the rotating-session_id/round fix, revision 2,
+ *  "Rule 1" -- see docs/architecture/answer-scoring-anchor-design.md): lets a
+ *  caller stamp a re-issued token with an EARLIER, ALREADY-ELAPSED iat
+ *  instead of "now". app/api/word/question/route.ts's serve-side re-issue is
+ *  the only caller today -- when the item it's about to serve already has a
+ *  live, un-redeemed `board_token_issued` marker (lib/games/word-token-
+ *  anchor.ts's resolveWordTokenAnchor), it re-issues a token for that same
+ *  cycle rather than writing a second marker row, and passes that marker's
+ *  own `created_at` here so the freshly re-issued token's TTL window stays
+ *  in lockstep with the window the anchor query itself bounds `created_at`
+ *  to. Without this, a token re-issued with a fresh iat would read as valid
+ *  to `readBoardToken` for a FULL NEW TTL even after the anchor it actually
+ *  resolves to has fallen outside the anchor query's own TTL bound -- two
+ *  stacked TTLs of exposure instead of one. Every other caller omits this
+ *  and gets the ordinary "now" behaviour unchanged. */
 export function issueBoardToken(
   itemIds: readonly string[],
   studentId: string,
   difficultyHonored: boolean,
-  boardId?: string
+  boardId?: string,
+  gameType?: string,
+  iatOverride?: number
 ): string {
   const payload: BoardTokenPayload = {
     itemIds: [...itemIds].sort(),
     nonce: randomBytes(16).toString('base64url'),
     studentId,
-    iat: Math.floor(Date.now() / 1000),
+    iat: iatOverride ?? Math.floor(Date.now() / 1000),
     difficultyHonored,
     // Omitted (not just `undefined`) from the serialised payload when the
     // caller doesn't pass one -- JSON.stringify drops `undefined` values, so
-    // a match token's payload shape is byte-identical to before this field
-    // existed.
+    // a match/connections token's payload shape is byte-identical to before
+    // either field existed. Verified in tests/board-token.test.ts.
     boardId,
+    gameType,
   }
   return signPayload(payload)
 }
@@ -98,7 +125,8 @@ export function readBoardToken(token: string | undefined | null): BoardTokenPayl
     typeof payload?.studentId !== 'string' ||
     typeof payload?.iat !== 'number' ||
     typeof payload?.difficultyHonored !== 'boolean' ||
-    (payload?.boardId !== undefined && typeof payload.boardId !== 'string')
+    (payload?.boardId !== undefined && typeof payload.boardId !== 'string') ||
+    (payload?.gameType !== undefined && typeof payload.gameType !== 'string')
   ) {
     return null
   }

@@ -13,25 +13,35 @@
 // SELECT before any INSERT landed, and all 12 scored. This mirrors EXACTLY
 // the fix package A1 applied to match's board_complete dedupe
 // (insertBoardCompleteAtomic in app/api/match/submit/route.ts) -- the INSERT
-// is now the lock, via the partial unique index
-// `events_answer_commit_uidx on events (session_id, round, content_item_id,
-// student_id, boards_completed) nulls not distinct where event_type =
-// 'question_answered' and content_item_id is not null` (db/008, authored by
-// a db-engineer agent in parallel with this change -- NOT YET APPLIED to the
-// database as of this write, see that migration's header for the blocker).
-// `boards_completed` is in the key because match legitimately writes the
+// is now the lock, via a partial unique index. `insertAnswerAtomic` below is
+// deliberately agnostic to WHICH index arbitrates -- it classifies outcomes
+// by Postgres error code, not by column list -- because its two callers no
+// longer target the same one:
+//   * app/api/answer/route.ts (quiz) still targets db/008's
+//     events_answer_commit_uidx on (session_id, round, content_item_id,
+//     student_id, boards_completed) -- UNCHANGED by package 1 of the
+//     rotating-session_id/round fix (docs/CURRENT_STATE.md); quiz is
+//     package 2, dispatched separately.
+//   * app/api/word/answer/route.ts (choose-the-right-word) now targets
+//     db/035's events_answer_nonce_uidx on (answer_nonce) alone -- a
+//     server-minted, single-use nonce the client cannot rotate or withhold,
+//     replacing session_id/round/student_id/boards_completed as this game's
+//     dedupe key entirely. See that route and db/035's header for why.
+// `boards_completed` was in quiz's key because match legitimately writes the
 // same content_item_id twice in one (session, round) across different
-// boards; quiz and choose-word always write it null.
+// boards; quiz always writes it null. It plays no role in word's key any
+// more.
 //
 // Deliberately NOT used by app/api/match/submit/route.ts, which keeps its
 // own local copies of similarly-shaped helpers (insertWithFkRetry,
 // insertBoardCompleteAtomic): match's dedupe is keyed on a signed board
-// token's nonce via a unique index, not the (student, session, round, item)
-// tuple this module dedupes on, and match writes multiple events per commit
-// where this module's callers write exactly one. Bending this module to fit
-// match too would either lose its atomic dedupe or complicate this one for a
-// single caller -- out of scope regardless (app/api/match/** belongs to
-// another package).
+// token's nonce via a unique index too (db/007's events_board_nonce_uidx on
+// question_id) -- structurally the same idea as db/035, but match writes
+// MULTIPLE events per commit (one question_answered per pair, plus one
+// board_complete) where this module's callers write exactly one, so bending
+// this module to fit match would complicate it for a single caller with no
+// benefit -- out of scope regardless (app/api/match/** belongs to another
+// package).
 
 import { NeonDbError, type NeonQueryFunction } from '@neondatabase/serverless'
 
@@ -175,18 +185,24 @@ export async function insertAnswerAtomic(
     }
     // 23505 (unique_violation): this INSERT is used by exactly two callers
     // (app/api/answer/route.ts, app/api/word/answer/route.ts) and both write
-    // ONLY `question_answered` rows through it. The only unique indexes that
-    // can ever arbitrate a `question_answered` row are db/008's
-    // events_answer_commit_uidx (live, named in this insert's own ON
-    // CONFLICT clause) and, once db/034 is applied,
-    // events_answer_commit_session_uidx (a narrower key on the SAME columns
-    // minus student_id) -- both exist for the identical purpose of rejecting
-    // a second scored commit for a key that already has one. Unlike the
-    // 23503 branch above, no constraint-name disambiguation is needed: there
-    // is no OTHER, unrelated meaning a 23505 on this specific insert could
-    // have, because this insert's column list and WHERE clause are fixed and
-    // never touch any other unique-constrained table. Concretely, this is
-    // the case db/034 exists to close: request A commits with student_id =
+    // ONLY `question_answered` rows through it, each against its OWN unique
+    // index today (see the file header: quiz still targets db/008's
+    // events_answer_commit_uidx; word now targets db/035's
+    // events_answer_nonce_uidx on `answer_nonce` alone) -- but this function
+    // never needs to know which, since a 23505 here always means "some
+    // unique index this exact caller's own ON CONFLICT clause could not
+    // suppress against fired anyway," and unlike the 23503 branch above, no
+    // constraint-name disambiguation is needed: there is no OTHER, unrelated
+    // meaning a 23505 on either caller's insert could have, because each
+    // insert's column list and WHERE clause are fixed and never touch any
+    // other unique-constrained table. For word, this is now the ordinary
+    // case -- two requests racing to redeem the SAME single-use nonce, which
+    // by construction can only ever happen once, so the loser's 23505 IS the
+    // conflict, not a symptom of a second, narrower index it didn't name.
+    // For quiz, db/034 (still a DRAFT, not applied, orthogonal to word's own
+    // fix) documents the ONE remaining scenario where quiz's own ON CONFLICT
+    // clause can raise a 23505 against a DIFFERENT index than it named:
+    // request A commits with student_id =
     // null, request B resolves the real student_id and passes the `where not
     // exists` guard (a different session/round/item pairing check) and this
     // same on-conflict-do-nothing insert, but B's row collides with A's under
@@ -221,45 +237,43 @@ export interface CommittedAnswer {
 /**
  * Looks up the row that won a 'conflict' outcome above, so the caller can
  * make its duplicate response idempotent (same correct/pointsDelta/netAfter
- * the original commit returned) instead of a bare rejection. `boards_completed
- * is null` narrows to quiz/choose-word rows specifically (match's board rows
- * share the same index but are never looked up through this module -- see the
- * file header).
+ * the original commit returned) instead of a bare rejection.
  *
- * FIX (adversarial review, 21 Aug 2026, same defect as
- * app/api/word/question/route.ts's FIX 6): this used to also filter on
- * `student_id is not distinct from studentIdUsed`, which is exactly what made
- * this lookup MISS the winning row whenever a 'conflict' outcome came from
- * insertAnswerAtomic's SELECT-WHERE-NOT-EXISTS guard finding an EARLIER row
- * under a DIFFERENT student_id (typically: an earlier attempt preserved
- * anonymously with student_id null, this attempt resolved to the real
- * student_id) -- the two rows describe the same session+round+item, but a
- * student_id-scoped lookup treats them as different keys and returns null,
- * degrading a would-be idempotent replay into a bare rejection. Scoped now to
- * (session_id, round, content_item_id, game_type, boards_completed is null),
- * which is exactly the tuple that actually identifies "one commit for this
- * playthrough's item" regardless of which student_id value won -- see
- * app/api/word/question/route.ts's FIX 6 comment for why session_id is safe
- * to use this way (client-generated but 122-bit random, and a shared value
- * can only make matching MORE conservative, never leak a different student's
- * row into a context that wasn't already theirs). `studentIdUsed` is kept as
- * a parameter for the call sites' logging symmetry and in case a future
- * caller wants it, but no longer narrows the query. `order by created_at asc
- * limit 1` is defensive determinism (the FIRST commit is definitionally the
- * one that won any conflict), not a correctness requirement given the
- * dedupe guards upstream should never let more than one row exist here.
+ * REKEYED 22 Aug 2026 (package 1 of the rotating-session_id/round fix,
+ * db/035) -- used ONLY by app/api/word/answer/route.ts today. Quiz
+ * (app/api/answer/route.ts) is package 2, still untouched, and keeps its own
+ * local session/round-scoped lookup rather than calling this function -- see
+ * that route's own comment for why it no longer shares this helper. This
+ * used to be scoped on (session_id, round, content_item_id, game_type,
+ * boards_completed is null) -- see git history for that version's own FIX
+ * commentary -- but session_id and round are exactly the two client-supplied
+ * values the rotating-session_id/round hole exploited, so a lookup keyed on
+ * them is no longer meaningful once the WRITE side (insertAnswerAtomic's
+ * caller, word/answer/route.ts) stopped keying on them too. The lookup key
+ * now matches the write key: `answer_nonce` (db/035's
+ * events_answer_nonce_uidx, the single-use arbiter) plus `actor_key` (the
+ * authenticated student id, carried on the row independently of whatever
+ * student_id it ended up with -- see that column's rationale in db/035's
+ * header) as a belt-and-suspenders identity check, not an additional
+ * uniqueness requirement: a nonce is minted for exactly one student and
+ * verified against the cookie identity on submit, so it can never legitimately
+ * be looked up under the wrong actor_key in the first place.
  *
- * `game_type` (adversarial review, 21 Aug 2026): the insert guard that
- * creates the conflict this function looks up already scopes on game_type
- * (see both call sites' `where not exists (... and e2.game_type = ...)`), but
- * this lookup never did. No live collision today -- quiz draws `kind='mcq'`,
- * choose-word draws `kind='term_definition'`, and match's rows always carry a
- * non-null `boards_completed` so they never match this query's `boards_completed
- * is null` filter -- but the gap is real: the moment a second game writes
- * `question_answered` rows off the term pool with a null `boards_completed`
- * (exactly the shape app/api/word/answer/route.ts already uses), a 409 for
- * ONE game could echo the OTHER game's `points_delta` / `net_after` for the
- * same session+round+item. Required, not optional, from both call sites.
+ * `nonce === null` short-circuits to null WITHOUT querying: an actor_key-less
+ * or nonce-less caller can never have written a row this migration's index
+ * would find (both are required by that index's own WHERE clause), so
+ * running the query would be a meaningless full scan, not a cheap no-op.
+ *
+ * `order by id desc limit 1` (not `created_at asc`, unlike the pre-rekey
+ * version): a repeat legitimate attempt at the same item across two DIFFERENT
+ * tokens (two separate GET /api/word/question calls, two separate nonces)
+ * can leave multiple rows for this (actor_key, content_item_id) pair over
+ * time -- unlike the old session/round-scoped key, which only ever matched
+ * the ONE original commit for a given key. But this lookup is keyed on
+ * `answer_nonce` itself, not just actor_key/item, so in practice at most one
+ * row can ever match a single call -- `limit 1` is defensive, not load-
+ * bearing, and `desc` is the conservative choice if that assumption is ever
+ * wrong.
  *
  * Returns null on a lookup error OR a genuine miss (e.g. the conflicting row
  * was deleted between the insert and this read) -- callers must fall back to
@@ -267,25 +281,19 @@ export interface CommittedAnswer {
  */
 export async function findCommittedAnswer(
   sql: Sql,
-  sessionId: string,
-  round: number | null,
-  itemId: string,
-  gameType: string,
-  studentIdUsed: string | null,
+  nonce: string | null,
+  actorKey: string | null,
   logLabel: string
 ): Promise<CommittedAnswer | null> {
-  void studentIdUsed
+  if (nonce === null || actorKey === null) return null
   try {
     const rows = (await sql`
       select is_correct, points_delta, net_after
       from events
       where event_type = 'question_answered'
-        and session_id = ${sessionId}
-        and round is not distinct from ${round}
-        and content_item_id = ${itemId}
-        and game_type = ${gameType}
-        and boards_completed is null
-      order by created_at asc
+        and answer_nonce = ${nonce}
+        and actor_key = ${actorKey}
+      order by id desc
       limit 1
     `) as Array<{ is_correct: boolean | null; points_delta: number | null; net_after: number | null }>
     if (rows.length === 0) return null

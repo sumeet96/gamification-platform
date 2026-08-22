@@ -1,0 +1,310 @@
+-- Migration 035: events.actor_key, events.answer_nonce, events.serve_bucket,
+-- events_answer_nonce_uidx, and events_serve_bucket_uidx -- the fourth
+-- attempt at closing the rotating-session_id/round scoring hole
+-- (docs/CURRENT_STATE.md), and the first one to survive three independent
+-- adversarial reviews (the third found "marker banking" in the second --
+-- see REVISION 3 below). Package 1 of 2: this migration plus the shared
+-- token infrastructure and choose-the-right-word only. Quiz
+-- (app/api/answer/route.ts, app/api/questions/route.ts, app/quiz/page.tsx)
+-- is UNCHANGED and UNAFFECTED by this file -- it still dedupes on db/008's
+-- events_answer_commit_uidx exactly as before. Package 2 (dispatched
+-- separately) converts quiz to the same mechanism.
+--
+-- DRAFT -- NOT YET APPLIED. Read-only work only; no DDL has been run against
+-- live Neon for this file.
+--
+-- REWORKED 22 Aug 2026 from this file's own history. Two prior shapes were
+-- tried and abandoned before this one, both under the filename
+-- db/035_add_answer_commit_scope.sql (deleted, not renamed-in-place, so
+-- there is no stale reference to clean up elsewhere):
+--   1. `commit_scope text`, a "<family>#<ordinal>" label resolved by a
+--      separate query before the insert, scoped to the actor's WHOLE pool
+--      family. Closed the original hole but introduced a HIGH: an unrelated
+--      filler request for a DIFFERENT item, landing between two duplicate
+--      submissions of THE SAME item, could move the family-wide ordinal out
+--      from under them, so two duplicate submissions could legitimately
+--      compute different commit_scope values and the unique index never
+--      fired.
+--   2. `attempt_ordinal int`, computed by a scalar subselect scoped to
+--      (actor_key, content_item_id) alone -- fixed the HIGH above, but
+--      required a per-request `where not exists (...)` sliding-window guard
+--      (lib/game/commit-window.ts) to still reject a RE-SERVE of a recently-
+--      answered item, and that guard's window size (L) had to be hand-tuned
+--      against measured pool sizes per game -- a second knob, and a second
+--      way to get the trade-off wrong (an L too large starves the round; an
+--      L too small lets repeats back in). It also required rewriting quiz's
+--      serve/submit contract to carry the window, which is exactly what
+--      package 1 must NOT touch.
+--
+-- REVISION 3 (22 Aug 2026, same day as the REWORKED section above) -- an
+-- adversarial review of revision 2 found "marker banking": resolveWordTokenAnchor
+-- (the read) and the marker INSERT it gates are two separate autocommit HTTP
+-- statements over lib/db/client.ts's Neon HTTP driver, which wraps nothing in
+-- a transaction. So N concurrent GETs for the same item can ALL see no
+-- committed anchor and ALL insert their own marker -- revision 2's "20
+-- concurrent submits collapse onto one nonce" property only ever held for
+-- concurrent SUBMITS, never for concurrent SERVES. Submitting the N banked
+-- markers sequentially afterwards then walked them one at a time: submit 1
+-- takes marker 1 and scores, the not-exists check excludes it, submit 2 takes
+-- marker 2 and scores again, and so on -- N-for-N, not 1-for-N.
+--
+-- THE FIX: under the same Neon HTTP driver, a UNIQUE INDEX is the only thing
+-- that serialises concurrent statements at all -- so the SUPPLY side gets one
+-- too. `events.serve_bucket` (added below) buckets "now" into a fixed-width
+-- slot, computed in TypeScript (lib/games/word-token-anchor.ts's
+-- computeServeBucket), NEVER in SQL -- `now()` is STABLE, not IMMUTABLE, and
+-- cannot appear in an index predicate or expression at all; an explicit
+-- column sidesteps that entirely. `events_serve_bucket_uidx` (also below)
+-- makes (student_id, content_item_id, game_type, serve_bucket) unique among
+-- `board_token_issued` rows, so the marker INSERT becomes resolve-or-insert
+-- (`insert ... on conflict (...) do nothing returning question_id`,
+-- lib/games/word-token-anchor.ts's insertServeMarker): whichever concurrent
+-- GET's insert wins is the marker; every loser gets zero rows back and
+-- re-reads the anchor to find the winner instead of writing its own. N
+-- concurrent GETs now collapse to ONE marker, not N -- see
+-- docs/architecture/answer-scoring-anchor-design.md's "Rule 1b" for the full
+-- argument, including why the bucket's width must be >= the item token TTL
+-- (both 5 minutes, ITEM_TOKEN_TTL_SECONDS in lib/games/word-token-anchor.ts)
+-- and how the resulting lockout case (an item already redeemed this bucket)
+-- is handled as a selection filter, never a refusal.
+--
+-- Legacy rows and every OTHER game's `board_token_issued` markers (match,
+-- connections, crossword's own board-nonce mechanism) never write
+-- serve_bucket -- it stays null on every row they insert, exactly the same
+-- additive-only posture actor_key/answer_nonce already established above --
+-- so they sit outside this new index's WHERE clause entirely and are
+-- unaffected in every respect. Verify this holds (no other route references
+-- `serve_bucket` before this migration's own application code ships) as part
+-- of reviewing that code, not this file.
+--
+-- THIS DESIGN closes the hole with something the client cannot rotate,
+-- withhold, OR need a window to bound: a server-issued, single-use,
+-- signed NONCE (lib/auth/board-token.ts, the exact mechanism match and
+-- connections already use for their own board tokens -- see db/007 and
+-- app/api/match/board/route.ts / app/api/match/submit/route.ts). One GET
+-- issues one token binding exactly one item id to one student; the token is
+-- single-use because its nonce is unique-indexed; a stolen/replayed/expired
+-- token is rejected by signature verification, expiry, or the supersession
+-- check (the marker-row mechanism, unchanged from match's own FIX 2) --
+-- never by a window that has to be re-measured against pool size. No
+-- attempt_ordinal, no commit_scope, no per-game window table.
+--
+-- WHAT THIS CLOSES (choose-the-right-word only, in this package)
+--
+-- The answer route used to dedupe on (session_id, round, content_item_id
+-- [, student_id, boards_completed]) -- db/008 -- and both session_id (minted
+-- client-side, crypto.randomUUID() in sessionStorage,
+-- lib/game/game-context.tsx) and round (computed client-side,
+-- app/quiz/page.tsx / app/games/word/page.tsx) are attacker-controlled.
+-- Rotate either and the same item is re-servable and re-scorable without
+-- limit. The new key is (answer_nonce) alone: a random, server-minted,
+-- single-use value the client cannot choose, rotate, or manufacture a fresh
+-- supply of, because it only exists once GET /api/word/question has issued
+-- it and recorded it as the live marker for that (student, session) pair.
+--
+-- WHY TWO NEW COLUMNS
+--
+-- actor_key: the authenticated student id off the signed session cookie
+-- (lib/auth/current-student.ts's getCurrentStudent), written on EVERY
+-- question_answered row this route commits -- deliberately independent of
+-- student_id, which the client/cookie mismatch guard, the FK retry, or a
+-- course-resolution failure can all downgrade to null on this SAME row so it
+-- is preserved anonymously rather than dropped. actor_key is NOT part of
+-- this migration's unique index (answer_nonce alone already makes a row
+-- single-use) -- it exists so lib/game/answer-commit.ts's findCommittedAnswer
+-- can scope its post-conflict lookup to (answer_nonce, actor_key) together,
+-- which is a belt-and-suspenders identity check, not an additional
+-- uniqueness constraint: a nonce belongs to one serve, one actor, one
+-- session by construction (it is minted for exactly one student and
+-- verified against the cookie identity on submit), so the cross-session
+-- foreign-net_after bug that motivated earlier designs is unreachable here
+-- regardless of whether actor_key is ever queried at all.
+--
+-- answer_nonce: NOT question_id. question_id already carries board nonces
+-- for `board_complete` rows (match/connections) and the literal string
+-- 'seed-fallback' for quiz's no-DB fallback path -- overloading it here
+-- risks an index-build collision against existing data and mixes two
+-- unrelated meanings into one column. A dedicated column has no such risk:
+-- every existing row is null on it (PREFLIGHT below).
+--
+-- WHY THE INDEX IS ON answer_nonce ALONE, NOT (answer_nonce, actor_key)
+--
+-- Single-use is a property of the NONCE, not of the (nonce, actor) pair --
+-- a nonce is minted for exactly one student in the first place (see
+-- lib/auth/board-token.ts's studentId field, verified against the cookie
+-- identity on submit), so keying the uniqueness constraint on actor_key too
+-- would add nothing except letting two DIFFERENT actor_key values
+-- (impossible in practice, since the nonce is never reused across students)
+-- each get their own "use" of the same nonce. The index alone is the
+-- single-use enforcement; actor_key is carried on the row for the lookup
+-- reason above, not to widen the arbiter.
+--
+-- NULL SAFETY -- NOT "NULLS NOT DISTINCT"
+--
+-- Every existing events row has actor_key = null and answer_nonce = null
+-- (both are new columns, PREFLIGHT below), and this index's own WHERE clause
+-- already excludes any row with answer_nonce null (`answer_nonce is not
+-- null`) -- so no row this index actually indexes can ever have a null
+-- nonce, and `nulls not distinct` would change nothing observable. Match's
+-- `question_answered` rows never carry answer_nonce (they only ever write
+-- board_complete rows through the board-token mechanism, and their per-pair
+-- question_answered rows have no nonce column to fill) -- so match,
+-- connections, and crossword sit outside this index's WHERE clause entirely
+-- and are unaffected by this migration in every respect.
+--
+-- WHY ADDITIVE COLUMNS, NOT A REWORK OF db/008's INDEX IN PLACE
+--
+-- Migrations are additive only (AGENTS.md). Every existing events row gets
+-- both new columns as null, which places it OUTSIDE this index's WHERE
+-- clause entirely -- there is no backfill, and no existing row can violate
+-- this new constraint merely by existing. db/008's events_answer_commit_uidx
+-- is left exactly as it is: quiz's insert still targets it in its own ON
+-- CONFLICT clause (unchanged in this package), and word's insert stops
+-- targeting it once the app-side change in this same package ships.
+--
+-- WHY NOT CREATE INDEX CONCURRENTLY (events_answer_nonce_uidx only)
+--
+-- Same reasoning as db/033/034's identical sections: this table is small
+-- enough (PREFLIGHT below) that a plain CREATE INDEX's ACCESS EXCLUSIVE lock
+-- is sub-millisecond, not the "thousands of rows on the live write path"
+-- case that would justify it. Re-derive this decision if table size/traffic
+-- have materially changed by the time this is applied.
+--
+-- WHY events_serve_bucket_uidx (REVISION 3) IS CREATED CONCURRENTLY INSTEAD
+--
+-- This is the design doc's own explicit instruction for this specific index
+-- (see the "Rule 1b" section, and db/036a's identical CONCURRENTLY section
+-- for the same underlying reasoning) -- this index becomes a hard
+-- precondition of every GET /api/word/question call the moment this file is
+-- applied (app/api/word/question/route.ts's serveBucketIndexExists preflight
+-- refuses to issue a token until it exists), so it is treated with the same
+-- lock-avoidance discipline as db/036a's swap rather than the "table is tiny,
+-- a blocking create is fine" reasoning above for events_answer_nonce_uidx.
+-- CREATE INDEX CONCURRENTLY cannot run inside a transaction block; that
+-- statement below must be executed on its own, exactly as written -- the two
+-- `alter table` statements and the plain `create unique index` above it are
+-- unaffected and can still run together.
+--
+-- APPLY ORDER
+--
+-- Additive-only and safe to apply at any time on its own -- every existing
+-- row sits outside the new unique index's WHERE clause, so `create unique
+-- index` cannot fail against current data. But applying it alone does
+-- nothing: the app code that writes answer_nonce and targets
+-- events_answer_nonce_uidx in its ON CONFLICT clause
+-- (app/api/word/answer/route.ts) must ship in the same deploy window --
+-- "Deploy the Neon function BEFORE the app, never after" is the closest
+-- existing rule; the analogous discipline here is "apply this migration
+-- before or alongside the app deploy that targets it, never after." An app
+-- deploy that references this index in an ON CONFLICT clause before the
+-- index exists fails outright on every submit -- app/api/word/question/route.ts's
+-- own preflight (Change 6, this package) is the guard against exactly that:
+-- it checks for this index's existence before ever issuing a token, and
+-- refuses to start a round (409) rather than let a student begin one that
+-- can never successfully submit. REVISION 3 adds a sibling preflight
+-- (serveBucketIndexExists) for events_serve_bucket_uidx, same posture: the
+-- marker insert (lib/games/word-token-anchor.ts's insertServeMarker) targets
+-- it in an ON CONFLICT clause too, so BOTH indexes -- not just
+-- events_answer_nonce_uidx -- must exist before the app deploy that
+-- references them, and CREATE INDEX CONCURRENTLY must have finished and been
+-- verified indisvalid = true first (see that index's own VERIFY block).
+--
+-- IDEMPOTENT
+--
+-- `add column if not exists` and `create ... index if not exists` -- safe to
+-- re-run after a successful apply.
+--
+-- WHAT THIS FILE DELIBERATELY DOES NOT DO
+--
+-- * Does not touch, drop, or retarget db/008's events_answer_commit_uidx --
+--   quiz still uses it unchanged in this package.
+-- * Does not apply or reference db/034 at all -- see that file's own updated
+--   header for the current relationship.
+-- * No backfill -- every existing row's actor_key/answer_nonce/serve_bucket
+--   stay null forever; this migration only shapes rows written going
+--   forward.
+-- * No application code change here -- app/api/word/question/route.ts and
+--   app/api/word/answer/route.ts ship as a separate code change, not part of
+--   this schema-only file.
+-- * serve_bucket (REVISION 3) is written ONLY by
+--   app/api/word/question/route.ts's marker insert, going forward -- match,
+--   connections, and crossword's own board-token markers, and every
+--   pre-revision-3 word marker, keep it null and sit outside
+--   events_serve_bucket_uidx's WHERE clause entirely. Confirmed unaffected:
+--   crossword's own scoring anchor (lib/games/crossword-serve-anchor.ts) is a
+--   wholly separate module and query, never touched by this file or its
+--   application code.
+--
+-- PREFLIGHT -- established 22 Aug 2026 against the live pilot DB:
+--
+--   select count(*) as n from events;
+--     -- 181 total rows -- see WHY NOT CREATE INDEX CONCURRENTLY above.
+--
+--   select count(*) from events where actor_key is not null or answer_nonce is not null;
+--     -- expected 0 before this migration is applied -- both columns are new.
+--
+--   select count(*) from events where serve_bucket is not null;
+--     -- expected 0 before this migration is applied (REVISION 3) -- the
+--     -- column is new, and no shipped code has ever written it.
+
+alter table events add column if not exists actor_key text;
+alter table events add column if not exists answer_nonce text;
+alter table events add column if not exists serve_bucket text;
+
+create unique index if not exists events_answer_nonce_uidx
+  on events (answer_nonce)
+  where event_type = 'question_answered' and answer_nonce is not null;
+
+-- REVISION 3 (Rule 1b) -- must run on its own, not batched with the
+-- statements above; see WHY events_serve_bucket_uidx IS CREATED CONCURRENTLY
+-- INSTEAD above.
+create unique index concurrently if not exists events_serve_bucket_uidx
+  on events (student_id, content_item_id, game_type, serve_bucket)
+  where event_type = 'board_token_issued' and serve_bucket is not null;
+
+-- Verify after running (read-only, safe to run anytime).
+--
+--   select column_name, data_type, is_nullable from information_schema.columns
+--   where table_name = 'events' and column_name in ('actor_key', 'answer_nonce', 'serve_bucket');
+--     -- expect three rows: actor_key text nullable, answer_nonce text
+--     -- nullable, serve_bucket text nullable.
+--
+--   select indexname, indexdef from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_nonce_uidx';
+--     -- expect one row:
+--     -- CREATE UNIQUE INDEX events_answer_nonce_uidx ON public.events USING
+--     -- btree (answer_nonce) WHERE ((event_type = 'question_answered'::text)
+--     -- AND (answer_nonce IS NOT NULL))
+--
+--   select answer_nonce, count(*) as n
+--   from events
+--   where event_type = 'question_answered' and answer_nonce is not null
+--   group by answer_nonce
+--   having count(*) > 1;
+--     -- expect zero rows -- the index itself now makes this permanently true
+--     -- going forward.
+--
+--   select indexrelid::regclass as index_name, indisvalid
+--   from pg_index
+--   where indexrelid = 'events_serve_bucket_uidx'::regclass;
+--     -- MANDATORY, not optional (same rule as db/036a's own verify): expect
+--     -- one row, indisvalid = true. If false, DROP INDEX
+--     -- events_serve_bucket_uidx and re-run the CREATE statement above --
+--     -- app/api/word/question/route.ts's preflight only checks the index is
+--     -- NAMED in pg_indexes, not that it is valid, so an invalid index here
+--     -- would silently enforce nothing while still passing that check.
+--
+--   select indexdef from pg_indexes
+--   where tablename = 'events' and indexname = 'events_serve_bucket_uidx';
+--     -- expect: CREATE UNIQUE INDEX events_serve_bucket_uidx ON public.events
+--     -- USING btree (student_id, content_item_id, game_type, serve_bucket)
+--     -- WHERE ((event_type = 'board_token_issued'::text) AND (serve_bucket
+--     -- IS NOT NULL))
+--
+--   select student_id, content_item_id, game_type, serve_bucket, count(*) as n
+--   from events
+--   where event_type = 'board_token_issued' and serve_bucket is not null
+--   group by student_id, content_item_id, game_type, serve_bucket
+--   having count(*) > 1;
+--     -- expect zero rows -- if this index built successfully at all, this is
+--     -- already guaranteed going forward; this query is a sanity check.

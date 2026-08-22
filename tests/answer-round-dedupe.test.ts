@@ -13,13 +13,26 @@
 //      are DIFFERENT keys to it, not duplicates -- re-answering X a second
 //      time committed and scored again.
 //
+// UPDATED 22 Aug 2026 (package 1 of the rotating-session_id/round fix,
+// db/035): app/api/word/answer/route.ts no longer has a NOT EXISTS guard at
+// all -- its dedupe key moved to `answer_nonce` alone (a server-minted,
+// single-use value), which makes both of the original defects above
+// unreachable by construction rather than patched around: an item can only
+// ever be re-served under a NEW token/nonce, and re-submitting an OLD one
+// collides on the nonce regardless of what student_id ends up on the row.
+// app/api/answer/route.ts (quiz) is UNCHANGED by this package (package 2,
+// dispatched separately) and still carries the original NOT EXISTS guard --
+// that half of this file's coverage stays as it was.
+//
 // Same testing constraint as tests/connections-tile-exclusion.test.ts and
 // tests/item-retirement.test.ts: these route files transitively import
 // next/headers (via lib/auth/current-student.ts) and cannot be imported under
 // node's native test runner. What this file CAN and does prove without a
-// live DB: the exclusion query text no longer keys on student_id, the
-// answer-commit inserts carry an application-level NOT EXISTS guard scoped to
-// (session_id, round, content_item_id) regardless of student_id, and
+// live DB: the exclusion query text no longer keys on student_id, quiz's
+// answer-commit insert still carries its application-level NOT EXISTS guard,
+// word's answer-commit insert targets db/035's nonce index with a
+// character-for-character-matching ON CONFLICT clause and reads its item id
+// only from the verified token payload, and
 // lib/game/answer-commit.ts's findCommittedAnswer (which IS importable, and
 // is covered directly in tests/answer-commit.test.ts) no longer requires a
 // student_id match to find the winning row on a conflict.
@@ -50,13 +63,14 @@ test('word/question: the per-round "already answered" exclusion no longer filter
   assert.ok(block.includes("game_type = 'choose-word'"), 'must still scope to this game')
 })
 
-// The two answer-commit routes: each insert must carry a `where not exists`
-// guard, scoped to (session_id, round, content_item_id) with no student_id
-// component, so a prior commit under ANY student_id (including null) blocks
-// a second commit for the same item in the same round -- defence in depth
-// alongside (not a replacement for) db/034's draft index widening.
+// Quiz only (app/api/answer/route.ts) -- UNCHANGED by package 1: its insert
+// must still carry a `where not exists` guard, scoped to (session_id, round,
+// content_item_id) with no student_id component, so a prior commit under ANY
+// student_id (including null) blocks a second commit for the same item in
+// the same round -- defence in depth alongside (not a replacement for)
+// db/034's draft index widening. app/api/word/answer/route.ts is covered
+// separately below -- it no longer has a NOT EXISTS guard at all.
 const ANSWER_COMMIT_ROUTES = [
-  { rel: 'app/api/word/answer/route.ts', gameTypeLiteral: "'choose-word'" },
   { rel: 'app/api/answer/route.ts', gameTypeLiteral: '${gameId}' },
 ]
 
@@ -89,6 +103,58 @@ for (const { rel, gameTypeLiteral } of ANSWER_COMMIT_ROUTES) {
     )
   })
 }
+
+// Package 1 of the rotating-session_id/round fix (db/035): word/answer's ON
+// CONFLICT clause must target db/035's index by the EXACT SAME predicate --
+// a mismatch here (a stray space, a different column, a missing NOT NULL
+// clause) is exactly the class of bug that made this project's own past
+// migrations fail outright the moment the app referenced an index it didn't
+// actually build the same way. Compared character-for-character (whitespace-
+// normalized only), not just "both mention answer_nonce".
+test("word/answer: ON CONFLICT target matches db/035's events_answer_nonce_uidx predicate character-for-character", () => {
+  const routeSrc = read('app/api/word/answer/route.ts')
+  const migrationSrc = read('db/035_add_answer_nonce.sql')
+
+  const conflictMatch = routeSrc.match(
+    /on conflict \(answer_nonce\) where event_type = 'question_answered' and answer_nonce is not null/
+  )
+  assert.ok(conflictMatch, "the insert's ON CONFLICT clause must be present verbatim")
+
+  const indexMatch = migrationSrc.match(
+    /on events \(answer_nonce\)\s*\n\s*where event_type = 'question_answered' and answer_nonce is not null/
+  )
+  assert.ok(indexMatch, "db/035 must define events_answer_nonce_uidx with this exact predicate")
+
+  const conflictPredicate = conflictMatch[0].replace(/\s+/g, ' ').replace(/^on conflict/, '').trim()
+  const indexPredicate = indexMatch[0].replace(/\s+/g, ' ').replace(/^on events/, '').trim()
+  assert.equal(conflictPredicate, indexPredicate, 'the ON CONFLICT target and the index definition must be the same predicate')
+})
+
+test('word/answer: no NOT EXISTS sliding-window guard -- the nonce alone is the dedupe key', () => {
+  const src = read('app/api/word/answer/route.ts')
+  const start = src.indexOf('insert into events')
+  assert.ok(start !== -1)
+  const end = src.indexOf('returning id', start)
+  assert.ok(end !== -1)
+  const block = src.slice(start, end)
+  assert.equal(block.includes('where not exists'), false, 'a single-use nonce needs no sliding window on top of it')
+  assert.ok(block.includes('actor_key'), 'must write actor_key on the row')
+  assert.ok(block.includes('answer_nonce'), 'must write answer_nonce on the row')
+})
+
+test('word/answer: the item id comes from the token payload, never from the request body', () => {
+  const src = read('app/api/word/answer/route.ts')
+  // Strip `//` line comments before checking -- the file's own header
+  // documents this exact rule in prose ("`body.item_id` is never read"),
+  // which would otherwise make a naive substring check pass for the wrong
+  // reason. Checking CODE, not commentary.
+  const code = src
+    .split('\n')
+    .map((line) => line.replace(/\/\/.*$/, ''))
+    .join('\n')
+  assert.equal(code.includes('body.item_id'), false, 'body.item_id must never be read in code -- the token is the only source of truth for which item this commit scores')
+  assert.ok(src.includes('tokenPayload.itemIds'), 'the item id must come from the verified token payload')
+})
 
 test('db/034 draft: adds an additive index dropping student_id from the key, does not touch the live index', () => {
   const src = read('db/034_add_answer_commit_session_uidx.sql')

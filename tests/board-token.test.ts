@@ -176,3 +176,103 @@ test('isTokenCurrent: no marker found at all (null) is never current', () => {
   // itself failed at issue time) is rejected, not treated as trustworthy.
   assert.equal(isTokenCurrent(null, 'nonce-a'), false)
 })
+
+// db/035 package 1: gameType is an optional 5th arg, added so
+// app/api/word/answer/route.ts can refuse a token minted for a different
+// game. Same backward-compatibility contract as boardId's tests above --
+// every match/connections call site still uses the 3- or 4-arg form and its
+// serialised payload must stay byte-identical (JSON.stringify drops an
+// `undefined` field entirely, it does not serialise it as `"gameType":null`
+// or similar).
+test('gameType is optional: an omitted gameType round-trips as undefined, not a decode failure', () => {
+  const token = issueBoardToken(['a', 'b'], 's_student1', false)
+  const payload = readBoardToken(token)
+  assert.ok(payload)
+  assert.equal(payload!.gameType, undefined)
+})
+
+test('gameType round-trips when supplied', () => {
+  const token = issueBoardToken(['a'], 's_student1', false, undefined, 'choose-word')
+  const payload = readBoardToken(token)
+  assert.ok(payload)
+  assert.equal(payload!.gameType, 'choose-word')
+})
+
+test('a tampered gameType fails signature verification, same as any other field', () => {
+  const token = issueBoardToken(['a', 'b'], 's_student1', false, undefined, 'choose-word')
+  const [payloadB64, sig] = token.split('.')
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
+  payload.gameType = 'quiz'
+  const tamperedB64 = Buffer.from(JSON.stringify(payload)).toString('base64url')
+  assert.equal(readBoardToken(`${tamperedB64}.${sig}`), null)
+})
+
+test('a non-string gameType injected into an otherwise-valid payload is rejected', () => {
+  const bad = { itemIds: ['a', 'b'], nonce: 'n', studentId: 's1', iat: Math.floor(Date.now() / 1000), difficultyHonored: false, gameType: 42 }
+  const payloadB64 = Buffer.from(JSON.stringify(bad)).toString('base64url')
+  const sig = createHmac('sha256', secret()).update(payloadB64).digest('base64url')
+  assert.equal(readBoardToken(`${payloadB64}.${sig}`), null)
+})
+
+// CRITICAL for this package: a match or connections token (issued via the
+// existing 3-arg or 4-arg call sites in app/api/match/board/route.ts) must
+// serialise to EXACTLY the same bytes as before gameType existed as a field
+// on this module at all -- adding an optional field to the type must never
+// grow the payload for a caller that doesn't pass it. Proven directly on the
+// decoded JSON's own key set, not just on the round-tripped value, since
+// `payload!.gameType === undefined` alone would also be true for
+// `"gameType": null` explicitly present in the payload (a different, WIDER
+// wire shape that would still satisfy that assertion).
+test('a match-shaped token (3-arg, no gameType) has no gameType key in its decoded payload at all', () => {
+  const token = issueBoardToken(['a', 'b', 'c'], 's_student1', false)
+  const [payloadB64] = token.split('.')
+  const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
+  assert.equal('gameType' in decoded, false, 'JSON.stringify must drop the undefined gameType field entirely')
+  assert.equal('boardId' in decoded, false, 'JSON.stringify must drop the undefined boardId field entirely')
+})
+
+// Connections' 4-arg form (boardId set, gameType omitted) -- same guarantee,
+// isolating that boardId being present does not change gameType's omission.
+test('a connections-shaped token (4-arg, boardId set, no gameType) still omits the gameType key', () => {
+  const token = issueBoardToken(['a', 'b'], 's_student1', false, 'board-9')
+  const [payloadB64] = token.split('.')
+  const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
+  assert.equal('gameType' in decoded, false)
+  assert.equal(decoded.boardId, 'board-9')
+})
+
+// Package 1, revision 2 (design doc's "Rule 1" closing paragraphs): the
+// optional 6th arg app/api/word/question/route.ts's serve-side re-issue uses
+// to stamp a re-issued token with an ALREADY-ELAPSED iat instead of "now" --
+// see that route and issueBoardToken's own doc comment for why a fresh iat on
+// re-issue would let a token outlive the anchor row it actually resolves to.
+test('iatOverride: a token issued with an explicit iat carries that iat, not "now"', () => {
+  const now = Math.floor(Date.now() / 1000)
+  const earlier = now - 900 // 15 minutes ago, well inside the 30-minute TTL
+  const token = issueBoardToken(['a'], 's_student1', false, undefined, 'choose-word', earlier)
+  const payload = readBoardToken(token)
+  assert.ok(payload)
+  assert.equal(payload!.iat, earlier)
+})
+
+test('iatOverride: omitted entirely, iat is "now" (existing behaviour unchanged)', () => {
+  const before = Math.floor(Date.now() / 1000)
+  const token = issueBoardToken(['a'], 's_student1', false)
+  const payload = readBoardToken(token)
+  const after = Math.floor(Date.now() / 1000)
+  assert.ok(payload)
+  assert.ok(payload!.iat >= before && payload!.iat <= after)
+})
+
+test('iatOverride: an already-expired override iat produces a token readBoardToken rejects', () => {
+  const now = Math.floor(Date.now() / 1000)
+  const staleIat = now - BOARD_TOKEN_TTL_SECONDS - 1
+  const token = issueBoardToken(['a'], 's_student1', false, undefined, 'choose-word', staleIat)
+  // Round-trips the iat itself (signature/shape are fine)...
+  const raw = token.split('.')
+  assert.equal(raw.length, 2)
+  // ...but readBoardToken's own TTL check rejects it, same as any other
+  // expired token -- proving the override genuinely participates in expiry,
+  // not just cosmetic payload content.
+  assert.equal(readBoardToken(token), null)
+})

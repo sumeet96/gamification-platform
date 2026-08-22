@@ -470,6 +470,7 @@ export async function POST(req: Request) {
       where event_type = ${BOARD_TOKEN_ISSUED_EVENT_TYPE}
         and student_id = ${student.id}
         and session_id = ${sessionId}
+        and game_type = 'crossword'
       order by id desc
       limit 1
     `) as Array<{ question_id: string | null; time_limit: number | null }>

@@ -1,0 +1,117 @@
+-- Migration 036a: events_answer_commit_v2_uidx -- step 2 of the migration
+-- sequence in docs/architecture/answer-scoring-anchor-design.md (revision 2),
+-- the "no game unprotected, no deploy stranded" table. Creates the NEW
+-- arbiter index quiz's ON CONFLICT clause will eventually target alone, as a
+-- sibling to db/008's events_answer_commit_uidx -- NOT a replacement yet.
+--
+-- DRAFT -- NOT YET APPLIED. Read-only work only; no DDL has been run against
+-- live Neon for this file.
+--
+-- WHY THIS INDEX, AND WHY ITS PREDICATE HAS `answer_nonce is null`
+--
+-- db/035 (also a draft, applied before or alongside this one) adds
+-- events.answer_nonce. Quiz (app/api/answer/route.ts) never writes it -- that
+-- column stays null on every row quiz inserts, in this package and for the
+-- lifetime of pkg 0/pkg 1. This index's predicate matches quiz's own amended
+-- ON CONFLICT predicate (pkg 0, this same design revision) EXACTLY:
+-- `event_type = 'question_answered' and content_item_id is not null and
+-- answer_nonce is null`. That exact match is what lets db/036b (step 4) drop
+-- db/008's ORIGINAL index later without quiz's app code ever needing a
+-- second, separate deploy in between -- once pkg 0 ships (a predicate that
+-- still correctly INFERS db/008's weaker predicate, because a stronger given
+-- predicate implies a weaker one), this index becomes the arbiter Postgres
+-- keeps using once the old one is gone, with no further app change.
+--
+-- SAME COLUMN LIST AS db/008's events_answer_commit_uidx
+--
+-- (session_id, round, content_item_id, student_id, boards_completed),
+-- NULLS NOT DISTINCT for the identical reason db/008's own header gives: a
+-- NULL student_id (preserve-anonymously rows) or NULL boards_completed
+-- (quiz/choose-word never write it) must each collapse against other NULLs
+-- of the same column, not be treated as distinct-by-default.
+--
+-- WHY CREATE INDEX CONCURRENTLY (unlike every prior migration in this repo)
+--
+-- db/008 through db/035's own "WHY NOT CREATE INDEX CONCURRENTLY" sections
+-- all reasoned that this table is small enough for a plain CREATE INDEX's
+-- ACCESS EXCLUSIVE lock to be sub-millisecond. This migration is the design
+-- doc's own explicit instruction to use CONCURRENTLY here regardless (see
+-- the migration sequence table) -- the two live side by side for a real
+-- window (steps 2 through 4), during which quiz keeps taking writes, and
+-- CONCURRENTLY is what avoids a lock-table stall on `events` for that whole
+-- window even at today's small row count. CREATE INDEX CONCURRENTLY cannot
+-- run inside a transaction block; the statement below must be executed on
+-- its own, exactly as written.
+--
+-- MUST COMPLETE AND VERIFY indisvalid BEFORE ANYTHING DEPENDS ON IT
+--
+-- A CREATE INDEX CONCURRENTLY that fails partway (e.g. a competing lock, a
+-- killed session) leaves the index present but INVALID -- indisvalid = false
+-- in pg_index -- silently enforcing nothing while still being a real object
+-- Postgres could otherwise pick as an ON CONFLICT arbiter. The verify query
+-- below is not optional bookkeeping; a human must confirm indisvalid = true
+-- before pkg 0 (this design's step 3) is deployed, and before db/036b (step
+-- 4) ever drops the old index this one is meant to replace.
+--
+-- APPLY ORDER
+--
+-- Step 2 of the design doc's sequence table: after db/035 (step 1, adds the
+-- answer_nonce column this predicate reads), before pkg 0 is deployed (step
+-- 3) and well before db/036b (step 4, drops db/008's original index). Safe
+-- to apply on its own at any time relative to db/034 (orthogonal, unrelated
+-- index) -- this migration does not touch, reference, or supersede db/034.
+--
+-- WHAT THIS FILE DELIBERATELY DOES NOT DO
+--
+-- * Does not touch, drop, or retarget db/008's events_answer_commit_uidx --
+--   that is db/036b's job, a separate file, only after this index is
+--   verified valid and pkg 0 has shipped.
+-- * No application code change here -- app/api/answer/route.ts's ON CONFLICT
+--   predicate change (pkg 0) is a separate app deploy, sequenced per the
+--   design doc's table, not bundled into this schema-only file.
+-- * No backfill, no data change of any kind.
+--
+-- PREFLIGHT (read-only, run before applying)
+--
+--   select indexname from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_commit_v2_uidx';
+--     -- expect (empty) -- confirms the index is genuinely new.
+--
+--   select count(*) as n from events
+--   where event_type = 'question_answered' and content_item_id is not null
+--     and answer_nonce is null;
+--     -- context only -- every quiz row plus every choose-word row written
+--     -- before pkg 1 ships matches this predicate; none of them can violate
+--     -- a uniqueness constraint merely by existing, since the index build
+--     -- itself is what would surface a violation, not this count.
+
+create unique index concurrently if not exists events_answer_commit_v2_uidx
+  on events (session_id, round, content_item_id, student_id, boards_completed)
+  nulls not distinct
+  where event_type = 'question_answered' and content_item_id is not null and answer_nonce is null;
+
+-- Verify after running -- MANDATORY, not optional, before any later step in
+-- the sequence depends on this index (read-only, safe to run anytime):
+--
+--   select indexrelid::regclass as index_name, indisvalid
+--   from pg_index
+--   where indexrelid = 'events_answer_commit_v2_uidx'::regclass;
+--     -- expect one row, indisvalid = true. If indisvalid = false, DROP INDEX
+--     -- events_answer_commit_v2_uidx and re-run the CREATE statement above --
+--     -- do not proceed to db/036b or pkg 0 with an invalid index in place.
+--
+--   select indexdef from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_commit_v2_uidx';
+--     -- expect: CREATE UNIQUE INDEX events_answer_commit_v2_uidx ON
+--     -- public.events USING btree (session_id, round, content_item_id,
+--     -- student_id, boards_completed) NULLS NOT DISTINCT WHERE
+--     -- ((event_type = 'question_answered'::text) AND (content_item_id IS
+--     -- NOT NULL) AND (answer_nonce IS NULL))
+--
+--   select session_id, round, content_item_id, student_id, boards_completed, count(*) as n
+--   from events
+--   where event_type = 'question_answered' and content_item_id is not null and answer_nonce is null
+--   group by session_id, round, content_item_id, student_id, boards_completed
+--   having count(*) > 1;
+--     -- expect zero rows -- if this index built successfully at all, this is
+--     -- already guaranteed going forward; this query is a sanity check.

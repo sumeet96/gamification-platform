@@ -17,7 +17,12 @@ import { getGame, type FlatPoints } from '@/lib/games/registry'
 const WORD_GAME_ID = 'choose-word'
 const WORD_POINTS = getGame(WORD_GAME_ID).points as FlatPoints
 
-interface WordQuestion { itemId: string; clue: string; options: string[] }
+// `token` (package 1 of the rotating-session_id/round fix, db/035): the
+// signed, single-use nonce GET /api/word/question minted for THIS exact
+// item -- held alongside the question data it was issued with, sent back
+// verbatim on submit, never generated or altered client-side. See
+// app/api/word/answer/route.ts's header for what it closes.
+interface WordQuestion { itemId: string; clue: string; options: string[]; token: string }
 interface AnswerResult { correct: boolean; correctText: string; pointsDelta: number; netAfter: number }
 
 // Mirrors app/quiz/page.tsx's Feedback: 'none' while the question is live,
@@ -107,6 +112,15 @@ export default function WordGame() {
   // then retried anyway cannot double-count the same delta. Reset per round
   // in beginRound.
   const appliedItemIdsRef = useRef<Set<string>>(new Set())
+  // Single in-flight serve guard (package 1 of the rotating-session_id/round
+  // fix): bumped at the START of every fetchQuestion call, and every
+  // in-flight call checks it hasn't been superseded before applying its
+  // response. Without this, two racing fetchQuestion calls (e.g. an effect
+  // double-fire) could resolve out of order and the OLDER response's
+  // question+token could clobber the NEWER one's after the newer one already
+  // rendered -- the held token would then belong to a question no longer on
+  // screen. Only the LATEST call's response is ever allowed to update state.
+  const serveSeqRef = useRef(0)
 
   const isTime = config?.lever === 'time'
   const total = config ? roundLength(config.mode) : 0
@@ -116,7 +130,20 @@ export default function WordGame() {
   // same reasoning as match's fetchBoard: the caller (beginRound) hasn't seen
   // its own setState calls commit to a render yet, so closing over context
   // here would risk a stale (often null) config on the very first call.
-  async function fetchQuestion(cfg: GameConfig, state: LeverState, round: number) {
+  // `answeredThisRound` (Fix 3, 22 Aug 2026): explicit, not read off roundTotals
+  // state inside this closure -- same reasoning as cfg/state/round above.
+  // beginRound calls setRoundTotals then void fetchQuestion(...) in the same
+  // tick, so a fetchQuestion instance invoked from there would otherwise close
+  // over the PREVIOUS round's stale roundTotals.answered, not the 0 the new
+  // round actually starts at. Used below to tell "this round never served a
+  // single question" apart from "a genuinely short round that answered at
+  // least one before its pool/bucket ran dry."
+  async function fetchQuestion(cfg: GameConfig, state: LeverState, round: number, answeredThisRound: number) {
+    // Single in-flight serve guard (see the ref's own comment): this call's
+    // sequence number. Any check below against serveSeqRef.current after an
+    // await is what detects a NEWER fetchQuestion call having started (and
+    // therefore this one's result must be discarded, not applied).
+    const seq = ++serveSeqRef.current
     setPhase('loading')
     setQuestionError(null)
     // Item-grained: the 'item' timing profile, never 'board' -- that
@@ -126,6 +153,7 @@ export default function WordGame() {
       const params = new URLSearchParams({ difficulty: String(difficulty), session_id: sessionId, round: String(round) })
       const res = await fetch(`/api/word/question?${params.toString()}`)
       const data = await res.json()
+      if (seq !== serveSeqRef.current) return // superseded by a newer serve -- never apply a stale response
       if (!res.ok || !data?.ok) {
         // FIX 5: the per-round item pool ran dry -- every eligible term row
         // for THIS (session, round) has already been answered (normal mode
@@ -138,6 +166,26 @@ export default function WordGame() {
         // a completed round as an abandonment, corrupting the persistence
         // measure in the opposite direction from the bug it was built to catch.
         if (data?.error === 'round exhausted') {
+          if (answeredThisRound === 0) {
+            // FIX 3 (22 Aug 2026, query-amplification rework): Rule 1b's
+            // bucket-exhaustion path (docs/architecture/answer-scoring-anchor-
+            // design.md) can now return 'round exhausted' on the VERY FIRST
+            // fetch of a round -- e.g. the whole item pool is locked out in
+            // the current serve bucket after a burst of "keep going" rounds.
+            // This round never actually got underway, so it is an
+            // ABANDONMENT, not a completed one -- calling finishRound() here
+            // would recordRound a fabricated 0-answered round and
+            // announceRoundOffer for content that was never served, repeating
+            // on every "Keep Going" click until the bucket rolls a few
+            // minutes later (persistence is a primary research outcome; these
+            // were phantom rounds). round_start already fired in beginRound,
+            // so abandonRound is what correctly pairs it -- same treatment as
+            // the 'not enough term items' and network-failure branches below.
+            setQuestionError('No new questions are available right now -- try again in a few minutes.')
+            abandonRound(round, { game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever })
+            setPhase('setup')
+            return
+          }
           finishRound()
           return
         }
@@ -153,7 +201,7 @@ export default function WordGame() {
         setPhase('setup')
         return
       }
-      setQuestion({ itemId: data.itemId, clue: data.clue, options: data.options })
+      setQuestion({ itemId: data.itemId, clue: data.clue, options: data.options, token: data.token })
       // FIX 6: only ever true once the question route actually exposes
       // item-select.ts's difficultyHonored decision -- absent, this defaults
       // to false and the Level badge stays hidden, never a client-side guess.
@@ -169,6 +217,7 @@ export default function WordGame() {
       qStartRef.current = Date.now()
       setPhase('playing')
     } catch (err) {
+      if (seq !== serveSeqRef.current) return // superseded by a newer serve
       console.error('word: question fetch failed', err)
       setQuestionError('Could not load a question. Please try again.')
       abandonRound(round, { game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever })
@@ -188,7 +237,7 @@ export default function WordGame() {
     appliedItemIdsRef.current = new Set()
     setLeverState(startState)
     emit({ event_type: 'round_start', game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever, round: nextRoundNo, difficulty_level: startDiff })
-    void fetchQuestion(cfg, startState, nextRoundNo)
+    void fetchQuestion(cfg, startState, nextRoundNo, 0)
   }
 
   function startRound() {
@@ -274,7 +323,12 @@ export default function WordGame() {
           session_id: sessionId,
           client_student_id: studentId ?? undefined,
           round: roundNo,
+          // `token` is what the server actually scores against -- see
+          // app/api/word/answer/route.ts's header. `item_id` is still sent
+          // for logging/debugging symmetry with the other games' routes, but
+          // the server deliberately never reads it.
           item_id: question.itemId,
+          token: question.token,
           selected_text: selectedText,
           mode: cfg.mode,
           lever: cfg.lever,
@@ -287,6 +341,25 @@ export default function WordGame() {
       const data = await res.json()
       if (!res.ok || !data?.ok) {
         console.error('word: /api/word/answer failed', data)
+        // Client contract (answer-scoring anchor design, revision 2 --
+        // docs/architecture/answer-scoring-anchor-design.md's "Client
+        // contract" section): branch on `retry === 'refetch'`, NOT on
+        // specific error strings. app/api/word/answer/route.ts sends this for
+        // both 'token expired' (readBoardToken's own TTL/signature check) and
+        // 'token superseded' (Rule 1's anchor resolution came back null) --
+        // in both cases nothing was scored server-side, so this is NOT a lost
+        // answer the way a timeout/network failure is. Never dead-end on it:
+        // silently re-fetch a fresh question instead of showing an error or a
+        // dead retry button. Does not touch roundTotals -- the question being
+        // replaced was never actually attempted from the server's point of
+        // view, and this branch is checked BEFORE `data?.duplicate` below so
+        // a `retry: 'refetch'` response (which never carries `duplicate`,
+        // per the client contract) can never be misread as a scored replay.
+        if (data?.retry === 'refetch') {
+          console.warn('word: token rejected, fetching a fresh question instead of retrying', data)
+          void fetchQuestion(cfg, state, roundNo, roundTotals.answered)
+          return
+        }
         if (data?.duplicate) {
           // FIX 3: the original attempt for this question already scored
           // server-side, and the 409 payload now carries what it recorded
@@ -297,18 +370,35 @@ export default function WordGame() {
           // that already applied the original response and retried anyway
           // (e.g. a fast double-click on Retry Submit) cannot double-count
           // the same delta.
-          const recorded = data as AnswerResult
+          // GUARDED CAST: this used to cast `data` straight to AnswerResult
+          // and trust every field was present. findCommittedAnswer
+          // (lib/game/answer-commit.ts) can return null (a lookup error, or
+          // a genuine miss) even on a real 'conflict' outcome, in which case
+          // the route's 409 body carries `duplicate: true` with NO
+          // correct/correctText/pointsDelta/netAfter at all -- an unguarded
+          // cast then read `recorded.pointsDelta` as `undefined`,
+          // `t.net + undefined` is NaN, and roundNetRef.current itself became
+          // NaN forever for the rest of the round (undefined + a number is
+          // always NaN in JS, and it never recovers on its own). Mirrors
+          // app/quiz/page.tsx's identical guard on its own 409 branch.
+          const recorded = data as Partial<AnswerResult>
+          const dupCorrect = !!recorded.correct
+          const dupDelta = typeof recorded.pointsDelta === 'number' ? recorded.pointsDelta : 0
           if (!appliedItemIdsRef.current.has(question.itemId)) {
             appliedItemIdsRef.current.add(question.itemId)
-            // Authoritative running total from the server, NOT round_net_before
-            // + pointsDelta -- this client's round_net_before may already have
-            // drifted from what the server actually has on file.
-            roundNetRef.current = recorded.netAfter
+            // Authoritative running total from the server when it sent one,
+            // NOT round_net_before + pointsDelta -- this client's
+            // round_net_before may already have drifted from what the server
+            // actually has on file. Falls back to the client's own running
+            // total + dupDelta only when the server couldn't recover
+            // netAfter at all (dupDelta is 0 in that case too, so this is a
+            // no-op, not a fabricated number).
+            roundNetRef.current = typeof recorded.netAfter === 'number' ? recorded.netAfter : roundNetRef.current + dupDelta
             setRoundTotals((t) => ({
-              net: t.net + recorded.pointsDelta,
-              potential: t.potential + (recorded.correct ? recorded.pointsDelta : 0),
-              correct: t.correct + (recorded.correct ? 1 : 0),
-              wrong: t.wrong + (recorded.correct ? 0 : 1),
+              net: t.net + dupDelta,
+              potential: t.potential + (dupCorrect ? dupDelta : 0),
+              correct: t.correct + (dupCorrect ? 1 : 0),
+              wrong: t.wrong + (dupCorrect ? 0 : 1),
               answered: t.answered + 1, // count it, so the round length is right
               peakDifficulty: Math.max(t.peakDifficulty, state.difficulty),
               bestTimeMs: t.bestTimeMs, // no authoritative timing for the original attempt
@@ -422,7 +512,7 @@ export default function WordGame() {
     if (roundTotals.answered >= total) {
       finishRound()
     } else {
-      void fetchQuestion(config, leverState, roundNo)
+      void fetchQuestion(config, leverState, roundNo, roundTotals.answered)
     }
   }
 
