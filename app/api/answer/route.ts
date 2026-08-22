@@ -2,9 +2,10 @@ import { getSql } from '@/lib/db/client'
 import { getGame } from '@/lib/games/registry'
 import { findSeedAnswer } from '@/lib/game/questions.server'
 import { attributeStudent, insertAnswerAtomic, findCommittedAnswer } from '@/lib/game/answer-commit'
-import { getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
+import { issueRoundToken, verifyRoundToken } from '@/lib/auth/round-token'
 
 // POST /api/answer -- the scoring route (package Q1). This is the ONLY place a
 // `question_answered` event gets written; app/api/events/route.ts refuses that
@@ -62,8 +63,70 @@ export async function POST(req: Request) {
   }
 
   const sql = getSql()
-  const sessionId = typeof body.session_id === 'string' ? body.session_id : null
-  const round = typeof body.round === 'number' ? body.round : null
+
+  // ROUND TOKEN (dedupe-hole closure, 22 Aug 2026): session_id and round are
+  // no longer read from the body at all -- both now come exclusively from the
+  // signed round token GET /api/questions minted for this round
+  // (lib/auth/round-token.ts). Before this, a rewritten sessionStorage
+  // session_id or a hand-edited `round` field let a client re-answer/re-score
+  // the same item without limit, because the per-round dedupe key
+  // (session_id, round, content_item_id) was only as strong as its weakest,
+  // unauthenticated component. body.session_id/body.round are still accepted
+  // on the wire (harmless, and app/quiz/page.tsx still sends session_id for
+  // other purposes) but are never read below.
+  //
+  // Requires a signed-in student whenever sql is configured -- a stricter
+  // posture than this route had before (it used to permit a fully anonymous
+  // POST to score against a real content_items row, via attributeStudent's
+  // student=null path). A round token can only ever be minted by GET
+  // /api/questions for an authenticated student in the first place (see that
+  // route's header), so an anonymous caller here could never have a genuine
+  // one anyway -- this is a side effect of the token requirement, not a
+  // separate auth tightening, and is called out explicitly for the
+  // adversarial review this change gets before it ships.
+  let sessionId: string | null = null
+  let round: number | null = null
+  let tokenStudentId: string | null = null
+  if (sql) {
+    const cookieStudent = await getCurrentStudent()
+    if (!cookieStudent) {
+      return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
+    }
+    const verified = verifyRoundToken(typeof body.round_token === 'string' ? body.round_token : null)
+    if (!verified) {
+      return Response.json({ ok: false, error: 'missing or invalid round token' }, { status: 400 })
+    }
+    if (verified.payload.studentId !== cookieStudent.id || verified.payload.gameType !== 'quiz') {
+      console.error('answer: round token does not belong to this student or game, refusing to score', {
+        cookie_student_id: cookieStudent.id,
+        token_student_id: verified.payload.studentId,
+        token_game_type: verified.payload.gameType,
+      })
+      return Response.json({ ok: false, error: 'round token does not belong to this student' }, { status: 400 })
+    }
+    if (verified.expired) {
+      // Expected lifecycle event, not an attack: a genuinely slow student can
+      // outlast ROUND_TOKEN_TTL_SECONDS. Never a dead end -- `expired: true`
+      // is a distinct, recoverable signal the client uses to end the round
+      // gracefully (same as a natural finish) instead of retrying a token
+      // that can never become valid again. No event is written for this
+      // attempt (nothing was scored), which is correct: the item was never
+      // actually graded, so there is nothing to preserve a row for.
+      return Response.json({ ok: false, error: 'round expired', expired: true }, { status: 409 })
+    }
+    sessionId = verified.payload.sittingId
+    round = verified.payload.round
+    tokenStudentId = verified.payload.studentId
+  }
+
+  // Refreshed on every response that reaches this far (same sitting, same
+  // round, fresh iat/expiry) so a genuinely long round -- up to 20 questions
+  // -- never runs out of a valid token between answers. `null` whenever no
+  // token was involved in the first place (sql not configured).
+  const refreshedRoundToken =
+    sql && tokenStudentId && sessionId && round !== null
+      ? issueRoundToken(sessionId, round, tokenStudentId, 'quiz')
+      : null
 
   // Student attribution + the client/cookie mismatch guard now live in
   // lib/game/answer-commit.ts (package A3 extraction) so the
@@ -287,11 +350,12 @@ export async function POST(req: Request) {
             correctIndex: answerIndex,
             pointsDelta: recorded.pointsDelta,
             netAfter: recorded.netAfter,
+            roundToken: refreshedRoundToken,
           },
           { status: 409 }
         )
       }
-      return Response.json({ ok: false, error: 'already answered', duplicate: true }, { status: 409 })
+      return Response.json({ ok: false, error: 'already answered', duplicate: true, roundToken: refreshedRoundToken }, { status: 409 })
     }
     // REVERSED (adversarial review of the course_id wiring, 21 Aug 2026):
     // FIX 4's original contract silently returned a score even when
@@ -310,5 +374,5 @@ export async function POST(req: Request) {
     }
   }
 
-  return Response.json({ ok: true, correct, correctIndex: answerIndex, pointsDelta, netAfter })
+  return Response.json({ ok: true, correct, correctIndex: answerIndex, pointsDelta, netAfter, roundToken: refreshedRoundToken })
 }

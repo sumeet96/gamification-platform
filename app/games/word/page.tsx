@@ -46,9 +46,11 @@ interface RoundTotals {
 export default function WordGame() {
   const router = useRouter()
   const {
-    getConfig, session, sessionId, studentId, setConfig,
+    getConfig, sessionId, studentId, setConfig,
     recordRound, registerContinue, announceRoundOffer, emit, abandonRound,
+    getRoundToken, setRoundToken,
   } = useGame()
+  const roundToken = getRoundToken('choose-word')
   // FIX 5 (A5 review): only a config this game's own setup screen set,
   // tagged WORD_GAME_ID, is ever handed back -- see lib/game/engine.ts's
   // configBelongsTo.
@@ -112,20 +114,46 @@ export default function WordGame() {
   const total = config ? roundLength(config.mode) : 0
 
   // ---- Question fetch -----------------------------------------------------
-  // Takes `cfg`/`state`/`round` explicitly rather than reading context/state --
+  // Takes `cfg`/`state` explicitly rather than reading context/state --
   // same reasoning as match's fetchBoard: the caller (beginRound) hasn't seen
   // its own setState calls commit to a render yet, so closing over context
   // here would risk a stale (often null) config on the very first call.
-  async function fetchQuestion(cfg: GameConfig, state: LeverState, round: number) {
+  //
+  // `roundStart` (MED 4 fix, 22 Aug 2026 round-token rework): set only by
+  // beginRound's call, for the ONE fetch per round that must emit
+  // 'round_start' once the server confirms this round's actual number --
+  // every other call (nextQuestion, mid-round) just refreshes `roundNo`
+  // state, which should already agree. `startDifficulty` is the level that
+  // round_start's `difficulty_level` field logs, computed by beginRound
+  // before this round's `state` (still just the starting LeverState) exists
+  // as a rendered value.
+  async function fetchQuestion(
+    cfg: GameConfig,
+    state: LeverState,
+    roundStart?: { startDifficulty: number }
+  ) {
     setPhase('loading')
     setQuestionError(null)
     // Item-grained: the 'item' timing profile, never 'board' -- that
     // profile's constants are sized for a six-pair match board.
     const { difficulty, timeLimit } = resolveLever(cfg, state, 'item')
     try {
-      const params = new URLSearchParams({ difficulty: String(difficulty), session_id: sessionId, round: String(round) })
+      // ROUND TOKEN (dedupe-hole closure, 22 Aug 2026): session_id/round are
+      // no longer trusted by the server for scoring at all -- both come
+      // exclusively from round_token (lib/auth/round-token.ts), continued or
+      // advanced server-side by app/api/word/question/route.ts. `mode`
+      // (pacing only) feeds that route's round-length gate. session_id is
+      // still sent (harmless, still used for pool-exclusion consistency
+      // logging) but see that route's header for why it's never trusted as a
+      // sitting id.
+      const params = new URLSearchParams({ difficulty: String(difficulty), session_id: sessionId, mode: cfg.mode })
+      if (roundToken) params.set('round_token', roundToken)
       const res = await fetch(`/api/word/question?${params.toString()}`)
       const data = await res.json()
+      // Refresh the round token off ANY response that carries one -- both the
+      // normal success path and the 'round exhausted' 409 (which explicitly
+      // ADVANCES the round, see that route's header) mint one.
+      if (typeof data?.roundToken === 'string') setRoundToken('choose-word', data.roundToken)
       if (!res.ok || !data?.ok) {
         // FIX 5: the per-round item pool ran dry -- every eligible term row
         // for THIS (session, round) has already been answered (normal mode
@@ -146,12 +174,36 @@ export default function WordGame() {
             ? 'Not enough term items are ready for this game yet -- try again soon.'
             : 'Could not load a question. Please try again.'
         )
-        // This round already logged round_start (beginRound) but can never reach
-        // a question now -- it must still consume its round number, same reasoning
-        // as match's fetchBoard failure path.
-        abandonRound(round, { game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever })
+        // MED 4 fix: a ROUND-START failure (roundStart set) never got far
+        // enough to have a server-confirmed round at all -- round_start below
+        // only fires on success, so nothing was ever logged for this attempt
+        // and there is no round number yet to report as abandoned. A MID-
+        // round failure DOES have one (`roundNo` state, confirmed by this
+        // round's earlier successful fetch) and must still consume it, same
+        // reasoning as match's fetchBoard failure path.
+        if (!roundStart) {
+          abandonRound(roundNo, { game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever })
+        }
         setPhase('setup')
         return
+      }
+      // MED 4 fix: the round number this round's lifecycle events get
+      // labelled with comes from the SAME server decision that decided the
+      // round for question_answered rows (decideRoundToken, called by this
+      // same GET) -- never session.roundsPlayed+1, a global cross-game
+      // counter that could disagree with it the moment a student played quiz
+      // first. round_start only fires once, on the round's first successful
+      // fetch (roundStart set) -- every later call in the round just keeps
+      // `roundNo` state fresh (harmless; the round number shouldn't change
+      // again until the round is actually over).
+      if (typeof data.round === 'number') {
+        setRoundNo(data.round)
+        if (roundStart) {
+          emit({
+            event_type: 'round_start', game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever,
+            round: data.round, difficulty_level: roundStart.startDifficulty,
+          })
+        }
       }
       setQuestion({ itemId: data.itemId, clue: data.clue, options: data.options })
       // FIX 6: only ever true once the question route actually exposes
@@ -171,7 +223,11 @@ export default function WordGame() {
     } catch (err) {
       console.error('word: question fetch failed', err)
       setQuestionError('Could not load a question. Please try again.')
-      abandonRound(round, { game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever })
+      // See the identical `if (!roundStart)` guard above for why a
+      // round-start failure has no round number to abandon.
+      if (!roundStart) {
+        abandonRound(roundNo, { game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever })
+      }
       setPhase('setup')
     }
   }
@@ -180,15 +236,15 @@ export default function WordGame() {
 
   function beginRound(cfg: GameConfig) {
     const startState = initialLeverState(cfg)
-    const nextRoundNo = session.roundsPlayed + 1
     const { difficulty: startDiff } = resolveLever(cfg, startState, 'item')
-    setRoundNo(nextRoundNo)
     setRoundTotals({ net: 0, potential: 0, correct: 0, wrong: 0, answered: 0, peakDifficulty: startDiff, bestTimeMs: null })
     roundNetRef.current = 0
     appliedItemIdsRef.current = new Set()
     setLeverState(startState)
-    emit({ event_type: 'round_start', game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever, round: nextRoundNo, difficulty_level: startDiff })
-    void fetchQuestion(cfg, startState, nextRoundNo)
+    // round_start is emitted inside fetchQuestion once the server confirms
+    // this round's actual number (MED 4 fix, 22 Aug 2026 round-token
+    // rework) -- see that function's `roundStart` branch.
+    void fetchQuestion(cfg, startState, { startDifficulty: startDiff })
   }
 
   function startRound() {
@@ -274,6 +330,9 @@ export default function WordGame() {
           session_id: sessionId,
           client_student_id: studentId ?? undefined,
           round: roundNo,
+          // The server derives session_id/round from this, never from the
+          // two fields above -- see app/api/word/answer/route.ts's header.
+          round_token: roundToken,
           item_id: question.itemId,
           selected_text: selectedText,
           mode: cfg.mode,
@@ -285,8 +344,21 @@ export default function WordGame() {
         }),
       })
       const data = await res.json()
+      // Refresh the round token regardless of ok/duplicate/failure -- see
+      // app/quiz/page.tsx's identical comment.
+      if (typeof data?.roundToken === 'string') setRoundToken('choose-word', data.roundToken)
       if (!res.ok || !data?.ok) {
         console.error('word: /api/word/answer failed', data)
+        if (data?.expired) {
+          // The round token outlived ROUND_TOKEN_TTL_SECONDS -- an expected
+          // lifecycle event for a genuinely slow round, never an attack.
+          // Never a dead end: end the round gracefully with whatever was
+          // answered so far, same posture as the 'round exhausted' branch in
+          // fetchQuestion above (see app/api/word/answer/route.ts's header
+          // for the contract).
+          finishRound()
+          return
+        }
         if (data?.duplicate) {
           // FIX 3: the original attempt for this question already scored
           // server-side, and the 409 payload now carries what it recorded
@@ -422,7 +494,7 @@ export default function WordGame() {
     if (roundTotals.answered >= total) {
       finishRound()
     } else {
-      void fetchQuestion(config, leverState, roundNo)
+      void fetchQuestion(config, leverState)
     }
   }
 

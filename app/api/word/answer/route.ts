@@ -3,9 +3,10 @@ import { getGame } from '@/lib/games/registry'
 import { matchesTerm } from '@/lib/games/match'
 import { isOfferedOption } from '@/lib/games/word'
 import { attributeStudent, insertAnswerAtomic, findCommittedAnswer } from '@/lib/game/answer-commit'
-import { getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
+import { issueRoundToken, verifyRoundToken } from '@/lib/auth/round-token'
 
 // POST /api/word/answer -- scores one choose-the-right-word item (package A3).
 // Mirrors app/api/answer/route.ts closely (both now share
@@ -58,13 +59,46 @@ export async function POST(req: Request) {
   const sql = getSql()
   if (!sql) return Response.json({ ok: false, error: 'database not configured' }, { status: 500 })
 
-  const sessionId = typeof body.session_id === 'string' ? body.session_id : null
-  // Required (unlike the quiz's tolerant `if (sql && sessionId)` skip):
-  // events.session_id is NOT NULL, and the atomic dedupe insert below is
-  // keyed on it -- a missing session_id here would either fail the insert
-  // silently or, worse, land outside the unique index's key entirely.
-  if (!sessionId) return Response.json({ ok: false, error: 'missing session_id' }, { status: 400 })
-  const round = typeof body.round === 'number' ? body.round : null
+  // ROUND TOKEN (dedupe-hole closure, 22 Aug 2026): session_id and round are
+  // no longer read from the body at all -- both now come exclusively from
+  // the signed round token GET /api/word/question minted (lib/auth/round-
+  // token.ts), mirroring app/api/answer/route.ts's identical fix -- see that
+  // file's comment for the full exploit this closes. body.session_id/
+  // body.round are still accepted on the wire but never read below.
+  //
+  // Requires a signed-in student whose cookie matches the token -- this route
+  // already required `sql` unconditionally (no seed-fallback path exists for
+  // choose-word), but did not previously call getCurrentStudent() itself
+  // (only attributeStudent, which tolerates a null student). A round token
+  // can only ever be minted by GET /api/word/question for an authenticated
+  // student in the first place, so an anonymous caller here could never have
+  // a genuine one anyway -- flagged for the adversarial review this class of
+  // change gets, same as the quiz route.
+  const cookieStudent = await getCurrentStudent()
+  if (!cookieStudent) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
+  const verified = verifyRoundToken(typeof body.round_token === 'string' ? body.round_token : null)
+  if (!verified) return Response.json({ ok: false, error: 'missing or invalid round token' }, { status: 400 })
+  if (verified.payload.studentId !== cookieStudent.id || verified.payload.gameType !== 'choose-word') {
+    console.error('word/answer: round token does not belong to this student or game, refusing to score', {
+      cookie_student_id: cookieStudent.id,
+      token_student_id: verified.payload.studentId,
+      token_game_type: verified.payload.gameType,
+    })
+    return Response.json({ ok: false, error: 'round token does not belong to this student' }, { status: 400 })
+  }
+  if (verified.expired) {
+    // Same expected-lifecycle-event handling as app/api/answer/route.ts's
+    // identical branch: never a dead end, the client ends the round
+    // gracefully instead of retrying a token that can never become valid
+    // again. Nothing was scored, so there is no row to preserve.
+    return Response.json({ ok: false, error: 'round expired', expired: true }, { status: 409 })
+  }
+  const sessionId = verified.payload.sittingId
+  const round = verified.payload.round
+  // Refreshed on every response that reaches this far (same sitting, same
+  // round, fresh iat/expiry) -- see app/api/answer/route.ts's identical
+  // comment for why.
+  const refreshedRoundToken = issueRoundToken(sessionId, round, cookieStudent.id, 'choose-word')
 
   const clientStudentId = typeof body.client_student_id === 'string' ? body.client_student_id : null
   const attribution = await attributeStudent(clientStudentId, 'word/answer', {
@@ -258,11 +292,12 @@ export async function POST(req: Request) {
           correctText: item.term,
           pointsDelta: recorded.pointsDelta,
           netAfter: recorded.netAfter,
+          roundToken: refreshedRoundToken,
         },
         { status: 409 }
       )
     }
-    return Response.json({ ok: false, error: 'already answered', duplicate: true }, { status: 409 })
+    return Response.json({ ok: false, error: 'already answered', duplicate: true, roundToken: refreshedRoundToken }, { status: 409 })
   }
   // REVERSED, mirrors app/api/answer/route.ts's identical fix: 'error' used
   // to fall through to a success response (a lost log row traded for not
@@ -274,5 +309,5 @@ export async function POST(req: Request) {
     return Response.json({ ok: false, error: 'failed to record answer' }, { status: 500 })
   }
 
-  return Response.json({ ok: true, correct, correctText: item.term, pointsDelta, netAfter })
+  return Response.json({ ok: true, correct, correctText: item.term, pointsDelta, netAfter, roundToken: refreshedRoundToken })
 }

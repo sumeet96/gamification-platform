@@ -19,7 +19,8 @@ interface RoundTally {
 
 export default function Quiz() {
   const router = useRouter()
-  const { getConfig, session, sessionId, studentId, recordRound, emit, abandonRound } = useGame()
+  const { getConfig, session, sessionId, studentId, recordRound, emit, abandonRound, getRoundToken, setRoundToken } = useGame()
+  const roundToken = getRoundToken('quiz')
   // FIX 5 (A5 review): getConfig(QUIZ_OWNER_ID) returns null unless the
   // persisted config was actually set by this game's own setup screen
   // (app/game-setup/page.tsx) -- a browser-back from a lever-less game like
@@ -71,6 +72,21 @@ export default function Quiz() {
   const [difficultyHonored, setDifficultyHonored] = useState(false)
 
   const usedRef = useRef<Set<string>>(new Set())
+  // HIGH 3 fix (22 Aug 2026 round-token rework): item ids whose duplicate-409
+  // result has already been applied to `round`/leverState THIS round -- same
+  // guard, same reasoning as app/games/word/page.tsx's appliedItemIdsRef.
+  // Reset per round alongside usedRef in the pool-fetch effect below.
+  const appliedItemIdsRef = useRef<Set<string>>(new Set())
+  // MED 4 fix (22 Aug 2026 round-token rework): the server-authoritative
+  // round number for the round currently in progress -- set from
+  // /api/questions' `round` field (the SAME decision app/api/answer/route.ts
+  // uses for `question_answered` rows), never `session.roundsPlayed + 1` (a
+  // global, cross-game counter that could disagree with it the moment a
+  // student played choose-word first). A ref, not state: read from callbacks
+  // (commit/finish/exit) defined before the pool-fetch effect's async
+  // closure would have committed a state update, same reasoning as
+  // limitRef/qStartRef below.
+  const roundNumberRef = useRef(1)
   const qStartRef = useRef(0)
   const limitRef = useRef<number | null>(null) // current question's time limit (time mode)
   const configRef = useRef(config)
@@ -91,7 +107,6 @@ export default function Quiz() {
 
   const total = config ? roundLength(config.mode) : 0
   const isTime = config?.lever === 'time'
-  const roundNo = session.roundsPlayed + 1
 
   // Fetch the question pool (AI-generated from Neon, else seed) and initialise the round.
   useEffect(() => {
@@ -99,8 +114,23 @@ export default function Quiz() {
     let cancelled = false
     ;(async () => {
       let p: Question[]
+      // MED 4 fix (22 Aug 2026 round-token rework): the round number this
+      // round's lifecycle events get labelled with -- filled in from
+      // /api/questions' `round` field below when the DB-backed path is
+      // taken; stays null on the seed/no-DB path, which has no server round
+      // concept at all (see the `roundNo` fallback further down).
+      let serverRound: number | null = null
       try {
-        const res = await fetch('/api/questions')
+        // ROUND TOKEN (dedupe-hole closure, 22 Aug 2026): session_id seeds a
+        // brand-new sitting only when there's no round token yet to present;
+        // round_token (if this tab already holds one from a previous round of
+        // THIS sitting) tells the server to advance to the next round, same
+        // sitting -- see app/api/questions/route.ts's header. app/api/answer/
+        // route.ts is where this token actually gets verified and used;
+        // nothing below reads `round` off anything client-side for scoring.
+        const params = new URLSearchParams({ session_id: sessionId })
+        if (roundToken) params.set('round_token', roundToken)
+        const res = await fetch(`/api/questions?${params.toString()}`)
         const data = await res.json()
         if (data?.source === 'seed' && Array.isArray(data?.questions)) {
           // The ONLY legitimate fallback to the client seed bank: /api/questions
@@ -110,6 +140,10 @@ export default function Quiz() {
           p = data.questions
         } else if (res.ok && Array.isArray(data?.questions) && data.questions.length) {
           p = data.questions
+          // Persist the freshly minted/advanced round token for this round's
+          // /api/answer calls -- see the header comment above.
+          if (typeof data.roundToken === 'string') setRoundToken('quiz', data.roundToken)
+          if (typeof data.round === 'number') serverRound = data.round
         } else {
           // HIGH 1 (adversarial review, 20 Aug 2026): a non-2xx / `ok:false` /
           // empty body here is /api/questions' fail-closed 409 -- the student's
@@ -132,11 +166,17 @@ export default function Quiz() {
         return
       }
       if (cancelled) return
+      // No server round means the seed/no-DB dev path above -- the only case
+      // with no round-token concept at all, so the old global cross-game
+      // counter is the correct (and only) fallback here, not a lingering bug.
+      const roundNo = serverRound ?? session.roundsPlayed + 1
+      roundNumberRef.current = roundNo
       // Change 1: starting difficulty/time limit come from the resolver, not a
       // re-implemented `config.lever === 'adaptive' ? ... : ...` here.
       const startState = initialLeverState(config)
       const { difficulty: startDiff, timeLimit: startLimit } = resolveLever(config, startState)
       usedRef.current = new Set()
+      appliedItemIdsRef.current = new Set()
       const first = pickQuestion(p, startDiff, usedRef.current)
       if (first) usedRef.current.add(first.question.id)
       // time_limit is only meaningful (and only logged) for the time lever --
@@ -196,7 +236,13 @@ export default function Quiz() {
           game_type: quizGameId(config.mode),
           mode: config.mode,
           lever: config.lever,
-          round: roundNo,
+          round: roundNumberRef.current,
+          // The server derives session_id/round from this, never from the
+          // two fields above -- see app/api/answer/route.ts's header. Still
+          // sending session_id/round is harmless informational noise, kept
+          // for the same reason lever/time_limit are still sent even though
+          // that route already ignores those too.
+          round_token: roundToken,
           difficulty_level: leverState.difficulty,
           time_limit: limitRef.current,
           time_taken_ms: elapsed,
@@ -204,28 +250,83 @@ export default function Quiz() {
         }),
       })
       const data = await res.json()
+      // Refresh the round token regardless of ok/duplicate/failure -- both a
+      // success and an idempotent "already answered" replay carry a freshly
+      // reissued one (same sitting, same round, extended expiry); a hard
+      // failure (missing/invalid/expired token) carries none, so this is a
+      // no-op there.
+      if (typeof data?.roundToken === 'string') setRoundToken('quiz', data.roundToken)
       if (!res.ok || !data?.ok) {
         console.error('quiz: /api/answer failed', data)
+        if (data?.expired) {
+          // The round token outlived ROUND_TOKEN_TTL_SECONDS -- an expected
+          // lifecycle event for a genuinely slow round, never an attack.
+          // Never a dead end: end the round gracefully with whatever was
+          // answered so far, exactly like a normal finish, rather than leave
+          // the student stuck retrying a token that can never become valid
+          // again (see app/api/answer/route.ts's header for the contract).
+          finish()
+          return
+        }
+        if (data?.duplicate) {
+          // HIGH 3 fix (22 Aug 2026 round-token rework): the original submit
+          // for this question already scored server-side, and the 409
+          // payload now carries what it recorded (correct/correctIndex/
+          // pointsDelta/netAfter) instead of nothing -- mirrors
+          // app/games/word/page.tsx's identical `duplicate` branch. Before
+          // this, feedback stayed 'none' forever: the Next button never
+          // renders (gated on `feedback !== 'none'`) and the options stay
+          // clickable (`disabled={feedback !== 'none' || submitting}`), so
+          // every re-click just 409'd again -- the only escape was Exit,
+          // which never logs the answer. Gated on appliedItemIdsRef so a
+          // genuine double-duplicate response (e.g. two requests racing for
+          // the same question) cannot double-count the same delta into
+          // `round`.
+          if (!appliedItemIdsRef.current.has(q.id)) {
+            appliedItemIdsRef.current.add(q.id)
+            const dupCorrect = typeof data.correct === 'boolean' ? data.correct : false
+            const dupDelta = typeof data.pointsDelta === 'number' ? data.pointsDelta : 0
+            setRound((r) => ({
+              net: r.net + dupDelta,
+              potential: r.potential + (dupCorrect ? dupDelta : 0),
+              correct: r.correct + (dupCorrect ? 1 : 0),
+              wrong: r.wrong + (dupCorrect ? 0 : 1),
+              answered: r.answered + 1, // count it, so the round length is right
+              peakDifficulty: Math.max(r.peakDifficulty, leverState.difficulty),
+              bestTimeMs: r.bestTimeMs, // no authoritative timing for the original attempt
+            }))
+            setLeverState((prev) => advanceLeverState(config, prev, dupCorrect))
+            setCorrectIndex(typeof data.correctIndex === 'number' ? data.correctIndex : null)
+            setLastDelta(dupDelta)
+            setFeedback(dupCorrect ? 'correct' : 'wrong')
+          }
+        }
         return
       }
       const correct: boolean = data.correct
       const delta: number = data.pointsDelta
-      setRound((r) => ({
-        net: r.net + delta,
-        potential: r.potential + (correct ? delta : 0),
-        correct: r.correct + (correct ? 1 : 0),
-        wrong: r.wrong + (correct ? 0 : 1),
-        answered: r.answered + 1,
-        peakDifficulty: Math.max(r.peakDifficulty, leverState.difficulty),
-        // isTime here is bookkeeping for the round summary (which lever's "best
-        // time" stat to fill in), not a difficulty/time DECISION -- it doesn't
-        // feed back into what the student is given, so it's exempt from the
-        // resolver like the header badge below.
-        bestTimeMs: correct && isTime ? (r.bestTimeMs == null ? elapsed : Math.min(r.bestTimeMs, elapsed)) : r.bestTimeMs,
-      }))
-      // Change 1: difficulty AND streak advance together through the resolver's
-      // partner function, instead of a separate setStreak + conditional setDifficulty.
-      setLeverState((prev) => advanceLeverState(config, prev, correct))
+      // FIX 3 (mirrors app/games/word/page.tsx): belt-and-suspenders against
+      // a genuine success response for a question whose result was already
+      // applied via the duplicate branch above.
+      if (!appliedItemIdsRef.current.has(q.id)) {
+        appliedItemIdsRef.current.add(q.id)
+        setRound((r) => ({
+          net: r.net + delta,
+          potential: r.potential + (correct ? delta : 0),
+          correct: r.correct + (correct ? 1 : 0),
+          wrong: r.wrong + (correct ? 0 : 1),
+          answered: r.answered + 1,
+          peakDifficulty: Math.max(r.peakDifficulty, leverState.difficulty),
+          // isTime here is bookkeeping for the round summary (which lever's "best
+          // time" stat to fill in), not a difficulty/time DECISION -- it doesn't
+          // feed back into what the student is given, so it's exempt from the
+          // resolver like the header badge below.
+          bestTimeMs: correct && isTime ? (r.bestTimeMs == null ? elapsed : Math.min(r.bestTimeMs, elapsed)) : r.bestTimeMs,
+        }))
+        // Change 1: difficulty AND streak advance together through the resolver's
+        // partner function, instead of a separate setStreak + conditional setDifficulty.
+        setLeverState((prev) => advanceLeverState(config, prev, correct))
+      }
       setCorrectIndex(typeof data.correctIndex === 'number' ? data.correctIndex : null)
       setLastDelta(delta)
       setFeedback(correct ? 'correct' : 'wrong')
@@ -292,19 +393,20 @@ export default function Quiz() {
     recordRound({
       net: round.net, potential: round.potential, correct: round.correct, wrong: round.wrong,
       answered: round.answered, peakDifficulty: round.peakDifficulty, bestTimeMs: round.bestTimeMs,
-      lever: config.lever, mode: config.mode, round: roundNo,
+      lever: config.lever, mode: config.mode, round: roundNumberRef.current,
     })
     router.push('/results')
   }
 
   function exit() {
-    // This round hasn't been committed via recordRound yet (that only happens in
-    // finish()), so roundNo — computed from session.roundsPlayed the same way
-    // round_start above was — is the only correct number here. See app/results/page.tsx
-    // for the already-committed counterpart, which reads it off lastRound instead.
+    // This round hasn't been committed via recordRound yet (that only happens
+    // in finish()), so roundNumberRef.current -- the server-authoritative
+    // round the pool-fetch effect recorded at round start (MED 4 fix) -- is
+    // the only correct number here. See app/results/page.tsx for the
+    // already-committed counterpart, which reads it off lastRound instead.
     // Mid-round exit -> abandonRound (lib/game/game-context.tsx), not a bare emit --
     // this is the abandonment case, not a decline-after-offer.
-    abandonRound(roundNo, { game_type: config ? quizGameId(config.mode) : null, mode: config?.mode ?? null, lever: config?.lever ?? null })
+    abandonRound(roundNumberRef.current, { game_type: config ? quizGameId(config.mode) : null, mode: config?.mode ?? null, lever: config?.lever ?? null })
     router.push('/')
   }
 

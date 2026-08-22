@@ -2,6 +2,8 @@ import { getSql } from '@/lib/db/client'
 import { getCurrentStudent, getCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { selectItems, shuffle } from '@/lib/games/item-select'
 import { itemOptions } from '@/lib/games/word'
+import { issueRoundToken, verifyRoundToken, decideRoundToken } from '@/lib/auth/round-token'
+import { roundLength, type Mode } from '@/lib/game/engine'
 
 // GET /api/word/question -- serves one choose-the-right-word item (package A3).
 //
@@ -96,18 +98,10 @@ export async function GET(req: Request) {
   if (!student) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
 
   const { searchParams } = new URL(req.url)
-  const sessionId = searchParams.get('session_id')
-  if (!sessionId) return Response.json({ ok: false, error: 'missing session_id' }, { status: 400 })
-
-  // Required (FIX 5): the per-round exclusion below is keyed on this round
-  // number. Missing or non-numeric means the caller cannot possibly be
-  // scoping a round -- same treatment as a missing session_id, not a
-  // silent "no preference" fallback the way `difficulty` gets.
-  const roundParam = searchParams.get('round')
-  if (roundParam === null || !/^\d+$/.test(roundParam)) {
-    return Response.json({ ok: false, error: 'missing round' }, { status: 400 })
-  }
-  const round = Number(roundParam)
+  // Still required on the wire (unchanged contract) but, per HIGH 2 (see the
+  // decideRoundToken call below), no longer trusted as a sitting id.
+  const clientSessionId = searchParams.get('session_id')
+  if (!clientSessionId) return Response.json({ ok: false, error: 'missing session_id' }, { status: 400 })
 
   // Only an integer 1-5 counts as a preference; anything else (missing, out
   // of range, non-numeric) means "no preference" rather than a guessed
@@ -124,6 +118,85 @@ export async function GET(req: Request) {
     console.warn('word/question: database not configured, cannot serve an item')
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
   }
+
+  // ROUND TOKEN (dedupe-hole closure, 22 Aug 2026): `round` (and the
+  // session_id actually used for scoring) are no longer read from the
+  // request at all -- both come from lib/auth/round-token.ts. Before this,
+  // both were plain, unauthenticated query params (`round` required and
+  // sent verbatim as `session.roundsPlayed + 1` from the browser), so a
+  // client could re-serve/re-answer the same item under a self-declared
+  // "new" round with no server check at all.
+  //
+  // Unlike a board route (one GET = one round boundary), this route is
+  // called once PER ITEM within a round -- decideRoundToken (pure) makes the
+  // continue-vs-advance call from how many question_answered rows this
+  // sitting's presented round has already committed, never from a client
+  // "is this a new round" flag (which would be exactly as forgeable as the
+  // old `round` param): a client can request advancement as often as it
+  // likes, but only actually gets it once the round it is trying to leave
+  // is genuinely full.
+  //
+  // REWORKED same day, second adversarial pass: the no-valid-token fallback
+  // below now mints a fresh crypto.randomUUID() sitting id rather than
+  // reusing `clientSessionId` (HIGH 2 -- see decideRoundToken's header in
+  // lib/auth/round-token.ts for the collision this closed and why it also
+  // resolves MED 6), and this route's success response now also returns the
+  // plain `round` number alongside `roundToken` so app/games/word/page.tsx
+  // can label round_start/round_stop/round_offer with the SAME round
+  // app/api/word/answer/route.ts writes to `question_answered` rows, instead
+  // of a client-derived, cross-game counter that could disagree with it
+  // (MED 4). Early abandonment (Exit mid-round, a fetch failure) is force-
+  // advanced explicitly by game-context.tsx's abandonRound via POST
+  // /api/round/advance (MED 5), so a round left early is never silently
+  // merged into by the student's next one.
+  //
+  // `mode` (pacing only -- 10 vs 20 questions -- never a scoring input) is a
+  // new, client-supplied query param feeding that length check; an
+  // unrecognised or missing value falls back to 'normal' (the LARGER round
+  // length), which can only ever make the length gate harder to satisfy,
+  // never easier -- a client cannot shorten its own round by lying about
+  // mode.
+  const modeParam = searchParams.get('mode')
+  const mode: Mode = modeParam === 'rapid' ? 'rapid' : 'normal'
+  const targetRoundLength = roundLength(mode)
+
+  const verified = verifyRoundToken(searchParams.get('round_token'))
+  const presented =
+    verified && !verified.expired && verified.payload.studentId === student.id && verified.payload.gameType === 'choose-word'
+      ? verified.payload
+      : null
+  let answeredInRound = 0
+  if (presented) {
+    try {
+      const rows = (await sql`
+        select count(*)::int as n
+        from events
+        where event_type = 'question_answered'
+          and game_type = 'choose-word'
+          and session_id = ${presented.sittingId}
+          and round = ${presented.round}
+      `) as Array<{ n: number }>
+      answeredInRound = rows[0]?.n ?? 0
+    } catch (err) {
+      // Fail open toward "not yet full" -- the same posture every other
+      // lookup in this file takes: losing this count for one request just
+      // means the NEXT item-fetch in the round retries the same check,
+      // never a spurious advance past a round that hasn't actually finished.
+      console.error('word/question: answered-in-round count failed, treating round as not yet full', err)
+    }
+  }
+  // HIGH 2 fix (22 Aug 2026, second pass after adversarial review): the
+  // fallback sitting id is now always a fresh, server-generated
+  // crypto.randomUUID() -- never `clientSessionId` -- so a missing/expired/
+  // wrong-game token (the 30-min TTL, the `expired` 409 path, or switching
+  // to/from quiz, which used to share one token slot) can only ever start a
+  // brand-new sitting, never reuse one that already has a round 1 under it.
+  // See lib/auth/round-token.ts's decideRoundToken header for the exploit
+  // this closes and why it also resolves MED 6.
+  const roundDecision = decideRoundToken(presented, answeredInRound, targetRoundLength, crypto.randomUUID())
+  const sessionId = roundDecision.sittingId
+  const round = roundDecision.round
+  const roundToken = issueRoundToken(sessionId, round, student.id, 'choose-word')
 
   // Course scoping (see header): resolved server-side from the student's own
   // enrollment, never a client-supplied hint. Fails closed on the same
@@ -252,12 +325,23 @@ export async function GET(req: Request) {
     // only happen because this round's own exclusion consumed every eligible
     // item. Distinct from 'not enough term items' so the page can treat it as
     // a graceful end of round, not a failure.
+    //
+    // This is a genuine, definitive round boundary -- there is nothing left
+    // to serve this round no matter how few items were actually answered --
+    // so it ADVANCES the round token explicitly here, rather than leaving
+    // that to decideRoundToken's item-count threshold above (which would
+    // otherwise keep reissuing THIS SAME round number, since a small term
+    // pool can exhaust well short of roundLength(mode)). Without this, the
+    // student's next round (after "Keep Going") would silently merge into
+    // this one server-side: same session_id+round, a second helping of
+    // items logged under a round number the client already believes ended.
     console.warn('word/question: this round has exhausted the eligible pool', {
       session_id: sessionId,
       round,
       poolSize: allRows.length,
     })
-    return Response.json({ ok: false, error: 'round exhausted' }, { status: 409 })
+    const advanceToken = issueRoundToken(sessionId, round + 1, student.id, 'choose-word')
+    return Response.json({ ok: false, error: 'round exhausted', roundToken: advanceToken }, { status: 409 })
   }
 
   const selection = selectItems(poolForRound, lastSeen, targetDifficulty, 1, Math.random, MIN_CALIBRATED_FOR_DIFFICULTY)
@@ -286,5 +370,11 @@ export async function GET(req: Request) {
     clue: chosen.clue,
     options,
     difficultyHonored: selection.difficultyHonored,
+    roundToken,
+    // MED 4 fix: the server round `question_answered` rows for this item
+    // will actually carry, so app/games/word/page.tsx can label round_start/
+    // round_stop/round_offer with the same number instead of a client-
+    // derived, cross-game counter that could disagree with it.
+    round,
   })
 }
