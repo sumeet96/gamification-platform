@@ -15,8 +15,11 @@ endpoint. **It is course material and it is not in git.** One directory up from 
 **2. A dev server may still be running on `:3000`** from this session (`npm run dev`, backgrounded).
 Kill it if you are not using it.
 
-**3. The uncommitted work in the tree FAILED review twice and MUST NOT be shipped as-is.** See
-"In progress right now". It does not close the hole it was written to close.
+**3. The round-token attempt FAILED review twice and MUST NOT be shipped.** It is parked on branch
+`wip/round-token-rejected` (`1721ccb`, pushed), NOT in the working tree and NOT on
+`business-gamification`. It does not close the hole it was written to close and makes it marginally
+easier to exploit — its commit message spells out the exploit and what is worth salvaging. See
+"In progress right now".
 
 ## Where we are
 
@@ -38,13 +41,13 @@ applied; it only closes a narrow concurrent race and is optional.
 - Branch **`business-gamification`**, synced with origin at `ab5b16c`.
 - `main` is still at `52bce7b` and carries none of this session's or the last session's work. Whether
   the pivot branch merges to `main` is an open call nobody has made.
-- **Uncommitted** (the failed round-token attempt — do not commit without reworking):
-  - modified: `app/api/answer/route.ts`, `app/api/questions/route.ts`, `app/api/word/answer/route.ts`,
-    `app/api/word/question/route.ts`, `app/games/word/page.tsx`, `app/quiz/page.tsx`,
-    `lib/game/game-context.tsx`
-  - new: `app/api/round/` (the `advance` route), `lib/auth/round-token.ts`,
-    `tests/round-token.test.ts`, `tests/round-token-rework.test.ts`
-- `npx tsc --noEmit` exits 0; `npm test` passes 680. **Neither proves anything here.**
+- **Working tree is CLEAN.** The failed round-token attempt was moved off this branch onto
+  `wip/round-token-rejected` (`1721ccb`, pushed to origin) — 11 files, including
+  `lib/auth/round-token.ts`, `app/api/round/advance/route.ts`, both round-token test files, and edits
+  to the two answer routes, the two serve routes, `app/quiz/page.tsx`, `app/games/word/page.tsx` and
+  `lib/game/game-context.tsx`. It is `tsc`-clean with 680 green tests **and fully exploitable**;
+  neither fact proves anything. Read its commit message before reusing any of it.
+- On `business-gamification`, `npx tsc --noEmit` exits 0 and `npm test` passes **641**.
 - `spike-data/` is gitignored — every harness dies with a fresh clone.
 
 ## In progress right now
@@ -148,8 +151,9 @@ run the harness (below). Two builds have passed `tsc` + full tests while fully e
    `lib/auth/round-token.ts` and `app/api/questions/route.ts` / `app/api/word/question/route.ts`.
    Either fix `app/api/round/advance/route.ts` to gate like the serve path, or delete it. Restore a
    single `session_id` shared by `/api/events` lifecycle rows and `question_answered`.
-   **Decide first whether to keep the uncommitted attempt as a base or `git checkout -- .` and start
-   clean** — it is two rejected iterations deep.
+   **Decide first whether to start clean or cherry-pick from `wip/round-token-rejected`** — that
+   branch is two rejected iterations deep, so take the signing/binding helpers and the quiz
+   duplicate-409 handling if useful, and leave the rest.
 2. **Verify in a browser before believing anything.**
    `npm run dev`, warm with `curl -s -o /dev/null http://localhost:3000/quiz`, then
    `STUDENT_EMAIL=walkthrough.g25002@example.com STUDENT_PASSWORD='WalkthroughTest!2026' node spike-data/quiz-round-token-walkthrough.mjs`
