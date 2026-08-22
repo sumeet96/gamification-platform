@@ -1,10 +1,52 @@
 import { getSql } from '@/lib/db/client'
 import { getGame } from '@/lib/games/registry'
 import { findSeedAnswer } from '@/lib/game/questions.server'
-import { attributeStudent, insertAnswerAtomic, findCommittedAnswer } from '@/lib/game/answer-commit'
+import { attributeStudent, insertAnswerAtomic } from '@/lib/game/answer-commit'
 import { getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
+
+/** The subset of a committed `question_answered` row this route needs to
+ *  reconstruct the response an earlier, successful commit already returned.
+ *  Package 1 of the rotating-session_id/round fix (db/035) rekeyed
+ *  lib/game/answer-commit.ts's shared findCommittedAnswer to an
+ *  answer_nonce/actor_key lookup for app/api/word/answer/route.ts's new
+ *  token-based dedupe -- this route (quiz) is UNTOUCHED by that package (it
+ *  is package 2, dispatched separately) and still dedupes on db/008's
+ *  session/round/item-keyed index, so it keeps its own local copy of the
+ *  ORIGINAL lookup here rather than share a helper whose key shape no longer
+ *  matches what this route writes. Identical query and behaviour to the
+ *  pre-rekey findCommittedAnswer -- see git history for that version's own
+ *  FIX commentary on why it is scoped the way it is (session_id safe to use
+ *  this way, game_type required, student_id deliberately not filtered). */
+async function findCommittedQuizAnswer(
+  sql: NonNullable<ReturnType<typeof getSql>>,
+  sessionId: string,
+  round: number | null,
+  itemId: string,
+  gameType: string,
+  logLabel: string
+): Promise<{ isCorrect: boolean | null; pointsDelta: number | null; netAfter: number | null } | null> {
+  try {
+    const rows = (await sql`
+      select is_correct, points_delta, net_after
+      from events
+      where event_type = 'question_answered'
+        and session_id = ${sessionId}
+        and round is not distinct from ${round}
+        and content_item_id = ${itemId}
+        and game_type = ${gameType}
+        and boards_completed is null
+      order by created_at asc
+      limit 1
+    `) as Array<{ is_correct: boolean | null; points_delta: number | null; net_after: number | null }>
+    if (rows.length === 0) return null
+    return { isCorrect: rows[0].is_correct, pointsDelta: rows[0].points_delta, netAfter: rows[0].net_after }
+  } catch (err) {
+    console.error(`${logLabel}: committed-answer lookup failed`, err)
+    return null
+  }
+}
 
 // POST /api/answer -- the scoring route (package Q1). This is the ONLY place a
 // `question_answered` event gets written; app/api/events/route.ts refuses that
@@ -225,6 +267,27 @@ export async function POST(req: Request) {
     // be re-served/re-submitted); the remaining narrow concurrent case is
     // closed properly by db/034 (DRAFT, NOT YET APPLIED), which drops
     // student_id from events_answer_commit_uidx's key.
+    //
+    // PKG 0 (22 Aug 2026, answer-scoring anchor design revision 2 -- see
+    // docs/architecture/answer-scoring-anchor-design.md's migration sequence
+    // table): the ON CONFLICT predicate below carries one added conjunct,
+    // `and answer_nonce is null`. Quiz never writes answer_nonce (it stays
+    // null on every row this route inserts, unchanged by this package), so
+    // this is a no-op against TODAY's data -- but it is a STRICTLY STRONGER
+    // predicate than db/008's own events_answer_commit_uidx (`event_type =
+    // 'question_answered' and content_item_id is not null`), and Postgres
+    // infers an ON CONFLICT arbiter whenever the stated predicate IMPLIES the
+    // target index's predicate, not just on an exact match -- so this clause
+    // still correctly infers db/008's live index today. It ALSO infers
+    // db/036a's events_answer_commit_v2_uidx (DRAFT, not yet applied) the
+    // moment that index exists, because v2's predicate is this exact
+    // conjunct. That is the whole point: this one-clause change is what lets
+    // db/036a/db/036b (create v2 concurrently, then drop db/008's original
+    // concurrently) run in either order relative to this deploy without ever
+    // leaving quiz's own ON CONFLICT clause naming an index that doesn't
+    // exist -- "stops quiz 500-ing during the migration window" per the
+    // design doc. Quiz's INSERT itself is otherwise byte-for-byte unchanged
+    // by this package.
     const insertAnswerEvent = (studentId: string | null) =>
       sql`
         insert into events
@@ -249,7 +312,7 @@ export async function POST(req: Request) {
             and e2.content_item_id = ${itemId}
         )
         on conflict (session_id, round, content_item_id, student_id, boards_completed)
-          where event_type = 'question_answered' and content_item_id is not null
+          where event_type = 'question_answered' and content_item_id is not null and answer_nonce is null
           do nothing
         returning id
       ` as unknown as Promise<Array<{ id: unknown }>>
@@ -276,7 +339,7 @@ export async function POST(req: Request) {
       // is the exact bug this fix exists to prevent. The extra fields here
       // are additive so a future client update can use them without a
       // breaking change to this contract.
-      const recorded = await findCommittedAnswer(sql, sessionId, round, itemId, gameId, commit.studentIdUsed, 'answer')
+      const recorded = await findCommittedQuizAnswer(sql, sessionId, round, itemId, gameId, 'answer')
       if (recorded) {
         return Response.json(
           {
