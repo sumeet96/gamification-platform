@@ -1,4 +1,4 @@
-# Current state — 22 August 2026 (late)
+# Current state — 23 August 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
 
@@ -26,10 +26,31 @@ rows carry a null `answer_nonce`, so they sit outside the nonce index and inside
 20 `board_token_issued` rows carry a null `serve_bucket`, so the board games stay outside the supply
 index.
 
-**4. IT HAS NEVER BEEN OPENED IN A BROWSER.** Zero rows carry `answer_nonce` or `serve_bucket`,
-i.e. nobody has played a single question through the new code path. `tsc` and 678 tests prove nothing
-here — six builds on 22 Aug were clean and five were exploitable. **The browser walkthrough with a
-capability control is the next action and it is not optional.**
+**4. BROWSER-VERIFIED 23 Aug 2026, with a capability control.** `spike-data/word-anchor-walkthrough.mjs`
+(gitignored — it dies with a fresh clone) drives login, dashboard, and three real option clicks in
+choose-word, then fires the marker-banking attack: N concurrent `GET /api/word/question`, each with a
+freshly rotated `session_id`, then sequential redemption of every returned token.
+
+| run | markers for one item | scored rows for that item |
+|---|---|---|
+| **CONTROL** (`HARNESS_WEAKEN_SUPPLY=1`, per-request bucket suffix) | **10** | **10** |
+| **REAL** (guard in place, fanout 10 and again at 12) | **1** | **1** |
+
+Identical harness, identical account, minutes apart. Nine of ten redemptions returned `409 token superseded`.
+**The control is what makes the real result mean anything** — its first two runs FAILED and thereby
+caught two dead instruments: a UI selector that clicked nothing (`clicks=0`) and an answer body the
+route rejected before scoring, either of which would have produced a comforting green "farm blocked"
+from a harness that never farmed.
+
+Junk in the pilot DB from this: **29 `question_answered` rows across 10 items on 23 Aug**, all under
+the walkthrough student (`s_v_zYRfGC9rI7dkef`, roll G25002), of which 20 are deliberately farmed by
+the two control runs. Not deleted (the event log is append-only by convention); **exclude
+`created_at >= 2026-08-23` for `game_type='choose-word'` from any analysis.**
+
+To re-run: `npm run dev`, then
+`MODE=real STUDENT_EMAIL=walkthrough.g25002@example.com STUDENT_PASSWORD='WalkthroughTest!2026' node spike-data/word-anchor-walkthrough.mjs`.
+**Always run `MODE=control` first** (weaken `computeServeBucket` behind `HARNESS_WEAKEN_SUPPLY`, revert
+with `git checkout` after) — a green REAL run on an unproven instrument is worth nothing.
 
 ## Where we are
 
@@ -58,7 +79,7 @@ this in `lib/games/crossword-serve-anchor.ts` and is the only tile that was neve
   A hard cooldown was tried and withdrawn as the eighth over-rejection instance in this project.
 - **The bound: one score per `(student, item, game)` per 5-minute bucket**, enforced by an index.
 
-## Uncommitted files
+## Files in the shipped change
 
 `db/035_add_answer_nonce.sql` (columns + two indexes), `db/036a`, `db/036b`, `lib/games/word-token-anchor.ts`,
 `app/api/word/question/route.ts`, `app/api/word/answer/route.ts`, `app/games/word/page.tsx`,
@@ -68,26 +89,21 @@ this in `lib/games/crossword-serve-anchor.ts` and is the only tile that was neve
 **`lib/game/commit-window.ts` and `tests/commit-window.test.ts` were deleted** — that was an abandoned
 design.
 
-## In progress right now
-
-A scoped review of the three board-game `game_type` supersession filters was running when the session
-ended. **Check its outcome before committing.** It verifies that each filter names its own game type
-matching what that game's board route writes, that supersession still works within each game, and that
-crossword's anchor path is unaffected.
+The three board-game `game_type` supersession filters were verified directly (not by a review agent —
+one died on a session limit mid-check): each filter names the literal its own board route writes
+(`match/board:232` → `match/submit:234`, `connections/board:226` → `connections/submit:213`,
+`crossword/board:279` → `crossword/submit:473`), and all five readers of `board_token_issued` now
+carry a `game_type` filter, so word's markers cannot poison another game's token.
 
 ## Next actions, in order
 
-1. **Commit as TWO commits** — `app/api/answer/route.ts` alone first (pkg 0), then everything else
-   (pkg 1). They cannot deploy as one step: word must not go live until `db/008` is dropped, but quiz's
-   conjunct must be live before the drop.
-2. **Run the migration sequence** in `docs/architecture/answer-scoring-anchor-design.md` § "Migration
-   sequence". A human runs these — `neonctl` is blocked for Claude Code by the permission classifier.
-   `db/036b` runs **after** the combined deploy, never between.
-3. **Browser walkthrough of choose-word.** Seven packages in this repo's history passed every static
-   check while broken, and every one of the six builds this session was `tsc`-clean. **A capability
-   control must run FIRST** — farm successfully against a build with the guard removed. If the control
-   does not farm, the harness is not exercising the route and every subsequent PASS is worthless.
-4. **Package 2: convert quiz to the same anchor.** Quiz still carries the original hole.
+1. **Package 2: convert quiz to the same anchor.** Quiz still carries the ORIGINAL rotating-`session_id`
+   hole — it was deliberately left untouched in pkg 1 and is byte-identical to HEAD apart from the pkg 0
+   conjunct. Follow `docs/architecture/answer-scoring-anchor-design.md`; the pattern is now proven in
+   choose-word, so this should not need another design round.
+2. **After pkg 2 ships, retire `events_answer_commit_v2_uidx`** (`db/037` in the design's sequence
+   table). It only exists to protect quiz while quiz still keys on `(session_id, round, …)`.
+3. **Package 3 (deferred, not scheduled): connections and match.** See "Open / deferred" below.
 
 ## Open / deferred
 
