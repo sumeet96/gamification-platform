@@ -89,7 +89,14 @@ export default function Quiz() {
   const commitGuardRef = useRef(false)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
-  const total = config ? roundLength(config.mode) : 0
+  // `roundLength(mode)` is the NOMINAL round size (20 normal / 10 rapid), but the round actually
+  // ends when the pool runs out: pickQuestion (lib/game/questions.ts) returns null once usedRef
+  // holds every item, and next() maps that straight to finish(). Course 8 has 14 approved live mcq
+  // items against a nominal 20, so the progress bar read "Question 14 of 20" and then jumped to
+  // results -- the count was a promise the pool could not keep. Bound it by what can actually be
+  // served. This is display only: scoring is per-answer and server-side, so `total` is not a
+  // security value and nothing here can widen the pool or alter a score.
+  const total = config ? Math.min(roundLength(config.mode), pool.length) : 0
   const isTime = config?.lever === 'time'
   const roundNo = session.roundsPlayed + 1
 
