@@ -14,9 +14,14 @@ table of why each failed. **Do not design from this file — design from that on
 work is done.
 
 **3. COMMITTED, MIGRATED AND DEPLOYED as of 23 Aug 2026.** Branch `business-gamification` is at
-`80ae65c`, pushed. Two commits: `c4fcc7d` (pkg 0, quiz's ON CONFLICT conjunct) and `80ae65c` (pkg 1,
-choose-word anchor). Production is live at `https://gamification-platform-six.vercel.app`
-(deployment `dpl_H3EwWsvWyLRmibaJad2o4UmmzbEt`).
+`b936ac3`, pushed and in sync with origin. The shipped code is `c4fcc7d` (pkg 0, quiz's ON CONFLICT
+conjunct) and `80ae65c` (pkg 1, choose-word anchor). Production is live at
+`https://gamification-platform-six.vercel.app` (deployment `dpl_H3EwWsvWyLRmibaJad2o4UmmzbEt`).
+
+**ONE COMMIT IS NOT DEPLOYED: `48dd6bd`, quiz's honest round count.** It landed after the Vercel
+deploy, so production still shows "Question N of 20" and ends the round at 14. Harmless, but it needs
+a deploy to reach students — `npx vercel --prod --yes` (a human runs it; the CLI is blocked for Claude
+Code by the permission classifier, as is `neonctl`). **No migration is needed for it.**
 
 **Migrations `db/035`, `db/036a` and `db/036b` are ALL APPLIED and verified** against live Neon:
 `events.actor_key`, `events.answer_nonce`, `events.serve_bucket` exist; `events_answer_nonce_uidx`,
