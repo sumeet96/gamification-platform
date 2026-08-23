@@ -18,10 +18,14 @@ work is done.
 conjunct) and `80ae65c` (pkg 1, choose-word anchor). Production is live at
 `https://gamification-platform-six.vercel.app` (deployment `dpl_H3EwWsvWyLRmibaJad2o4UmmzbEt`).
 
-**ONE COMMIT IS NOT DEPLOYED: `48dd6bd`, quiz's honest round count.** It landed after the Vercel
-deploy, so production still shows "Question N of 20" and ends the round at 14. Harmless, but it needs
-a deploy to reach students — `npx vercel --prod --yes` (a human runs it; the CLI is blocked for Claude
-Code by the permission classifier, as is `neonctl`). **No migration is needed for it.**
+**Everything committed is deployed.** `48dd6bd` (quiz's honest round count) went out in a second
+deploy, `dpl_7HFPkor3t2dnqoukb1zggmjqz1pc`. **Verified against production in a browser, not assumed:**
+`/quiz` now reads **"QUESTION 1 OF 14"**.
+
+Note for next time: `npx vercel --prod --yes` failed once with `Not authorized` even though the
+project link (`.vercel/project.json`) was intact — a re-run of `npx vercel login` fixed it. Both the
+Vercel CLI and `neonctl` are blocked for Claude Code by the permission classifier, so a human runs
+them with the `!` prefix.
 
 **Migrations `db/035`, `db/036a` and `db/036b` are ALL APPLIED and verified** against live Neon:
 `events.actor_key`, `events.answer_nonce`, `events.serve_bucket` exist; `events_answer_nonce_uidx`,
