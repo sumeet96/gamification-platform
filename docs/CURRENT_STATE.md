@@ -95,15 +95,35 @@ one died on a session limit mid-check): each filter names the literal its own bo
 `crossword/board:279` → `crossword/submit:473`), and all five readers of `board_token_issued` now
 carry a `game_type` filter, so word's markers cannot poison another game's token.
 
+## Quiz: what shipped, and what deliberately did not
+
+Quiz is **not** converted to the anchor. Two small, deliberate changes only:
+
+- **pkg 0** (`c4fcc7d`) — one conjunct on its `ON CONFLICT` so it infers `v2` after `db/008` was
+  dropped. No behaviour change.
+- **Honest round count** (`48dd6bd`) — `total = Math.min(roundLength(config.mode), pool.length)` in
+  `app/quiz/page.tsx`. A round really ends when the pool runs out (`pickQuestion` returns null once
+  `usedRef` holds every item), and course 8 has 14 approved live mcq against a nominal 20, so the bar
+  read "Question 14 of 20" and then jumped to results. Browser-verified: now reads
+  **"QUESTION 1 OF 14"**. Display only — scoring is per-answer and server-side.
+
+**Quiz still keys its dedupe on the client-supplied `(session_id, round)`.** Two consequences, both
+live today: the re-scoring hole is open on quiz, and — the non-exploit one — a student with quiz open
+in **two tabs** has two `session_id`s and can score the same item twice through ordinary honest use.
+
 ## Next actions, in order
 
-1. **Package 2: convert quiz to the same anchor.** Quiz still carries the ORIGINAL rotating-`session_id`
-   hole — it was deliberately left untouched in pkg 1 and is byte-identical to HEAD apart from the pkg 0
-   conjunct. Follow `docs/architecture/answer-scoring-anchor-design.md`; the pattern is now proven in
-   choose-word, so this should not need another design round.
-2. **After pkg 2 ships, retire `events_answer_commit_v2_uidx`** (`db/037` in the design's sequence
+1. **Approve the 11 pending `mcq` items.** Instructor action, zero code, and it is the single biggest
+   pilot blocker: pool 14 → 25, which makes a rapid round (10) full and a normal round (20) nearly so.
+   Do this before package 2 so the browser check can exercise a full round.
+2. **Package 2: convert quiz to the same anchor.** Quiz is otherwise byte-identical to HEAD. Follow
+   `docs/architecture/answer-scoring-anchor-design.md`; the pattern is proven in choose-word, so this
+   should not need another design round. Estimated ~600k–1M tokens, 1–2 hours, likely one rework cycle
+   — the risk is quiz's client rework (bulk-serve → per-question fetch loop), not the security logic,
+   and quiz carries the experimental time lever, which must not regress.
+3. **After pkg 2 ships, retire `events_answer_commit_v2_uidx`** (`db/037` in the design's sequence
    table). It only exists to protect quiz while quiz still keys on `(session_id, round, …)`.
-3. **Package 3 (deferred, not scheduled): connections and match.** See "Open / deferred" below.
+4. **Package 3 (deferred, not scheduled): connections and match.** See "Open / deferred" below.
 
 ## Open / deferred
 
