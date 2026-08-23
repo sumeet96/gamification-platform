@@ -13,8 +13,23 @@ table of why each failed. **Do not design from this file — design from that on
 (which scopes to the whole tree) could not sweep it to an external endpoint. Move it back when review
 work is done.
 
-**3. Nothing is committed.** Branch `business-gamification` is at `fcbb8ed`, synced with origin. All
-the work below is uncommitted in the working tree.
+**3. COMMITTED, MIGRATED AND DEPLOYED as of 23 Aug 2026.** Branch `business-gamification` is at
+`80ae65c`, pushed. Two commits: `c4fcc7d` (pkg 0, quiz's ON CONFLICT conjunct) and `80ae65c` (pkg 1,
+choose-word anchor). Production is live at `https://gamification-platform-six.vercel.app`
+(deployment `dpl_H3EwWsvWyLRmibaJad2o4UmmzbEt`).
+
+**Migrations `db/035`, `db/036a` and `db/036b` are ALL APPLIED and verified** against live Neon:
+`events.actor_key`, `events.answer_nonce`, `events.serve_bucket` exist; `events_answer_nonce_uidx`,
+`events_serve_bucket_uidx` and `events_answer_commit_v2_uidx` are present, `indisvalid` and
+`indisready`; `events_answer_commit_uidx` (db/008) is **dropped**. All 40 legacy `question_answered`
+rows carry a null `answer_nonce`, so they sit outside the nonce index and inside v2, as designed; all
+20 `board_token_issued` rows carry a null `serve_bucket`, so the board games stay outside the supply
+index.
+
+**4. IT HAS NEVER BEEN OPENED IN A BROWSER.** Zero rows carry `answer_nonce` or `serve_bucket`,
+i.e. nobody has played a single question through the new code path. `tsc` and 678 tests prove nothing
+here — six builds on 22 Aug were clean and five were exploitable. **The browser walkthrough with a
+capability control is the next action and it is not optional.**
 
 ## Where we are
 
