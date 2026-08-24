@@ -113,8 +113,12 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
   `.vercel/` and `node_modules/`) against Neon branch `vault-dev`. A git branch isolates code, NOT
   the database, the compute function, the storage bucket or the production URL -- and neither would
   a separate repo. Run `node --env-file=.env.local scripts/check-isolation.mjs` before any migration,
-  generation run, `neonctl deploy` or `vercel --prod`. The vault line **never** passes `--prod` to
-  Vercel and never runs `neonctl deploy` unless a second function was deployed for it.
+  generation run, `neon deploy` or `vercel --prod`. **Neon Functions and buckets branch with the
+  project**: `.neon` (gitignored) pins which branch `neon deploy` targets, so the vault line gets its
+  own function and its own `lectures` bucket -- no second named deployment needed. Pin with
+  `neon checkout vault-dev --no-env-pull` and dry-run with `neon config plan` BEFORE `neon deploy`.
+  The pilot's `.neon` must keep saying `"branch": "main"`. The vault line never passes `--prod` to
+  Vercel.
   Runbook: `docs/architecture/vault-branch-isolation.md`.
 - **Ask before adding dependencies or paid services.**
 - **Scoring is server-side, off the DB, always.** Never trust a client-supplied score, mistake

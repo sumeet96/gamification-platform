@@ -17,7 +17,6 @@ pilot. All four are shared by default:
 |---|---|
 | **Neon database** (branch `main`) | Vault ingestion writes `sources` and `content_items` rows. Those become servable content in the pilot corpus. Migrations being additive does not help — the risk is the ROWS, not the schema. This is the one that corrupts research data. |
 | **Neon compute function** | There is exactly one. `npx neonctl deploy` **replaces the function production calls.** The most dangerous coupling in the system, and the reason `AGENTS.md` has a deploy-order rule. |
-| **Neon Object Storage** | One bucket holds uploaded PDFs. |
 | **Vercel production** | `npx vercel --prod` ships the local working tree. Nothing checks which git branch you are on. |
 
 A separate GitHub repository would not fix any of these either — they are governed by `DATABASE_URL`
@@ -38,7 +37,7 @@ pilot fix for three weeks and giving up `git merge` at the end.
 | Env file | its own `.env.local` | its own `.env.local` (**different contents**) |
 | Neon DB branch | `main` | `vault-dev` |
 | Vercel project | the existing link in `.vercel/` | a **second** project, linked separately |
-| Compute function | the existing one | a second deployment, or none |
+| Compute function + bucket | pinned by `.neon` to `main` | pinned by `.neon` to `vault-dev` |
 
 They are two working directories of **one git repository** (`git worktree`). One history, one set of
 docs, and `git merge` still works when the vault line is ready. Nothing is duplicated.
@@ -141,17 +140,57 @@ that touches an env file.
 
 Until this is done, **never pass `--prod` to `vercel` from the vault directory.**
 
-### 6. **[you]** The second compute function — the sharp edge
+### 6. **[you]** The compute function — branch-scoped, not a second deployment
 
-`npx neonctl deploy --env .env.local` is how the existing function ships (it does not read the env
-file on its own). **UNVERIFIED:** whether `neonctl` supports deploying a second, separately-named
-function alongside the first. Check before relying on it.
+**Resolved 24 Aug 2026. The earlier framing in this file was wrong**: there is no need for a
+"second named function". **Neon Functions branch with the project**, like Postgres. `.neon` is the
+link file (gitignored, same role as `.vercel/project.json`) and pins which branch a deploy targets:
 
-- **If it does:** deploy from the vault directory and point `CONTENTPROCESSOR_URL` at it.
-- **If it does not:** the vault line **must never run `neonctl deploy`** until merge. Test the
-  function's logic locally instead (`CONTENTPROCESSOR_URL=http://localhost:4000/process`).
+```json
+{ "orgId": "...", "projectId": "withered-lab-66603855", "branch": "main" }
+```
 
-Getting this wrong is silent on both sides — the instructor still sees `gamesStatus = 'ready'`.
+`neon deploy` (alias for `neon config apply`) provisions the services declared in `neon.ts` **for the
+branch pinned in `.neon`**. Pinned to `vault-dev`, it creates a separate function instance on that
+branch and leaves production's alone.
+
+**Object Storage branches too.** `neon.ts` declares `buckets.lectures` alongside the function, so
+`vault-dev` gets its own bucket. An earlier revision of this file listed the bucket as shared — it is
+not.
+
+**The trap:** the vault worktree has no `.neon` until you create one. Running `neon deploy` there
+first could link it to `main` — the same shape as the `vercel link` incident above. Pin first.
+
+```
+! cd "C:\Users\96sum\Downloads\XLRI Research\Gamification-vault" && npx neon checkout vault-dev --no-env-pull
+! cd "C:\Users\96sum\Downloads\XLRI Research\Gamification-vault" && cat .neon
+```
+
+`--no-env-pull` is required: without it `checkout` rewrites `.env.local`, undoing
+`scripts/make-vault-env.mjs`. Confirm `.neon` reads `"branch": "vault-dev"` before going further.
+
+```
+! cd "C:\Users\96sum\Downloads\XLRI Research\Gamification-vault" && npx neon status
+! cd "C:\Users\96sum\Downloads\XLRI Research\Gamification-vault" && npx neon config plan
+```
+
+`status` is read-only; `config plan` is a **dry-run diff** of what `deploy` would change — the Neon
+equivalent of the read-only preflight this project already requires before a migration. Only when the
+plan reads correctly:
+
+```
+! cd "C:\Users\96sum\Downloads\XLRI Research\Gamification-vault" && npx neon deploy
+```
+
+Re-run `scripts/check-isolation.mjs` afterwards — `deploy` also pulls env.
+
+**The pilot's `.neon` must keep saying `"branch": "main"`.** Never run `neon checkout` in
+`Gamification/` without meaning it. Deploy order for the pilot is unchanged: Neon function first,
+Vercel second, never the reverse.
+
+**CLI naming:** this repo's older notes say `neonctl`; the current CLI is `neon` (the project depends
+on `@neon/config` v1). `neonctl branches create` worked on 24 Aug, so it is aliased, but
+`checkout` / `status` / `config plan` are newer — if `neonctl` does not recognise them, use `neon`.
 
 ---
 
@@ -189,9 +228,6 @@ Steps 3–5 make the change irreversible. Do them on a day with time to watch.
 
 ## What is NOT isolated even after all this
 
-- **Neon Object Storage.** Both lines share the bucket unless a second one is created. Uploading a
-  vault snapshot puts an object in the pilot's bucket. It does not become servable content without a
-  `sources` row, so the blast radius is storage clutter, not corpus pollution — but it is not clean.
 - **The Gemini API key and its quota.** Shared. Vault generation runs spend the pilot's budget.
 - **`spike-data/` instruments.** Gitignored, so they do not travel between worktrees. A script
   written on one line will not appear on the other.
