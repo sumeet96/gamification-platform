@@ -158,6 +158,25 @@ branch and leaves production's alone.
 `vault-dev` gets its own bucket. An earlier revision of this file listed the bucket as shared — it is
 not.
 
+**DONE 24 Aug 2026.** Deployed to `vault-dev`; the function lives at
+`https://br-delicate-bar-axurxl93-contentprocessor.compute.c-4.us-east-2.aws.neon.tech/` and
+`CONTENTPROCESSOR_URL` in the vault env points at that host + `/process`. **The URL is keyed on the
+branch id**, which is the proof that Functions are branch-scoped: the pilot's function resolves from
+`main`'s branch id and was never touched. `neon config plan` reported `~ function contentprocessor`
+against `vault-dev` only.
+
+**Two gotchas found doing it, both now fixed:**
+
+1. `neon config plan` / `neon deploy` do NOT read `.env.local` on their own — pass `--env .env.local`
+   or `neon.ts` fails validation on the three `process.env` secrets it declares. (`HANDOFF.md` §2094
+   records the same for the older CLI.) The validator failing loudly is correct behaviour: a deploy
+   with an empty `CONTENTPROCESSOR_TOKEN` would ship a function that 401s every upload.
+2. **`scripts/make-vault-env.mjs` left `AWS_ENDPOINT_URL_S3` pointing at the PILOT's bucket.** It
+   hand-enumerated four variables to swap; Neon's branch-scoped set is larger. A vault-line upload
+   before the deploy would have written an object into the pilot's bucket. `neon deploy`'s env pull
+   corrected it to `br-delicate-bar-axurxl93.storage...`. **Rule: never hand-enumerate branch-scoped
+   variables. Pin `.neon`, then let `neon deploy` / `neon env pull` write them.**
+
 **The trap:** the vault worktree has no `.neon` until you create one. Running `neon deploy` there
 first could link it to `main` — the same shape as the `vercel link` incident above. Pin first.
 
@@ -228,6 +247,8 @@ Steps 3–5 make the change irreversible. Do them on a day with time to watch.
 
 ## What is NOT isolated even after all this
 
-- **The Gemini API key and its quota.** Shared. Vault generation runs spend the pilot's budget.
+- **The Gemini API key and its quota.** Shared — this project calls Gemini directly rather than
+  through Neon's AI Gateway, so it does not branch. Vault generation runs spend the pilot's budget.
+  This is now the ONLY genuinely shared resource: Postgres, Object Storage and Functions all branch.
 - **`spike-data/` instruments.** Gitignored, so they do not travel between worktrees. A script
   written on one line will not appear on the other.

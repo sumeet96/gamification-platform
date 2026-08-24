@@ -81,7 +81,20 @@ console.log(`  NEON_BRANCH           = ${branch}`);
 console.log(`  DATABASE_URL          -> ${host(pooled)}`);
 console.log(`  DATABASE_URL_UNPOOLED -> ${host(direct)}`);
 console.log(`  CONTENTPROCESSOR_URL  = ${OVERRIDES.CONTENTPROCESSOR_URL}`);
-console.log(`\nNow verify the isolation, from inside Gamification-vault:`);
+console.log(`
+!! NOT FINISHED. This script seeds the NON-Neon secrets (SESSION_SECRET,
+!! CONTENTPROCESSOR_TOKEN, GEMINI_*) that Neon cannot supply, and swaps the Postgres
+!! URLs so the file is usable immediately. It does NOT set every branch-scoped
+!! variable -- on 24 Aug 2026 it left AWS_ENDPOINT_URL_S3 pointing at the PILOT's
+!! bucket, because it hand-enumerated four variables and Neon's branch-scoped set is
+!! larger than that and will grow. Do not extend the list; let Neon own it:
+!!
+!!   npx neon deploy --env .env.local     (or: npx neon env pull)
+!!
+!! That rewrites DATABASE_URL, DATABASE_URL_UNPOOLED, NEON_BRANCH and every AWS_*
+!! for the branch pinned in .neon, authoritatively. Pin .neon FIRST.`);
+console.log(`
+Then verify, from inside Gamification-vault:`);
 console.log(`  node --env-file=.env.local scripts/check-isolation.mjs            # must PASS`);
 console.log(`  node --env-file="../Gamification/.env.local" scripts/check-isolation.mjs   # must FAIL`);
 console.log(`If the second does not fail, the guard proves nothing.`);
