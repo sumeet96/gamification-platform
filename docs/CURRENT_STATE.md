@@ -133,6 +133,12 @@ in **two tabs** has two `session_id`s and can score the same item twice through 
 3. **After pkg 2 ships, retire `events_answer_commit_v2_uidx`** (`db/037` in the design's sequence
    table). It only exists to protect quiz while quiz still keys on `(session_id, round, …)`.
 4. **Package 3 (deferred, not scheduled): connections and match.** See "Open / deferred" below.
+5. **Vault ingestion — spec-only, code blocked.** `docs/architecture/vault-ingestion-design.md`
+   (revision 3, 24 Aug 2026) is a complete build specification for combining Prof. Singh's PDF decks
+   with the project owner's Obsidian vault as course content. Nothing is built. **Spec §9.1 blocks all
+   code**: whether to use the declared compile-to-PDF fallback for the pilot or build native ingestion
+   is an open question put to the project owner and deferred, unresolved as of 24 Aug 2026. See
+   `HANDOFF.md` §44.
 
 ## Open / deferred
 
@@ -144,7 +150,10 @@ in **two tabs** has two `session_id`s and can score the same item twice through 
 - **Content is the real pilot blocker.** 14 approved live `mcq` (11 more unapproved, pool 25) and 54
   `term_definition`, measured 22 Aug against live Neon. A full 20-question quiz round needs >=27
   approved mcq. Approving the 11 pending items is the single action that unblocks the flagship tile.
-- `db/034` unapplied and superseded. `db/035`/`036a`/`036b` are DRAFTS, none applied.
+- `db/034` unapplied and superseded. `db/035`/`036a`/`036b` are APPLIED and verified against live Neon
+  (see READ FIRST §3 above). `db/037` remains reserved for the quiz-anchor package (dropping
+  `events_answer_commit_v2_uidx`, next action 3 above). Vault ingestion migrations start at `db/038`
+  (`docs/architecture/vault-ingestion-design.md` §6) — do not take `db/037` for them.
 - Carried forward: the independent variable is still undecided
   (`docs/meeting/2026-08-16_between-arm-contrast-brief.md`, finished and unsent).
 

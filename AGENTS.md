@@ -55,7 +55,9 @@ hole is closed — a second account on the same roll is refused. See `HANDOFF.md
 Topic detail, read when the work touches it: generation and validator methodology in
 `docs/architecture/generator-spec.md`; game selection and content findings in
 `docs/architecture/games-and-content-findings.md`; difficulty calibration in
-`docs/experiments/2026-08-02_term-item-calibration.md`; local models and ingestion in
+`docs/experiments/2026-08-02_term-item-calibration.md`; **vault / knowledge-repository ingestion in
+`docs/architecture/vault-ingestion-design.md` (a build spec, nothing built — read it before touching
+`content_items.page` or any generator)**; local models and ingestion in
 `docs/architecture/local-models-and-ingestion.md`; the data layer in
 `docs/architecture/data-layer.md`.
 
