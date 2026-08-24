@@ -286,21 +286,21 @@ them, and nothing in production will warn beforehand.
 
 ## 9. Open questions — a human must answer these
 
-### 9.1 Fallback or native build? — BLOCKS EVERYTHING
+### 9.1 Fallback or native build? — RULED 24 Aug 2026
 
-Native ingestion is a provenance-model change across ten gates plus a chunker rewrite. `AGENTS.md`
-already declares the alternative: compile the vault to PDF and upload it through the existing path,
-which requires **no new code and no migrations**.
+**Both, on separate lines.** The pilot line (`main`) must end up almost perfectly working, and its
+content problem is solved independently of this document — compile-to-PDF is available and needs no
+code here. The vault line (`feat/vault-ingestion`, worktree `../Gamification-vault`) builds NATIVE
+ingestion in parallel and may or may not be ready when coursework starts. **Neither gates the other.**
 
-Context as of 24 Aug 2026: the pilot starts mid-September (~3 weeks). The Business Gamification
-corpus has **zero content items in the database** — the 81 that exist are all DT-2026, and §39
-stopped repair work on them as obsolete corpus. Budget is ~400–450 hours total and near-zero cash.
+**If you are an agent working in `../Gamification-vault`: you are cleared to build. Start at V1
+(§7).** Nothing in this document blocks code any more. Read
+`docs/architecture/vault-branch-isolation.md` first — your database, storage, function and Vercel
+project are all separate from the pilot's, and `scripts/check-isolation.mjs` must pass before you run
+a migration or a generation script.
 
-The fallback's cost: no wikilink adjacency (so the 6 stalled Connections drafts stay stalled), and
-vault items get page provenance from the compiled PDF rather than note + heading.
-
-**This was put to the project owner on 24 Aug 2026 and deferred — the answer is documentation, not a
-build. Anyone resuming must get this answered before writing code.**
+**If you are on the pilot line (`main`): do not apply these migrations or gate changes.** Merging the
+vault line is a deliberate, reviewed act, sequenced in the isolation runbook.
 
 ### 9.2 Chunk sizing for prose
 
@@ -310,9 +310,16 @@ the vault's note-size distribution.
 
 ### 9.3 Exact locator format
 
-`p. 4 of Session 2` is not citable (§6). Options include `src_abc123 p.4`, `BG-2026 / Session 2 p.4`,
-or a structured JSON locator. Needs a ruling, because the backfill in `db/039` writes it once for all
-existing rows and migrations are additive-only.
+`p. 4 of Session 2` is not citable (§6) — `sources.title` is filename-derived and collides across
+rows (two are both `Session 2 - Cloud`, measured in §8).
+
+**Working default, adopt unless the owner overrides:** `"<source_id> p.<page>"` for PDF rows (e.g.
+`src_550de07765 p.4`), `"<source_id> <note title> > <heading>"` for vault rows. `sources.id` is
+unique, stable and already the join key, so the string does not depend on a title.
+
+A default rather than a ruling: `db/039`'s backfill writes it once for every existing row and
+migrations are additive-only, so a later change is a NEW migration, not an edit. Confirm with the
+owner before writing `db/039` if a human-readable course code is wanted instead.
 
 ### 9.4 Gate #8's prompt wording
 

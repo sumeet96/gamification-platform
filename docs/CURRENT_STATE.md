@@ -135,7 +135,7 @@ in **two tabs** has two `session_id`s and can score the same item twice through 
 4. **Package 3 (deferred, not scheduled): connections and match.** See "Open / deferred" below.
 5. **Vault ingestion — spec-only, code blocked.** `docs/architecture/vault-ingestion-design.md`
    (revision 3, 24 Aug 2026) is a complete build specification for combining Prof. Singh's PDF decks
-   with the project owner's Obsidian vault as course content. Nothing is built. **Spec §9.1 blocks all
+   with the project owner's Obsidian vault as course content. Nothing is built. **Spec §9.1 is RULED — the vault line is cleared to build; the pilot line must not apply its migrations. Formerly blocked all
    code**: whether to use the declared compile-to-PDF fallback for the pilot or build native ingestion
    is an open question put to the project owner and deferred, unresolved as of 24 Aug 2026. See
    `HANDOFF.md` §44.
