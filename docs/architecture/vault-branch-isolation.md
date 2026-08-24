@@ -57,9 +57,15 @@ Steps marked **[you]** need a human: `neonctl` and the Vercel CLI are blocked fo
 the permission classifier also blocks copying a secret from one file to another. In the Claude Code
 terminal, prefix with `!` so output lands in the conversation.
 
-**The `neonctl` and `vercel` flags below are UNVERIFIED** — written without being run, because those
-CLIs are blocked. Check `npx neonctl branches create --help` before trusting exact syntax. The
-*intent* of each step is what matters.
+> **ALWAYS put an explicit absolute `cd` in the command.** A `!` command runs from the SESSION's
+> working directory (the pilot), not from wherever the prose says. On 24 Aug 2026 a bare
+> `! npx vercel link` intended for the vault worktree ran in the pilot directory and **wiped the
+> pilot's `.vercel/project.json` before printing its confirmation prompt** -- an aborted `vercel link`
+> still clears the existing link. Recovered from values captured earlier in the session. Never write
+> a `neonctl` or `vercel` step in this repo without the `cd` inside the same command.
+
+Steps 0-5 were completed on 24 Aug 2026 and their flags are now VERIFIED as working on
+neonctl (current) and Vercel CLI 59.5.0. Step 6 remains unverified.
 
 ### 0. The worktree — DONE 24 Aug 2026
 
@@ -69,14 +75,16 @@ git worktree add "../Gamification-vault" feat/vault-ingestion
 
 Verify with `git worktree list`. To remove it later: `git worktree remove ../Gamification-vault`.
 
-### 1. **[you]** Create the Neon database branch
+### 1. **[you]** Create the Neon database branch — DONE 24 Aug 2026
 
 ```
 ! npx neonctl branches create --name vault-dev --parent main
 ```
 
 This forks the pilot database as it stands — the vault line gets a real copy of the 9 sources and 81
-items to work against, and writes to it are invisible to the pilot.
+items to work against, and writes to it are invisible to the pilot. Created
+`vault-dev` / `br-delicate-bar-axurxl93`, endpoint `ep-still-leaf-axvmew0k`. Confirmed by running
+`spike-data/vault-preflight.mjs` against it: same 9 sources, same 81 items, different endpoint.
 
 ### 2. **[you]** Get its connection strings
 
@@ -85,16 +93,17 @@ items to work against, and writes to it are invisible to the pilot.
 ! npx neonctl connection-string vault-dev
 ```
 
-### 3. **[you]** Build the vault directory's `.env.local`
+### 3. **[you]** Build the vault directory's `.env.local` — DONE 24 Aug 2026
 
-Copy `.env.vault.example` to **`Gamification-vault/.env.local`** and fill it in. Start from the pilot's
-`.env.local` and change only `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `NEON_BRANCH`, and
-`CONTENTPROCESSOR_URL`.
+Run `node scripts/make-vault-env.mjs` (steps 2 and 3 in one). It copies the pilot's `.env.local` to
+**`Gamification-vault/.env.local`**, swapping only `DATABASE_URL`, `DATABASE_URL_UNPOOLED`,
+`NEON_BRANCH` and `CONTENTPROCESSOR_URL`, and prints hostnames rather than credentials. To do it by
+hand instead, use `.env.vault.example` as the guide.
 
 It is `.env.local` in that directory, not `.env.vault` — each worktree has its own, so the ordinary
 filename is correct and every script works unmodified.
 
-### 4. Verify the isolation is real, before writing any code
+### 4. Verify the isolation is real, before writing any code — DONE 24 Aug 2026
 
 From **inside `Gamification-vault/`**:
 
@@ -114,15 +123,21 @@ on 24 Aug 2026 and behaved correctly.)
 
 ### 5. **[you]** Link the second Vercel project
 
-From inside `Gamification-vault/`:
-
 ```
-! npx vercel link
+! cd "C:\Users\96sum\Downloads\XLRI Research\Gamification-vault" && npx vercel link --yes --project gamification-vault
 ```
 
-Choose a **new** project (e.g. `gamification-vault`), not `gamification-platform`. This writes a
-`.vercel/` local to that directory. After this the vault line has its own production URL and cannot
-deploy over the pilot even with `--prod`.
+**DONE 24 Aug 2026** -- created `sumeet96s-projects/gamification-vault`
+(`prj_h6SXskc5uBR5m3ToNBnQhp188Xfk`). The pilot stays on `gamification-platform`
+(`prj_TsUjbMoMAWmglGELOqFQwfQUCI84`), same org. Both `.vercel/` dirs are gitignored, so they never
+travel between worktrees.
+
+Check the `Directory` line in the output before trusting it. If it does not end in
+`Gamification-vault`, abort -- see the warning above about what an aborted `link` destroys.
+
+Note `vercel link` also rewrites `.env.local` (it injects `VERCEL_OIDC_TOKEN`). It preserved the
+vault-dev credentials on 24 Aug, but re-run `scripts/check-isolation.mjs` after any `vercel` command
+that touches an env file.
 
 Until this is done, **never pass `--prod` to `vercel` from the vault directory.**
 
