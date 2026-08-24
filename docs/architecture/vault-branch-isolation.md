@@ -140,6 +140,21 @@ that touches an env file.
 
 Until this is done, **never pass `--prod` to `vercel` from the vault directory.**
 
+**Git auto-deploy: vault YES, pilot NO (24 Aug 2026).** The `gamification-vault` project is connected
+to `sumeet96/gamification-platform` with **Production Branch = `feat/vault-ingestion`** (Settings ->
+Environments -> Production; it is NOT on the Git page, despite living there in older Vercel UIs).
+Pushes to `feat/vault-ingestion` deploy the vault app automatically. Pushes to `main` produce
+throwaway PREVIEW builds in that project — harmless, just Hobby build minutes; filter with an Ignored
+Build Step if noisy.
+
+**The pilot project is deliberately NOT git-connected, and should stay that way until the pilot ends.**
+Auto-deploy structurally breaks `AGENTS.md`'s "deploy the Neon function BEFORE the app, never after":
+a commit touching both `neon-functions/content-processor.ts` and the app would ship the app the
+instant you push, while the function still needs a manual `neon deploy`. That is the forbidden order,
+and it is silent on both sides — the instructor still sees `gamesStatus = 'ready'`. The manual
+`npx vercel --prod` is what currently enforces the ordering. The same rule applies on the vault line
+once its function and app are both live: function first, Vercel second.
+
 ### 6. **[you]** The compute function — branch-scoped, not a second deployment
 
 **Resolved 24 Aug 2026. The earlier framing in this file was wrong**: there is no need for a
