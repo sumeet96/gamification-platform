@@ -36,11 +36,11 @@ let fail = null;
 if (isVaultLine && onPilotDb) {
   fail = `Vault-line branch "${gitBranch}" is pointed at the PILOT database (Neon branch "${PILOT_DB}").
   Anything you run now writes into the corpus the pilot serves to students.
-  Use: node --env-file=.env.vault ...`;
+  Use the vault worktree's OWN .env.local (Neon branch "vault-dev"), not the pilot's.`;
 } else if (isPilotLine && !onPilotDb) {
   fail = `Pilot branch "${gitBranch}" is pointed at Neon branch "${neonBranch}", not "${PILOT_DB}".
   A migration or generation run here would land in the wrong database.
-  Use: node --env-file=.env.local ...`;
+  Use the pilot directory's OWN .env.local.`;
 } else if (!isVaultLine && !isPilotLine) {
   console.log(`\nNOTE: "${gitBranch}" is neither a known pilot branch nor a vault branch.`);
   console.log('      No rule applies. Check by hand which database you mean to touch.');

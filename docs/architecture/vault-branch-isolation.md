@@ -20,82 +20,119 @@ pilot. All four are shared by default:
 | **Neon Object Storage** | One bucket holds uploaded PDFs. |
 | **Vercel production** | `npx vercel --prod` ships the local working tree. Nothing checks which git branch you are on. |
 
+A separate GitHub repository would not fix any of these either — they are governed by `DATABASE_URL`
+and by which Vercel project the directory is linked to, not by which repo the code sits in. That is
+why the answer is a worktree plus a Neon branch, not a fork. A fork was considered and rejected on
+24 Aug 2026: nine of the ten `page` gates live outside the Next.js app, so the vault work is an
+ingestion-pipeline change rather than a different platform, and forking would mean hand-porting every
+pilot fix for three weeks and giving up `git merge` at the end.
+
 ---
 
 ## The two lines
 
 | | Pilot line | Vault line |
 |---|---|---|
-| Git branch | `main` (protected, stable), with pilot work merged in from `business-gamification` | `feat/vault-ingestion` |
-| Env file | `.env.local` | `.env.vault` |
+| Directory | `XLRI Research/Gamification/` | `XLRI Research/Gamification-vault/` |
+| Git branch | `main` (protected), pilot work merged in from `business-gamification` | `feat/vault-ingestion` |
+| Env file | its own `.env.local` | its own `.env.local` (**different contents**) |
 | Neon DB branch | `main` | `vault-dev` |
+| Vercel project | the existing link in `.vercel/` | a **second** project, linked separately |
 | Compute function | the existing one | a second deployment, or none |
-| Vercel | `npx vercel --prod` | `npx vercel` (preview only) — **never `--prod`** |
 
-`main` is the protected line. It is what the pilot runs. Treat a merge into it as a deliberate,
-reviewed act.
+They are two working directories of **one git repository** (`git worktree`). One history, one set of
+docs, and `git merge` still works when the vault line is ready. Nothing is duplicated.
+
+Each directory has its own `.env.local`, `.vercel/` and `node_modules/` — all gitignored, so they do
+not travel between worktrees. That separation is the point: the vault directory physically cannot
+read the pilot's credentials or deploy to the pilot's Vercel project.
+
+`main` is the protected line. Treat a merge into it as a deliberate, reviewed act.
 
 ---
 
 ## Setup — one time
 
-**You run these; `neonctl` and the Vercel CLI are blocked for Claude Code.** In the Claude Code
-terminal, prefix with `!` so the output lands in the conversation.
+Steps marked **[you]** need a human: `neonctl` and the Vercel CLI are blocked for Claude Code, and
+the permission classifier also blocks copying a secret from one file to another. In the Claude Code
+terminal, prefix with `!` so output lands in the conversation.
 
-**Flag names below are UNVERIFIED** — they were written without being run, because the CLI is
-blocked. Check with `npx neonctl branches create --help` before trusting the exact syntax. The
-*intent* of each step is what matters; adjust flags to match your CLI version.
+**The `neonctl` and `vercel` flags below are UNVERIFIED** — written without being run, because those
+CLIs are blocked. Check `npx neonctl branches create --help` before trusting exact syntax. The
+*intent* of each step is what matters.
 
-### 1. Create the Neon database branch
+### 0. The worktree — DONE 24 Aug 2026
+
+```
+git worktree add "../Gamification-vault" feat/vault-ingestion
+```
+
+Verify with `git worktree list`. To remove it later: `git worktree remove ../Gamification-vault`.
+
+### 1. **[you]** Create the Neon database branch
 
 ```
 ! npx neonctl branches create --name vault-dev --parent main
 ```
 
-This forks the pilot database as it stands right now — the vault line gets a real copy of the 9
-sources and 81 items to work against, and writes to it are invisible to the pilot.
+This forks the pilot database as it stands — the vault line gets a real copy of the 9 sources and 81
+items to work against, and writes to it are invisible to the pilot.
 
-### 2. Get its connection strings
+### 2. **[you]** Get its connection strings
 
 ```
 ! npx neonctl connection-string vault-dev --pooled
 ! npx neonctl connection-string vault-dev
 ```
 
-### 3. Build `.env.vault`
+### 3. **[you]** Build the vault directory's `.env.local`
 
-Copy `.env.vault.example` to `.env.vault` and fill it in. Start from `.env.local` and change **only**
-`DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `NEON_BRANCH`, and `CONTENTPROCESSOR_URL`.
+Copy `.env.vault.example` to **`Gamification-vault/.env.local`** and fill it in. Start from the pilot's
+`.env.local` and change only `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `NEON_BRANCH`, and
+`CONTENTPROCESSOR_URL`.
 
-**Claude Code cannot do this step.** The permission classifier blocks moving a secret from one file
-to another, which is correct behaviour. `HANDOFF.md` records the same constraint for
-`CONTENTPROCESSOR_TOKEN`.
-
-`.env.vault` must be gitignored. Verify: `git check-ignore -v .env.vault`.
+It is `.env.local` in that directory, not `.env.vault` — each worktree has its own, so the ordinary
+filename is correct and every script works unmodified.
 
 ### 4. Verify the isolation is real, before writing any code
 
-```
-! node --env-file=.env.vault scripts/check-isolation.mjs
-```
-
-On `feat/vault-ingestion` with `.env.vault` this must print OK. Then prove the guard actually bites:
+From **inside `Gamification-vault/`**:
 
 ```
-! node --env-file=.env.local scripts/check-isolation.mjs
+node --env-file=.env.local scripts/check-isolation.mjs
 ```
 
-On `feat/vault-ingestion` this must **FAIL**. If it does not, the guard is broken and no result from
-it means anything — that is the project's capability-control rule.
+Must print OK. Then prove the guard actually bites — point it at the pilot's env:
 
-### 5. The second compute function — the sharp edge
+```
+node --env-file="../Gamification/.env.local" scripts/check-isolation.mjs
+```
+
+Must **FAIL** with "pointed at the PILOT database". If it does not, the guard is broken and no result
+from it means anything — that is the project's capability-control rule. (Both directions were tested
+on 24 Aug 2026 and behaved correctly.)
+
+### 5. **[you]** Link the second Vercel project
+
+From inside `Gamification-vault/`:
+
+```
+! npx vercel link
+```
+
+Choose a **new** project (e.g. `gamification-vault`), not `gamification-platform`. This writes a
+`.vercel/` local to that directory. After this the vault line has its own production URL and cannot
+deploy over the pilot even with `--prod`.
+
+Until this is done, **never pass `--prod` to `vercel` from the vault directory.**
+
+### 6. **[you]** The second compute function — the sharp edge
 
 `npx neonctl deploy --env .env.local` is how the existing function ships (it does not read the env
 file on its own). **UNVERIFIED:** whether `neonctl` supports deploying a second, separately-named
 function alongside the first. Check before relying on it.
 
-- **If it does:** deploy the vault function with `--env .env.vault` under a different name and point
-  `CONTENTPROCESSOR_URL` in `.env.vault` at it.
+- **If it does:** deploy from the vault directory and point `CONTENTPROCESSOR_URL` at it.
 - **If it does not:** the vault line **must never run `neonctl deploy`** until merge. Test the
   function's logic locally instead (`CONTENTPROCESSOR_URL=http://localhost:4000/process`).
 
@@ -108,15 +145,15 @@ Getting this wrong is silent on both sides — the instructor still sees `gamesS
 Before any migration, generation script, `neonctl deploy`, or `vercel --prod`:
 
 ```
-node --env-file=<the env file you are about to use> scripts/check-isolation.mjs
+node --env-file=.env.local scripts/check-isolation.mjs
 ```
 
-It compares your current git branch against `NEON_BRANCH` and refuses a mismatch in either
-direction. It is not a substitute for thinking; it catches the specific mistake of running the right
-command against the wrong database.
+It compares the current git branch against `NEON_BRANCH` and refuses a mismatch in either direction.
+It catches the specific mistake of running the right command against the wrong database. It is not a
+substitute for knowing which directory you are in.
 
-**Never pass `--prod` to `vercel` from the vault line.** There is no automated guard for this — the
-CLI is blocked for Claude Code, so nothing intercepts it. It is discipline only.
+**Keeping the vault line current with the pilot:** from `Gamification-vault/`, `git merge main`. This
+is the whole reason for a worktree over a fork — pilot fixes flow in with one command.
 
 ---
 
@@ -125,23 +162,21 @@ CLI is blocked for Claude Code, so nothing intercepts it. It is discipline only.
 Not before. In this order:
 
 1. Vault line green on its own Neon branch, exercised in a browser, not just at the API level.
-2. Adversarial review of the full diff (`AGENTS.md`: anything touching scoring or auth; content
-   validity belongs in the same class).
+2. Adversarial review of the full diff.
 3. Apply the migrations to the pilot database (`main`) as a **separate, preflighted step** — read-only
    preflight first, per `docs/architecture/vault-ingestion-design.md` §8.
 4. **Neon function first, Vercel second.** Never the reverse.
 5. Merge into `main` and deploy.
 
-Steps 3–5 are the ones that make the change irreversible. Do them on a day with time to watch.
+Steps 3–5 make the change irreversible. Do them on a day with time to watch.
 
 ---
 
 ## What is NOT isolated even after all this
 
 - **Neon Object Storage.** Both lines share the bucket unless a second one is created. Uploading a
-  vault snapshot from the vault line puts an object in the pilot's bucket. It does not become
-  servable content without a `sources` row, so the blast radius is storage clutter, not corpus
-  pollution — but it is not clean.
+  vault snapshot puts an object in the pilot's bucket. It does not become servable content without a
+  `sources` row, so the blast radius is storage clutter, not corpus pollution — but it is not clean.
 - **The Gemini API key and its quota.** Shared. Vault generation runs spend the pilot's budget.
-- **The `spike-data/` instruments.** Gitignored, so they do not travel with a branch at all. If you
-  write one on the vault line it will not appear on the pilot line, and vice versa.
+- **`spike-data/` instruments.** Gitignored, so they do not travel between worktrees. A script
+  written on one line will not appear on the other.
