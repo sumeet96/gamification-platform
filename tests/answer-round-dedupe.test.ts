@@ -43,7 +43,11 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
-const read = (rel: string) => readFileSync(root + rel, 'utf8')
+// Normalise Windows line endings at read time. These are source-SCANNING tests: they regex
+// the file's text, and a stray carriage return defeats any pattern anchored on a newline or
+// on end-of-line. That silently inverted two assertions here (24 Aug 2026), making correct
+// production code look broken. 16 test files read source this way; only these two tripped.
+const read = (rel: string) => readFileSync(root + rel, 'utf8').replace(/\r\n/g, '\n')
 
 test('word/question: the per-round "already answered" exclusion no longer filters on student_id', () => {
   const src = read('app/api/word/question/route.ts')
