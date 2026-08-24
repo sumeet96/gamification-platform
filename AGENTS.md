@@ -108,6 +108,13 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 - **Deploy the Neon function BEFORE the app, never after.** `npx neonctl deploy` then Vercel. The
   reverse leaves the old function composing boards the new serving filter cannot see, while the
   instructor sees `gamesStatus = 'ready'` — silent on both sides.
+- **Two lines, one project (24 Aug 2026).** `main` is the protected pilot line. Vault work lives on
+  `feat/vault-ingestion` and uses `.env.vault` -> Neon branch `vault-dev`. A git branch isolates
+  code, NOT the database, the compute function, the storage bucket or the production URL. Run
+  `node --env-file=<the env you are using> scripts/check-isolation.mjs` before any migration,
+  generation run, `neonctl deploy` or `vercel --prod`. The vault line **never** passes `--prod` to
+  Vercel and never runs `neonctl deploy` unless a second function was deployed for it.
+  Runbook: `docs/architecture/vault-branch-isolation.md`.
 - **Ask before adding dependencies or paid services.**
 - **Scoring is server-side, off the DB, always.** Never trust a client-supplied score, mistake
   count, membership, or terminal state. The client bundle must never contain an answer key.
