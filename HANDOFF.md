@@ -2908,3 +2908,71 @@ Code is about those CLIs specifically, not about database access. A read-only No
 preflight ran without human involvement. Prefer that for diagnostics. Separately, the POOLED host
 intermittently failed DNS (`ENOTFOUND` on `...-pooler.c-4.us-east-2.aws.neon.tech`) and resolved on a
 retry minutes later — transient, not a dead endpoint; do not "fix" it in app code.
+
+## 45. Two lines, one project — and four things that were confidently wrong (24–25 Aug 2026)
+
+**No product behaviour changed.** The pilot is byte-identical apart from two test files. The value of
+this session is the isolated second environment and the corrections below.
+
+### The setup
+
+`main` is now the protected pilot line and `feat/vault-ingestion` the vault line, as two `git
+worktree` checkouts: `Gamification/` and `Gamification-vault/`. Neon branch `vault-dev`
+(`br-delicate-bar-axurxl93`) forked from `main`; its own object storage and compute function came with
+it. Vercel project `gamification-vault` is separate from `gamification-platform` and is
+git-connected, while the pilot deliberately is not. `scripts/check-isolation.mjs` refuses a git
+branch / `NEON_BRANCH` mismatch in either direction; it was tested in all four combinations, not just
+the passing one. Runbook: `docs/architecture/vault-branch-isolation.md`.
+
+**A separate GitHub repo was considered and rejected.** It would have fixed nothing that mattered —
+the database, function, bucket and production URL are governed by `DATABASE_URL` and the Vercel link,
+not by which repo the code sits in — while costing hand-ported pilot fixes and `git merge`.
+
+### Four confident claims that were wrong
+
+1. **"The `page` problem is one integrity precheck."** Revision 1 of the vault spec argued §39 had
+   overstated the cost. Review found the SQL filter at `content-processor.ts:726` running *before*
+   that precheck, and `terms-validate.mjs:249` requiring `page` unconditionally. Revision 2 said five
+   gates. Review found generation itself is page-windowed (`generate-terms.mjs:319`,
+   `generate-questions.mjs:282`) — a page-less source yields zero items and logs a benign counter.
+   **The verified count is ten.** Both revisions tried to turn a provenance-model change into a
+   column-nullability change. §39 said "provenance-model change, not a loader change" on 20 Aug and
+   was right the whole time. Appendix A of the spec exists so a third attempt does not happen.
+2. **"There is one compute function and `neonctl deploy` replaces it."** False. Neon Functions branch
+   with the project. `.neon` (gitignored, same role as `.vercel/project.json`) pins the target branch,
+   and the deployed URL is keyed on the branch id —
+   `br-delicate-bar-axurxl93-contentprocessor...`. No second named deployment was needed.
+3. **"Object Storage stays shared."** False. Buckets branch too; `neon.ts` declares
+   `buckets.lectures` beside the function. Only the Gemini key is genuinely shared, because this
+   project calls Gemini directly rather than through Neon's AI Gateway.
+4. **"`main` has two real test failures."** Both were CRLF-brittle source-scanning assertions. The
+   first strips `//` comments with `/\/\/.*$/` before checking that `body.item_id` never appears —
+   `.` does not match ``, so on a CRLF file nothing was stripped, and the file's own header comment
+   at `word/answer/route.ts:52-53` says "body.item_id is never read" in prose. **The test was failing
+   on its own documentation.** The guarded property was verified intact before either test was
+   touched — `route.ts:157` is the only `itemId` assignment and reads `tokenPayload.itemIds[0]`.
+   Fixed at the shared `read()` helper, not per-regex. 678/678.
+
+### Two incidents worth not repeating
+
+**An aborted `vercel link` destroyed the pilot's Vercel link.** The runbook said "from inside
+`Gamification-vault/`" as prose rather than putting the `cd` in the command; `!` runs from the
+session's directory, so it ran in the pilot. `vercel link` cleared `.vercel/project.json` *before*
+printing its confirmation prompt. Restored from values read earlier in the same session. Every
+`neon`/`vercel` step in the runbook now carries an explicit absolute `cd`.
+
+**`scripts/make-vault-env.mjs` left `AWS_ENDPOINT_URL_S3` pointing at the pilot's bucket.** It
+hand-enumerated four variables to swap; Neon's branch-scoped set is larger. A vault-line upload before
+the compute-function deploy would have written an object into production storage. Caught by diffing
+the env before and after deploy. The rule is now: pin `.neon`, then let `neon deploy` / `neon env
+pull` write the branch-scoped set. Do not extend the hand-enumerated list.
+
+### Left open
+
+The vault worktree holds ~38 uncommitted files from another agent that began building V1 — including
+a `db/037`, which the spec reserves for the quiz-anchor package. Its state is unverified. Establish
+what it did before anything else proceeds there.
+
+The pilot's blocker is unchanged and is not technical: **zero Business Gamification content items
+exist in the database.** No vault work changes that.
+
