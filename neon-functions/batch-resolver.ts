@@ -28,7 +28,7 @@ app.post('/sync-batch', async (c) => {
 
   try {
     const job = await genai.batches.get({ name: source.batch_job_id })
-    if (job.state === 'SUCCEEDED') {
+    if (job.state === 'JOB_STATE_SUCCEEDED') {
       // NOTE: Processing the output JSONL file and inserting into content_items goes here.
       // The outputUri is found in job.outputConfig.gcsDestination.outputUriPrefix (if using GCS)
       // or handled via the GenAI SDK directly.

@@ -368,7 +368,7 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
                       {getJobMessage(job.state, job.itemCount, job.processingMessage)}
                     </span>
                   </div>
-                  {job.state === 'processing' && job.processingMessage?.includes('Google Batch API') && (
+                  {job.state === 'working' && job.processingMessage?.includes('Google Batch API') && (
                     <details className="text-xs text-slate-500 mt-1 cursor-pointer">
                       <summary className="hover:text-slate-400 font-semibold mb-2">Need it now? (Turbo Override)</summary>
                       <form className="flex items-center gap-2" action={async (formData) => {

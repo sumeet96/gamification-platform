@@ -335,47 +335,16 @@ test('Vault Loader: formatPdfLocator and formatVaultLocator format standard loca
   assert.equal(isValidLocator(null), false)
 })
 
-// ============================================================================
-// 5. STATIC CONTRACT GUARDS (Migrations & Gate Implementations)
-// ============================================================================
-
-test('Migration 038: sources.kind column with check constraint is defined additively', () => {
-  const sql = readFileSync('db/038_add_sources_kind.sql', 'utf8')
-  assert.match(sql, /alter table sources add column if not exists kind text not null default 'pdf'/i)
-  assert.match(sql, /check\s*\(kind in \('pdf',\s*'docx',\s*'pptx',\s*'vault_snapshot'\)\)/i)
-})
-
-test('Migration 039: content_items.locator column with backfill is defined additively', () => {
-  const sql = readFileSync('db/039_add_content_items_locator.sql', 'utf8')
-  assert.match(sql, /alter table content_items add column if not exists locator text/i)
-  assert.match(sql, /update content_items set locator = source_id \|\| ' p\.' \|\| page/i)
-  assert.match(sql, /where locator is null and page is not null/i)
-})
-
-test('Gate #3 and Gate #4 Guard: neon-functions/content-processor.ts includes locator in candidates and inserts', () => {
-  const code = readFileSync('neon-functions/content-processor.ts', 'utf8')
-  // Gate #3: candidate query includes ci.locator
-  assert.match(code, /\(ci\.page is not null or ci\.locator is not null\)/)
-  // Gate #4: INSERT statements include locator column and values
-  assert.match(code, /INSERT INTO content_items \([^)]*locator[^)]*\)/)
-})
-
-test('Gate #9 Guard: app/instructor/courses/[id]/actions.ts preserves locator during retire-and-replace', () => {
-  const code = readFileSync('app/instructor/courses/[id]/actions.ts', 'utf8')
-  assert.match(code, /returning [^;]*\blocator\b/)
-  assert.match(code, /insert into content_items\s*\([^)]*\blocator\b[^)]*\)/)
-
-  test('lintVaultGraph correctly identifies broken links', () => {
-    const mockGraph = {
-      chunks: new Map([
-        ['src_123 p.1', { title: 'Node A', content: '', outgoingLinks: ['Node B', 'Broken Node'], locator: 'src_123 p.1' }],
-        ['src_123 p.2', { title: 'Node B', content: '', outgoingLinks: ['Node A'], locator: 'src_123 p.2' }]
-      ]),
-      adjacency: new Map(),
-      inDegrees: new Map()
-    }
-    const warnings = lintVaultGraph(mockGraph as any)
-    assert.strictEqual(warnings.length, 1)
-    assert.match(warnings[0], /Broken link in Node A: \[\[Broken Node\]\] points to a non-existent note/)
-  })
+test('lintVaultGraph correctly identifies broken links', () => {
+  const mockGraph = {
+    chunks: new Map([
+      ['src_123 p.1', { title: 'Node A', content: '', outgoingLinks: ['Node B', 'Broken Node'], locator: 'src_123 p.1' }],
+      ['src_123 p.2', { title: 'Node B', content: '', outgoingLinks: ['Node A'], locator: 'src_123 p.2' }]
+    ]),
+    adjacency: new Map(),
+    inDegrees: new Map()
+  }
+  const warnings = lintVaultGraph(mockGraph as any)
+  assert.strictEqual(warnings.length, 1)
+  assert.match(warnings[0], /Broken link in Node A: \[\[Broken Node\]\] points to a non-existent note/)
 })

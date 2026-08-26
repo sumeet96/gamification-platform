@@ -343,6 +343,7 @@ ${clusterContent}
           console.error('Failed to parse Terms for cluster:', cluster.hubLocator)
         }
       }
+      }
     } else {
       // Track A (Batch Setup)
       await pool.query(`UPDATE sources SET processing_message = 'Packaging ' || $1 || ' clusters for Google Batch API...', processing_updated_at = NOW() WHERE id = $2`, [clusters.length.toString(), sourceId])
