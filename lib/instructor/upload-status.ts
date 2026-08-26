@@ -1,4 +1,4 @@
-export type JobState = 'uploading' | 'queued' | 'working' | 'ready' | 'failed'
+export type JobState = 'uploading' | 'queued' | 'queued_stale' | 'working' | 'ready' | 'failed' | 'stalled'
 
 export function deriveJobState(
   dbStatus: 'pending' | 'processing' | 'ready' | 'failed',
@@ -12,10 +12,12 @@ export function deriveJobState(
   if (dbStatus === 'failed') return 'failed'
 
   if (dbStatus === 'pending') {
+    if (elapsedMs >= 60 * 1000) return 'queued_stale'
     return 'queued'
   }
 
   if (dbStatus === 'processing') {
+    if (elapsedMs >= 5 * 60 * 1000) return 'stalled'
     return 'working'
   }
 
@@ -28,6 +30,10 @@ export function getJobMessage(state: JobState, itemCount: number = 0): string {
       return 'Uploading…'
     case 'queued':
       return 'Queued…'
+    case 'queued_stale':
+      return 'Upload saved, but generation never started. The file is in storage; the processing service didn\'t pick it up.'
+    case 'queued_stale':
+      return 'Upload saved, but generation never started. The file is in storage; the processing service didn\'t pick it up.'
     case 'working':
       return 'Generating questions… this usually takes about a minute.'
     case 'ready':
@@ -36,13 +42,17 @@ export function getJobMessage(state: JobState, itemCount: number = 0): string {
         : `${itemCount} questions ready.`
     case 'failed':
       return 'Generation failed. Nothing was saved. If several uploads failed today you may have hit the daily AI limit (~6 decks/day) — try tomorrow.'
+    case 'stalled':
+      return 'Still generating after 5 minutes. Usually the daily AI limit (~6 decks/day). Nothing is lost — the file is uploaded.'
+    case 'stalled':
+      return 'Still generating after 5 minutes. Usually the daily AI limit (~6 decks/day). Nothing is lost — the file is uploaded.'
     default:
       return ''
   }
 }
 
 export function isJobTerminal(state: JobState): boolean {
-  return state === 'ready' || state === 'failed'
+  return state === 'ready' || state === 'failed' || state === 'stalled' || state === 'queued_stale' || state === 'stalled' || state === 'queued_stale'
 }
 
 // --- Games (board-building) pipeline stage --------------------------------
@@ -60,6 +70,8 @@ export type GamesState =
   | 'games_ready'
   | 'games_partial'
   | 'games_failed'
+  | 'games_stalled'
+  | 'games_stalled'
 
 // gamesBuiltAt doubles as "last transitioned at" for staleness purposes: the
 // worker stamps it when it claims the row (games_status -> 'building'), not
@@ -85,6 +97,11 @@ export function deriveGamesState(
   // because only literal 'building' reached this branch. Folding 'pending' in here means a dead
   // self-trigger surfaces as games_stalled after 10 minutes exactly like a dead worker does.
   if (gamesStatus === 'building' || gamesStatus === 'pending') {
+    if (gamesBuiltAt) {
+      const startedMs = new Date(gamesBuiltAt).getTime()
+      const elapsedMs = nowMs - startedMs
+      if (elapsedMs >= 10 * 60 * 1000) return 'games_stalled'
+    }
     return 'building'
   }
 
@@ -112,6 +129,10 @@ export function getGamesMessage(state: GamesState, connectionsDrafted: number = 
       return 'Some game boards built; others could not be generated from this material.'
     case 'games_failed':
       return 'Building game boards failed. Content questions are unaffected.'
+    case 'games_stalled':
+      return 'Still building game boards after 10 minutes. Nothing is lost -- content questions are unaffected.'
+    case 'games_stalled':
+      return 'Still building game boards after 10 minutes. Nothing is lost -- content questions are unaffected.'
     default:
       return ''
   }
@@ -123,6 +144,7 @@ export function isPipelineTerminal(jobState: JobState, gamesState: GamesState): 
     (gamesState === 'not_attempted' ||
       gamesState === 'games_ready' ||
       gamesState === 'games_partial' ||
-      gamesState === 'games_failed')
+      gamesState === 'games_failed' ||
+      gamesState === 'games_stalled')
   )
 }

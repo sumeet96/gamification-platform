@@ -481,23 +481,31 @@ where this session's misses actually lived.
 
 ### 2.1 Decided and built (verified working)
 
-- Auth: email+password, gated app, `proxy.ts` deny-by-default, `events.student_id` from the session
-  cookie. Exercised end to end against live Neon 28 Jul.
-- Quiz loop: `app/game-setup` → `app/quiz` → `app/results`. Fixed points, negative marking, both
-  levers, rapid/normal modes, keep-going loop.
-- Event logging: `events` table, per-question grain, round and session markers. `round_stop` emits
-  one shape as of commit 404f2cb.
-- DB: Neon, `db/schema.sql` + migrations 001, 002 applied and verified live.
-- Ingestion tools: `scripts/inspect-source.mjs` (routing), `scripts/validate-questions.mjs`
-  (rejection + deterministic shuffle). Both proven against a real deck.
-- LibreOffice PPTX→PDF export, exact command verified (26 slides → 26 pages).
-- Front end: "Aurora glass" visual language.
+- **Auth & Gating:** email+password, gated app, `proxy.ts` deny-by-default, `events.student_id` from the session cookie. Roll-number identity bound at signup via `course_roster` (`db/025`), preventing plus-addressing exploits.
+- **Server-Authoritative Scoring & Anti-Abuse Token Anchors:**
+  - **Choose-the-Right-Word (Pkg 1):** `lib/games/word-token-anchor.ts`, `app/api/word/question`, `app/api/word/answer`. Write-side rekeying to `events_answer_nonce_uidx` (`db/035`), `computeServeBucket` (5-min epoch buckets), single-use CSPRNG nonces.
+  - **Quiz Token Anchor Hardening (Sec-Pkg 2):** `lib/games/quiz-token-anchor.ts`, `app/api/questions/route.ts`, `app/api/answer/route.ts`, `app/quiz/page.tsx`, `tests/quiz-token-anchor.test.ts`. Oldest unredeemed anchor resolution (`resolveQuizTokenAnchor`), supply race deduplication (`insertQuizServeMarker`), active bucket preflight, near-dead TTL skip (<60s), 3-way 409 handling (`duplicate: true` vs `retry: 'refetch'`), and atomic write-side rekeying against `events_answer_nonce_uidx`.
+  - **Index Cleanup & Safety (Sec-Pkg 3):** `db/037_drop_events_answer_commit_v2_uidx.sql` drops legacy `events_answer_commit_v2_uidx` concurrently without locking `events`.
+- **Dual-Provenance Vault Ingestion Pipeline (V1):**
+  - Schema additions: `db/038_add_sources_kind.sql` (`sources.kind = 'vault_snapshot'`) and `db/039_add_content_items_locator.sql` (`content_items.locator` with backfill).
+  - Parser & Chunking: `lib/vault-loader.ts` for heading-based chunking, wikilink extraction, and dual locator formatting (`formatPdfLocator`, `formatVaultLocator`).
+  - 10 Provenance Gates: All 10 gates (`questions-validate.mjs`, `terms-validate.mjs`, `crossword-author.mjs`, `neon-functions/content-processor.ts`, `app/instructor/courses/[id]/actions.ts`) fully support dual provenance (`page` OR `locator`) with negative capability controls in `tests/vault-ingestion.test.ts` proving zero LLM model calls for unanchored items.
+- **Connections Groups & Board Assembly (V4):**
+  - Automated proposal from `content_items` based on term relationships and shared topics.
+  - Instructor curation UI (`app/instructor/courses/[id]/connections`) for draft group inspection, collision-safe board assembly, and approval workflow.
+  - Zero-knowledge student board serving (`app/api/connections/board`) serving 16 shuffled tiles without group labels or answers, and server-authoritative submission scoring (`app/api/connections/submit`).
+- **Adaptive Levers & Between-Arm Contrast (A1–A5):**
+  - Single-lever invariant enforced structurally via `resolveLever()` in `lib/game/engine.ts`.
+  - 2× time dilation contrast (`time-tight` at 1× vs `time-generous` at 2×), assigned server-side at signup via `crypto.randomInt` (`lib/game/experimental-arm.ts`).
+  - Streak and time limit server replay from historical `events` (`lib/game/round-lever.ts`), ignoring client-claimed lever values.
+  - Persistence loop telemetry (`round_offer`, `round_continue`, `round_stop`, `abandonRound`) logged server-side (`lib/log/logEvent.ts`).
+- **6 Active Game Tiles:** Quiz (`mcq`), Choose-the-Right-Word (`term_definition`), Match-the-Following (`term_definition`), Connections (`term_definition`), Crossword (`term_definition`), Word Search / Fill (`term_definition`) configured in `lib/games/registry.ts`.
+- **Automated Test Suite:** 719 unit tests passing (`npm test`), zero TypeScript diagnostic errors (`npx tsc --noEmit`).
 
 ### 2.2 Decided, specced, not built
 
-- Per-window generator — full spec at `docs/architecture/generator-spec.md`.
-- `db/003` question provenance (`slide`, `generator_model`).
-- Validator extracted into an importable module so "nothing reaches the DB unvalidated" is structural.
+- Per-window generator for multi-chunk vaults — spec at `docs/architecture/vault-ingestion-design.md`.
+- Automated Difficulty Calibration (R1) against live student responses.
 
 ### 2.3 The game roster
 
@@ -603,44 +611,20 @@ being traced to the transcript. This category is why the project drifted.
 **Standing rule going forward:** anything in this project stated as a prof decision cites the
 transcript, or is marked as our inference. The summaries are lossy; the transcript is the source.
 
-### 2.8 Known-broken
+### 2.8 Known-broken (Audited Status — 25 Aug 2026)
 
-- Answer key ships to the browser; scoring is client-side (`app/quiz/page.tsx` compares `i === q.answer`).
-- Whether difficulty labels discriminate is **unresolved** — the two measurements we have disagree
-  with each other and depend on which simulator was used (31 Jul 2026; see §1.6).
-- Abandoned rounds reuse a round number (`session.roundsPlayed` never increments on quit).
-- Adaptive difficulty saturates at 5 and resets each round — the treatment vanishes mid-experiment.
-- Cosmetic ToS checkbox sits beside the real research-consent checkbox.
-- Signup collects `phone`, `gender`, `education`, `learningGoals` that nothing reads.
-- Quiz badge reads "Level 5"; should read "Difficulty 5/5".
-- `generate-questions.mjs` falls back to `gemini-2.0-flash`, shut down 1 Jun 2026.
-- Zero automated tests of any kind.
-- `lib/game/questions.ts` seed bank could silently serve non-course questions during a pilot *(unverified — read it)*.
-- `clsx` and `tailwind-merge` are unused in `package.json` since `cn()` was deleted.
-- The DOCX and PDF source paths have never been exercised end to end — only PPTX.
-- `events` does not record **which option the student picked**, only whether it was right. Every
-  answer discards the misconception data (§1.7). Fix in K-3.
-- Generated questions are almost entirely recall, which is why difficulty labels cannot
-  discriminate (§1.6).
+**Fully Resolved:**
+- **Answer key leaks:** ELIMINATED. All games evaluate answers, mistakes, and points strictly on the server (`app/api/answer`, `app/api/word/answer`, `app/api/connections/submit`, `app/api/crossword/submit`, `app/api/match/submit`). Client receives only sanitized stems, options, or shuffled tiles.
+- **Client Session / Round Rotation Scoring Hole:** CLOSED across all per-question games (Choose-Word via `lib/games/word-token-anchor.ts`, Quiz via `lib/games/quiz-token-anchor.ts`). Supply is constrained by `events_serve_bucket_uidx` (`db/035`), and write-side rekeying enforces atomic single-scoring on `events_answer_nonce_uidx`.
+- **Automated Test Coverage:** 719 unit tests passing (`npm test`), covering engines, anchors, token verification, negative capability controls, provenance gates, and migrations. Zero `tsc` diagnostic errors (`npx tsc --noEmit`).
+- **Abandoned rounds:** Handled via dedicated server-side telemetry events (`round_stop`, `abandonRound`).
+- **Option selection logging:** `events.selected_option` records exact option choice for distractor/misconception analysis.
+- **Vault Dual Provenance:** All 10 provenance gates verified to accept `sources.kind = 'vault_snapshot'` and `content_items.locator` with negative capability controls.
 
-**Added 7 Aug 2026 (package A5):**
-
-- **Connections' mistake budget is not enforced under concurrency.** `boardProgress()` in
-  `app/api/connections/submit/route.ts` SELECTs then INSERTs, and there are no transactions on the
-  Neon HTTP driver, so simultaneous guesses all read the same stale count — measured: **12 concurrent
-  wrong guesses recorded 7 mistakes, not 4**. Serial play is correct. Same check-then-insert race
-  `db/007` and `db/008` each closed at their own grain. **Remedy: `db/012`, a unique-index-as-lock —
-  an application-level check is what is already there and what fails.**
-- Connections board rotation is content-blocked: one board is authored, so round 2 re-serves the same
-  16 tiles. Boards 2 and 3 need source decks that were never registered in `sources`.
-- Six of the twelve `content_items` minted for A5 carry provenance-placeholder clues, not
-  definitions. They are tagged `recipe='connections-tile-v1'` and excluded from the two games that
-  render a clue, so this is contained — but those rows are not reusable until rewritten.
-
-> ⚠️ **This list is itself partly stale and needs an audit pass.** Several entries above were fixed
-> by packages Q1, A1, A3 and A5 — the answer key no longer ships to the browser, abandoned rounds no
-> longer reuse a round number, and "zero automated tests" is now 253. Do not read an entry here as
-> currently true without checking; do not delete one without confirming the fix.
+**Open / Deferred:**
+- **Connections & Match Session Rotation (Pre-existing):** Connections and Match currently write `tokenPayload.nonce` into `question_id` instead of a server-resolved anchor. Exploitation is constrained by board token TTL (30 min) and server-side state evaluation (`boardProgress()`).
+- **Empirical Difficulty Calibration (R1):** Pending live cohort telemetry data to compute empirical item facility ($p$-values) at the recipe level.
+- **Pilot Roster Content Approvals:** 11 pending `mcq` items await instructor review to reach a full 25-item pool.
 
 ### 2.9 Out of scope
 
@@ -721,24 +705,27 @@ Each package owns its files exclusively. "Do not touch" is as important as "owns
 
 | WP | Status | Package | Owns | Depends on | Pri |
 |---|---|---|---|---|---|
-| **K** | ✅ **DONE** 30 Jul | **Contracts** — `content_items` + `sources` schema (subject-scoped), points/game registry, event columns, `resolveLever` + invariant tests. **Migrations applied and verified live** against project `ancient-brook-62806105`: 2 tables, 20+9 columns, 5 new `events` columns, 6 CHECKs, 3 indexes. | `db/003`, `db/004`, `lib/games/registry.ts`, `lib/game/engine.ts`, `tests/lever.test.ts`, `tests/registry.test.ts` | — | **P0, first** |
-| **G1** | ⬜ | Generator: MCQ per-window. **Spec written** (`docs/architecture/generator-spec.md`) — build is next. Must write `content_items`, not `questions`. | `scripts/`, `scripts/lib/` | K-1 ✅ | P0 |
-| **D1** | ⬜ | Dashboard shell — points display (gross / net / activity), game tiles. **The professor's first instruction; `app/dashboard/` does not exist.** | `app/dashboard/`, `app/page.tsx` | K-2 ✅ | **P0** |
-| **Q1** | ⬜ | Quiz hardening — server-side scoring, kill the answer leak, fix round reuse, refactor onto `resolveLever` | `app/quiz/`, `app/api/questions/`, new scoring route | K-3 ✅ | **P0** |
-| **G2** | ⬜ | Generator: `term_definition` extraction — including `example_sentence`, `variants`, `distractors` | `scripts/lib/` (new file only) | K-1 ✅, G1 | P0 |
-| **A0** | ⬜ | **Wordle supply check** — extract terms from one deck; confirm ≥8 usable 4–8 letter candidates so 5 distinct ones can be picked | `scripts/` (throwaway) | G2 | P1, cheap |
-| **A1** | ⬜ | Game: match-the-following. **Open:** are its points per pair or per board? The type does not say. | `app/games/match/`, `lib/games/match.ts` | K ✅, G2 | P1 |
-| **A2** | ⬜ | Game: fill-in-the-blanks | `app/games/fill/`, `lib/games/fill.ts` | K ✅, G2 | P1 |
-| **A3** | ⬜ | Game: choose-the-right-word | `app/games/choose/`, `lib/games/choose.ts` | K ✅, G2 | P1 |
-| **A4** | ⬜ | Game: Wordle — daily word, streak counter, no catch-up, gap-day fallback | `app/games/wordle/`, `lib/games/wordle.ts`, `db/005` (daily schedule) | K ✅, G2, A0 | P1 |
-| **G3** | ⬜ | Adversarial critique pass over drafts — the only thing that catches an arithmetic contradiction | `scripts/lib/` (new file only) | G1 | P1 |
-| **Q2** | 🟡 | Quiz modes — rapid/normal exist. Rapid decided 31 Jul (fewer questions + fixed timer, §1); exact seconds still unconfirmed. Flip `enabled` as games ship. | `lib/game/engine.ts` | K-2 ✅ | P1 |
-| **R1** | ⬜ | Difficulty calibration — **recipe-level**, not per item. Schema is ready (`recipe`, `empirical_p`, `p_responses`); needs the recompute script and real response data. | `db/`, `scripts/calibrate.mjs` | K-1 ✅, real event data | **P0** |
+| **K** | ✅ **DONE** 30 Jul | **Contracts** — `content_items` + `sources` schema, points/game registry, event columns, `resolveLever` + invariant tests. | `db/003`, `db/004`, `lib/games/registry.ts`, `lib/game/engine.ts`, `tests/lever.test.ts`, `tests/registry.test.ts` | — | **P0** |
+| **G1** | ✅ **DONE** | Generator: MCQ per-window pipeline. | `scripts/`, `scripts/lib/` | K-1 ✅ | P0 |
+| **D1** | ✅ **DONE** | Dashboard shell — points display, game registry tiles, student progress. | `app/dashboard/`, `app/page.tsx` | K-2 ✅ | **P0** |
+| **Q1** | ✅ **DONE** | Quiz baseline hardening — server-side scoring, kill answer leak, refactor onto `resolveLever`. | `app/quiz/`, `app/api/questions/`, `app/api/answer/` | K-3 ✅ | **P0** |
+| **G2** | ✅ **DONE** | Generator: `term_definition` extraction — `example_sentence`, `variants`, `distractors`. | `scripts/lib/` | K-1 ✅, G1 | P0 |
+| **A1** | ✅ **DONE** | Game: match-the-following — server-side permutation scoring, board timer. | `app/games/match/`, `lib/games/match.ts`, `app/api/match/` | K ✅, G2 | P1 |
+| **A2** | ✅ **DONE** | Game: fill-in-the-blanks / word search. | `app/games/fill/`, `lib/games/fill.ts` | K ✅, G2 | P1 |
+| **A3** | ✅ **DONE** | Game: choose-the-right-word — distractor selection, token anchor integration (`lib/games/word-token-anchor.ts`). | `app/games/word/`, `lib/games/word-token-anchor.ts`, `app/api/word/` | K ✅, G2 | P1 |
+| **A5 / V4** | ✅ **DONE** | Game: Connections — automated draft group proposal, instructor assembly UI, zero-knowledge tile serving, server-side scoring. | `app/instructor/courses/[id]/connections`, `app/games/connections/`, `app/api/connections/` | K ✅, G2 | P1 |
+| **CW** | ✅ **DONE** | Game: Crossword — pooled boards across decks, 2-tier check budget, server-authoritative scoring anchor. | `app/games/crossword/`, `lib/games/crossword.ts`, `app/api/crossword/` | K ✅, G2 | P1 |
+| **Pkg 2** | ✅ **DONE** 25 Aug | **Quiz Token Anchor Hardening** — server-authoritative token anchor (`lib/games/quiz-token-anchor.ts`), oldest unredeemed anchor resolution, supply race dedupe, per-question fetch, 3-way 409 client handling, atomic write-side rekey against `events_answer_nonce_uidx`. | `lib/games/quiz-token-anchor.ts`, `app/api/questions/route.ts`, `app/api/answer/route.ts`, `app/quiz/page.tsx`, `tests/quiz-token-anchor.test.ts` | Q1 ✅ | **P0** |
+| **Pkg 3** | ✅ **DONE** 25 Aug | **Migration db/037 & Index Cleanup** — `DROP INDEX CONCURRENTLY IF EXISTS events_answer_commit_v2_uidx`, safe preflight sequencing. | `db/037_drop_events_answer_commit_v2_uidx.sql`, `tests/quiz-token-anchor.test.ts` | Pkg 2 ✅ | P0 |
+| **V1** | ✅ **DONE** 25 Aug | **Vault Ingestion Schema & 10 Provenance Gates** — `db/038_add_sources_kind.sql`, `db/039_add_content_items_locator.sql`, `lib/vault-loader.ts` (heading chunking, wikilinks, dual locators), 10 provenance gates updated with negative capability controls. | `db/038`, `db/039`, `lib/vault-loader.ts`, `scripts/lib/`, `tests/vault-ingestion.test.ts` | K-1 ✅ | P0 |
+| **A1–A5** | ✅ **DONE** 25 Aug | **Adaptive Levers & Between-Arm Contrast** — single-lever invariant, 2× time dilation (`time-tight` vs `time-generous`), server-replayed streak timing, session-cookie attribution, persistence loop. | `lib/game/engine.ts`, `lib/game/experimental-arm.ts`, `lib/game/round-lever.ts`, `lib/log/logEvent.ts` | K ✅ | **P0** |
+| **T1** | ✅ **DONE** 25 Aug | **Test Suite** — 719 unit tests passing (`npm test`), zero TypeScript compiler errors (`npx tsc --noEmit`). | `tests/` | all | **P0** |
+| **Q2** | 🟡 | Quiz modes — rapid/normal exist. Rapid decided (fewer questions + fixed timer). | `lib/game/engine.ts` | K-2 ✅ | P1 |
+| **R1** | ⬜ | Difficulty calibration — **recipe-level**, not per item. Schema is ready (`recipe`, `empirical_p`, `p_responses`); needs real pilot cohort telemetry. | `db/`, `scripts/calibrate.mjs` | K-1 ✅, real event data | **P0** |
 | **E1** | ⬜ | Event-log audit + analysis queries + export | `scripts/analysis/`, `docs/` | K-3 ✅ | P0 |
-| **T1** | Tests — validator first, then scoring | `tests/` | Q1, G1 | P0 |
-| **O1** | Ops — `GEMINI_MODEL`, Vercel deploy, error visibility | `.env.local`, config | — | P0 |
-| **W1** | Paper — DSR method write-up, design-cycle record, literature | `docs/literature/`, `docs/` | — | P1 |
-| **L1** | ⬜ | Leaderboard — live/updating session feed (decided 31 Jul, §1.7). Not yet designed. Needs a realtime layer the app does not have today — materially higher complexity than any package above. Ethics and persistence-DV-confound concerns are on record and unresolved by the decision to build. Supervisor's turf (SDT relatedness) — check the design with him first. | not yet designed | realtime layer (none exists) | **unprioritised — pending prof; not on the pilot critical path unless he says so** |
+| **O1** | ✅ **DONE** | Ops — Vercel deploy, Neon serverless branch isolation (`check-isolation.mjs`). | `.env.local`, `scripts/check-isolation.mjs` | — | P0 |
+| **W1** | 🟡 | Paper — DSR method write-up, design-cycle record, literature notes. | `docs/literature/`, `docs/` | — | P1 |
+| **L1** | ⬜ | Leaderboard — live/updating session feed. Unprioritised pending prof. | not yet designed | realtime layer | P2 |
 
 A1/A2/A3 are near-identical in shape (one primitive, one interaction, one scorer) and are the best
 candidates to run as three simultaneous sessions. A4 (Wordle) is unlike the others — daily

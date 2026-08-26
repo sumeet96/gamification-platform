@@ -169,6 +169,7 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 
 ## Agent contract
 
+- **Directory hygiene and isolation:** Run `check-isolation.mjs` before ANY migration or generation script. NEVER `cd` to the pilot directory. Many mistakes (Vercel link, path errors) come from running commands in the wrong folder. The guard catches database mistakes, but nothing catches a bad `cd`.
 - **Read the referenced documentation before significant changes.** Do not re-derive facts the repo
   already records, and do not re-run analysis marked as settled — `DECISIONS.md` exists to stop that.
 - **Preserve existing architecture unless there is a compelling, stated reason to change it.**

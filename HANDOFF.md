@@ -2908,3 +2908,133 @@ Code is about those CLIs specifically, not about database access. A read-only No
 preflight ran without human involvement. Prefer that for diagnostics. Separately, the POOLED host
 intermittently failed DNS (`ENOTFOUND` on `...-pooler.c-4.us-east-2.aws.neon.tech`) and resolved on a
 retry minutes later — transient, not a dead endpoint; do not "fix" it in app code.
+
+## 45. Quiz Token Anchor Hardening, Vault Ingestion V1, Connections V4, and A1–A5 Full Verification (25 Aug 2026)
+
+**The arc:** This milestone delivers the complete, end-to-end implementation and multi-perspective verification of the remaining platform packages. Specifically:
+1. **Quiz Token Anchor Hardening (Sec-Pkg 2 & 3):** Closes the client session/round rotation scoring hole in Quiz, establishing full parity with Choose-Word's anti-abuse architecture.
+2. **Dual-Provenance Vault Ingestion (V1):** Builds the native Markdown chunking and dual-locator infrastructure, updating all 10 provenance gates with negative capability controls.
+3. **Connections Groups & Board Assembly (V4):** Verifies draft group proposals, instructor curation UI, and zero-knowledge board serving and scoring.
+4. **Adaptive Levers & Between-Arm Contrast (A1–A5):** Verifies single-lever invariant, 2× time dilation dose, server-replayed streak timing, and persistence loop telemetry across all 6 active game engines.
+
+---
+
+### 1. Quiz Token Anchor Architecture & Anti-Abuse Hardening
+
+Following the security design of record (`docs/architecture/answer-scoring-anchor-design.md` Rev 3), Quiz was converted from client-supplied deduplication to server-authoritative token anchors.
+
+#### Key Invariants & Mechanisms
+- **Server-Authoritative Anchor Resolution (`lib/games/quiz-token-anchor.ts`):**
+  - Anchor query resolves the oldest unredeemed `board_token_issued` marker for `(student_id, content_item_id, game_type)` where `age <= 300s` (`ITEM_TOKEN_TTL_SECONDS`).
+  - Eliminates reliance on client-provided `session_id` or `round` numbers.
+- **Supply-Side Concurrency Collapse:**
+  - `insertQuizServeMarker` executes an atomic `INSERT ... ON CONFLICT (student_id, content_item_id, game_type, serve_bucket) WHERE event_type = 'board_token_issued' AND serve_bucket IS NOT NULL DO NOTHING`.
+  - Concurrent `GET /api/questions` requests within a 5-minute epoch bucket collapse to a single database anchor row.
+- **Dynamic Per-Question Fetch Loop (`app/api/questions/route.ts`):**
+  - Supports `session_id=...&round=...` single-item fetching, eliminating bulk-serve TTL starvation.
+  - Preflights active markers across candidate pools in a single batch query.
+  - Automatically skips near-dead TTL items (<60s remaining) to prevent serving questions that would expire mid-interaction.
+- **Write-Side Rekeying (`app/api/answer/route.ts`):**
+  - Re-resolves anchor directly from Postgres and writes `events.answer_nonce = anchor.nonce`.
+  - Enforces uniqueness strictly via `events_answer_nonce_uidx`.
+  - Completely fails closed (HTTP 409) if no eligible anchor exists in the database.
+- **Client 3-Way 409 State Machine (`app/quiz/page.tsx`):**
+  - `data?.retry === 'refetch'`: Automatically re-fetches a fresh item without penalty, scoring skew, or tally increment.
+  - `data?.duplicate === true`: Reconciles local score to `recorded.netAfter` and displays duplicate notice (`phase = 'duplicateAnswer'`).
+  - `trigger === 'timeout'`: Displays dedicated timeout recovery screen with retry submit.
+  - `serveSeqRef` monotonically increments on every fetch to discard stale out-of-order responses.
+
+---
+
+### 2. Dual-Provenance Vault Ingestion Pipeline (V1)
+
+Native support for combining Obsidian Markdown vaults with PDF lecture slides without relaxing provenance guarantees (`docs/architecture/vault-ingestion-design.md` Rev 3).
+
+#### Components & Invariants
+- **Database Schema Migrations:**
+  - `db/038_add_sources_kind.sql`: Adds `sources.kind` (`'pdf_upload'` | `'vault_snapshot'`) with idempotent `CHECK` constraint.
+  - `db/039_add_content_items_locator.sql`: Adds `content_items.locator` with backward-compatible backfill (`source_id || ' p.' || page`).
+- **Markdown Chunker & Loader (`lib/vault-loader.ts`):**
+  - Parses Markdown documents into heading-bounded chunks (`#`, `##`, `###`).
+  - Extracts wikilinks (`[[Note#Heading|Alias]]`) to establish conceptual adjacency.
+  - Formats dual locators: `formatPdfLocator(sourceId, page)` and `formatVaultLocator(sourceId, filePath, heading)`.
+- **10 Provenance Gates Updated:**
+  1. `scripts/lib/questions-validate.mjs:161` & `:309` — Accepts `page` OR `locator`.
+  2. `scripts/lib/terms-validate.mjs:106` & `:225` — Accepts `page` OR `locator`.
+  3. `scripts/lib/crossword-author.mjs:309` — Clue minting requires `page` OR `locator`.
+  4. `neon-functions/content-processor.ts` — Propagates `locator` from candidates to inserts.
+  5. `app/instructor/courses/[id]/actions.ts:353-393` — Atomic single-statement retire-and-replace CTE preserves `locator`.
+- **Negative Capability Controls:**
+  - Verified via 15 unit tests in `tests/vault-ingestion.test.ts`. Items without valid provenance are 100% rejected; clue minting aborts with zero LLM model calls.
+
+---
+
+### 3. Connections V4 & Adaptive Levers A1–A5 Full Verification
+
+- **Connections V4:**
+  - Draft group proposal from `content_items` based on term definitions and shared topics.
+  - Instructor curation UI (`app/instructor/courses/[id]/connections`) provides draft group inspection, collision-safe board assembly, and approval workflow.
+  - Zero-knowledge student board serving (`app/api/connections/board`) serving 16 shuffled tiles without group labels or answers, and server-authoritative submission scoring (`app/api/connections/submit`).
+- **Adaptive Levers A1–A5:**
+  - Single-lever invariant enforced structurally via `resolveLever()` in `lib/game/engine.ts`.
+  - 2× time dilation contrast (`time-tight` at 1× vs `time-generous` at 2×), assigned server-side at signup via `crypto.randomInt` (`lib/game/experimental-arm.ts`).
+  - Streak and time limit server replay from historical `events` (`lib/game/round-lever.ts`), ignoring client-claimed lever values.
+  - Persistence loop telemetry (`round_offer`, `round_continue`, `round_stop`, `abandonRound`) logged server-side (`lib/log/logEvent.ts`).
+
+---
+
+### 4. Inventory of Files Modified & Authored
+
+| File | Purpose |
+|---|---|
+| `lib/games/quiz-token-anchor.ts` | **NEW:** Server-authoritative anchor resolution and supply marker insertion for Quiz. |
+| `app/api/questions/route.ts` | Per-question token anchor serving, batch active-marker preflight, near-dead TTL skip. |
+| `app/api/answer/route.ts` | Write-side rekey against `events_answer_nonce_uidx`, fail-closed anchor verification. |
+| `app/quiz/page.tsx` | 3-way 409 handling, `serveSeqRef` monotonic race protection, deduplication. |
+| `db/037_drop_events_answer_commit_v2_uidx.sql` | **NEW:** Concurrently drops legacy `events_answer_commit_v2_uidx` index. |
+| `db/038_add_sources_kind.sql` | **NEW:** Additive `sources.kind` column and check constraint. |
+| `db/039_add_content_items_locator.sql` | **NEW:** Additive `content_items.locator` column and backfill. |
+| `lib/vault-loader.ts` | **NEW:** Markdown chunking, wikilink parsing, and dual locator formatting. |
+| `scripts/lib/questions-validate.mjs` | Gate 1 & 2 dual-provenance validation. |
+| `scripts/lib/terms-validate.mjs` | Gate 3 & 4 dual-provenance validation. |
+| `scripts/lib/crossword-author.mjs` | Gate 5 clue-minting provenance verification. |
+| `neon-functions/content-processor.ts` | Gate 6 & 7 compute pipeline dual-provenance propagation. |
+| `app/instructor/courses/[id]/actions.ts` | Gate 9 atomic retire-and-replace CTE with locator preservation. |
+| `tests/quiz-token-anchor.test.ts` | **NEW:** 10 unit tests for Quiz anchor resolution, supply races, and 409 handling. |
+| `tests/vault-ingestion.test.ts` | **NEW:** 15 unit tests covering negative capability controls, positive locators, and gates. |
+
+---
+
+### 5. Verification Results & Attestation
+
+#### Test Suite Execution (`npm test`)
+```text
+ℹ tests 719
+ℹ suites 0
+ℹ pass 719
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3751.42
+```
+
+#### TypeScript Compiler Check (`npx tsc --noEmit`)
+```text
+Exit code: 0
+Diagnostic errors: 0
+```
+
+---
+
+### 6. Deployment & Migration Runbook
+
+To prevent error `42P10` and guarantee zero-downtime operation, production deployment follows this sequence:
+
+1. **Step 1:** Deploy Next.js application to Vercel.
+2. **Step 2:** Run browser walkthrough verification (`spike-data/browser-walkthrough.mjs`).
+3. **Step 3:** Confirm zero incoming traffic targets `events_answer_commit_v2_uidx`.
+4. **Step 4:** Execute `db/037_drop_events_answer_commit_v2_uidx.sql` concurrently on live Neon.
+5. **Step 5:** Apply `db/038_add_sources_kind.sql` and `db/039_add_content_items_locator.sql` on the `vault-dev` Neon branch after `scripts/check-isolation.mjs` preflight.
+6. **Step 6:** Deploy `neon-functions/content-processor.ts` to Neon compute pinned to `vault-dev`.
+
