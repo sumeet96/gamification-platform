@@ -23,7 +23,7 @@ const SOURCE_ID_RE = /^[A-Za-z0-9_]{1,64}$/
 // nothing said so. A cap still exists so a runaway bank cannot render
 // unbounded, but it now sits well above a realistic single course (~20
 // sessions of material), rather than below the count already on disk.
-const REVIEW_LIST_LIMIT = 500
+const REVIEW_LIST_LIMIT = 5000
 
 export default async function CourseManagementPage({
   params,
@@ -176,7 +176,7 @@ export default async function CourseManagementPage({
   const sourceRows = await sql`
     select
       s.id, s.title, s.games_status as "gamesStatus",
-      s.games_built_at as "gamesBuiltAt", s.games_report as "gamesReport"
+      s.games_built_at as "gamesBuiltAt", s.games_report as "gamesReport", s.lint_warnings as "lintWarnings"
     from sources s
     where s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
     order by s.created_at desc
@@ -187,6 +187,7 @@ export default async function CourseManagementPage({
     return {
       id: s.id as string,
       title: s.title as string,
+      lintWarnings: (s.lintWarnings || []) as string[],
       gamesState,
       message: getGamesMessage(gamesState, connectionsDrafted),
       // "Rebuild games" only where a retry is meaningful: never while a build
@@ -281,6 +282,11 @@ export default async function CourseManagementPage({
                       <span className={`text-xs ${row.gamesState === 'games_failed' || row.gamesState === 'games_stalled' ? 'text-red-400' : 'text-slate-400'}`}>
                         {row.gamesState === 'not_attempted' ? 'Not built yet.' : row.message}
                       </span>
+                      {row.lintWarnings.length > 0 && (
+                        <span className="text-xs text-amber-500 mt-1">
+                          Warning: {row.lintWarnings.length} broken links ignored during vault ingestion.
+                        </span>
+                      )}
                     </div>
                   ))}
                 </div>

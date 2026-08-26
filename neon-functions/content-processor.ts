@@ -32,6 +32,8 @@ import {
 // module under scripts/lib/ may call loadEnv() at import time -- only CLI entrypoints do -- and
 // createClient itself only ever reads process.env directly, never touches fs.
 import { createClient } from '../scripts/lib/llm-client.mjs'
+import { loadVaultSnapshot, lintVaultGraph } from '../lib/vault-loader'
+import { partitionGraphIntoClusters } from '../lib/vault-cluster'
 
 // The one shape a `page` value must have to reach the DB or the validator: a positive integer
 // that fits Postgres `int4`. Gemini is prompted for a page number but nothing enforces its type,
@@ -53,7 +55,8 @@ function normalizePage(value: unknown): number | undefined {
 }
 
 // Initialize services at module scope
-const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 })
+const connectionString = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL;
+const pool = new Pool({ connectionString, max: 5 });
 const s3Client = new S3Client({
   region: process.env.AWS_REGION || 'us-east-2',
   endpoint: process.env.AWS_ENDPOINT_URL_S3,
@@ -96,9 +99,12 @@ app.post('/process', async (c) => {
   processSource(sourceId, c.req.url).catch(async (err) => {
     console.error('Background processing failed for source:', sourceId, err)
     try {
-      await pool.query(`UPDATE sources SET status = 'failed' WHERE id = $1`, [sourceId])
+      await pool.query(
+        `UPDATE sources SET status = 'failed', games_report = jsonb_build_object('error', $2::text) WHERE id = $1`, 
+        [sourceId, String((err as Error)?.stack || err)]
+      )
     } catch (dbErr) {
-      console.error('Failed to update source status:', dbErr)
+      console.error('Failed to update source status to failed', dbErr)
     }
   })
 
@@ -169,7 +175,7 @@ async function processSource(sourceId: string, requestUrl: string) {
 
   // 1. Fetch source details from DB
   const { rows } = await pool.query(
-    `SELECT subject, filename, status FROM sources WHERE id = $1`,
+    `SELECT subject, filename, status, kind FROM sources WHERE id = $1`,
     [sourceId]
   )
   if (rows.length === 0) {
@@ -180,7 +186,8 @@ async function processSource(sourceId: string, requestUrl: string) {
     throw new Error(`Source ${sourceId} is not in processing state`)
   }
 
-  const objectKey = `${source.subject}/${sourceId}.pdf`
+  const extension = source.kind === 'vault_snapshot' ? 'zip' : 'pdf'
+  const objectKey = `${source.subject}/${sourceId}.${extension}`
 
   // 2. Download from S3 to /tmp using a presigned URL to avoid stream hanging
   console.log(`Downloading ${objectKey} from S3...`)
@@ -193,83 +200,204 @@ async function processSource(sourceId: string, requestUrl: string) {
   const arrBuffer = await s3Res.arrayBuffer()
   console.log(`Downloaded ${arrBuffer.byteLength} bytes.`)
 
-  // 3. Upload to Google AI File Manager
-  console.log(`Uploading to Google AI File Manager...`)
-  const tmpFilePath = join(tmpdir(), `${sourceId}-${randomBytes(4).toString('hex')}.pdf`)
-  await writeFile(tmpFilePath, Buffer.from(arrBuffer))
-  
-  const uploadResult = await fileManager.uploadFile(tmpFilePath, {
-    mimeType: 'application/pdf',
-    displayName: source.filename,
-  })
-  
-  const fileUri = uploadResult.file.uri
-  console.log(`Uploaded to Gemini as ${fileUri}`)
-
-  let fileState = await fileManager.getFile(uploadResult.file.name)
-  while (fileState.state === 'PROCESSING') {
-    await new Promise(r => setTimeout(r, 3000))
-    fileState = await fileManager.getFile(uploadResult.file.name)
-  }
-
-  if (fileState.state === 'FAILED') {
-    throw new Error('Gemini failed to process the PDF')
-  }
-
-  // 4. Generate MCQs
-  // Model id is pinned here rather than read from env because this function is
-  // deployed separately from the app and does not share its environment.
-  // VERIFY THIS ID IN GOOGLE AI STUDIO before relying on a batch: product names
-  // and API ids differ, a wrong id fails at request time, and upload-actions.ts
-  // deliberately swallows the trigger error -- so a bad id looks like an upload
-  // that succeeded and then sat in 'processing' forever.
-  const model = genAI.getGenerativeModel({ model: 'gemini-3.7-flash' })
-  
-  const mcqPrompt = `
-    Analyze this presentation and generate 5 multiple choice questions.
-    Each question must stand alone: the student answering it will not have the deck in front of
-    them, so never refer to the slide, deck, document, presentation, chart, or figure it came from.
-    For each question, also report:
-    - "page": the single page/slide number the question is drawn from.
-    - "source_excerpt": the words on that page, transcribed verbatim, including words inside images.
-    These two fields are stored as metadata only, for grounding later pipeline stages -- they are
-    never shown to the student, so they must NOT change how you write the question text.
-    Output as JSON array matching this schema:
-    [
-      {
-        "topic": "The general topic",
-        "difficulty": 3,
-        "prompt": "The question text",
-        "options": ["Option A", "Option B", "Option C", "Option D"],
-        "answer": 0,
-        "why_this_difficulty": "Why this is a 3",
-        "page": 4,
-        "source_excerpt": "The words on that page, transcribed verbatim"
-      }
-    ]
-  `
-
-  console.log(`Calling Gemini for MCQs...`)
-  const mcqResponse = await model.generateContent({
-    contents: [{
-      role: 'user',
-      parts: [
-        { fileData: { fileUri, mimeType: 'application/pdf' } },
-        { text: mcqPrompt }
-      ]
-    }],
-    generationConfig: { responseMimeType: 'application/json' }
-  })
-
   let questions: any[] = []
-  try {
-    questions = JSON.parse(mcqResponse.response.text())
-  } catch(e) {
-    console.error('Failed to parse Gemini MCQ JSON')
-  }
+  let terms: any[] = []
+  let vaultGraph: any = null
 
-  // 5. Generate Concepts Glossary (Stage 1)
-  const glossaryPrompt = `You are building a CONCEPT GLOSSARY from a university lecture slide deck.
+  const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-3.7-flash' })
+
+  if (source.kind === 'vault_snapshot') {
+    console.log(`Extracting Vault Snapshot...`)
+    vaultGraph = await loadVaultSnapshot(arrBuffer, sourceId)
+    const lintWarnings = lintVaultGraph(vaultGraph)
+    if (lintWarnings.length > 0) {
+      console.warn(`Found ${lintWarnings.length} broken links in the vault!`)
+      await pool.query(`UPDATE sources SET lint_warnings = $1 WHERE id = $2`, [JSON.stringify(lintWarnings), sourceId])
+    }
+    const clusters = partitionGraphIntoClusters(vaultGraph)
+    
+    for (const cluster of clusters) {
+      console.log(`Processing vault cluster: ${cluster.hubLocator} (size: ${cluster.chunks.length})`)
+      
+      // Combine all chunks in the cluster into one large text for the LLM
+      const clusterContent = cluster.chunks.map((c: any) => `--- [Locator: ${c.locator}] ---\n${c.content}\n`).join('\n')
+      
+      const mcqPrompt = `
+Analyze the following cluster of interconnected concepts from a knowledge graph.
+Generate up to 3 cognitively demanding, scenario-based multiple-choice questions. 
+Do NOT ask for literal definitions. Instead, take two or more concepts from this cluster and describe a practical business situation where a student must apply the teachings of one concept under the constraints of another.
+Each question must stand alone. NEVER ask about chapter titles, section headings, or document structure.
+
+For each question, also report:
+- "locator": the locator string of the primary source chunk used (must be exactly one of the locators provided in the text headers).
+- "source_excerpt": the words transcribed verbatim that inspired the scenario.
+Output as JSON array matching this schema:
+[
+  {
+    "topic": "The general topic",
+    "difficulty": 3,
+    "prompt": "The question text",
+    "options": ["Option A", "Option B", "Option C", "Option D"],
+    "answer": 0,
+    "why_this_difficulty": "Why this is a 3",
+    "locator": "...",
+    "source_excerpt": "..."
+  }
+]
+
+Source Material:
+${clusterContent}
+`
+      try {
+        const mcqRes = await model.generateContent({
+          contents: [{ role: 'user', parts: [{ text: mcqPrompt }] }],
+          generationConfig: { responseMimeType: 'application/json' }
+        })
+        const parsed = JSON.parse(mcqRes.response.text())
+        if (Array.isArray(parsed)) questions.push(...parsed)
+      } catch (e) {
+        console.error('Failed to parse MCQ for cluster:', cluster.hubLocator)
+      }
+      
+      const glossaryPrompt = `You are building a CONCEPT GLOSSARY from a cluster of interconnected notes in a knowledge graph.
+Extract a unified, deduplicated list of core concepts. Because you are seeing multiple related notes at once, synthesize a single canonical definition for each concept, even if it appears in multiple notes.
+A concept is something with a definition that stands on its own — independent of any particular number, company, country, or year — that a student could be asked about in a context this material never showed.
+
+Explicitly EXCLUDE: chart titles, exhibit captions, data points, company names, country names, and section headings.
+For each concept, also report:
+- "locator": the locator string of the primary chunk it came from (must be exactly one of the locators provided in the text headers).
+- "source_excerpt": the words transcribed verbatim.
+Output JSON array matching this schema:
+[
+  { "term": "The concept name", "gloss": "The definition", "locator": "...", "source_excerpt": "..." }
+]
+
+Source Material:
+${clusterContent}
+`
+      let concepts = []
+      try {
+        const glosRes = await model.generateContent({
+          contents: [{ role: 'user', parts: [{ text: glossaryPrompt }] }],
+          generationConfig: { responseMimeType: 'application/json' }
+        })
+        concepts = JSON.parse(glosRes.response.text())
+      } catch (e) {
+        console.error('Failed to parse glossary for cluster:', cluster.hubLocator)
+      }
+
+      if (Array.isArray(concepts) && concepts.length > 0) {
+        const conceptList = concepts.map((c, i) => `${i + 1}. "${c.term}" — ${c.gloss} (Locator: ${c.locator})`).join('\n')
+        const itemPrompt = `You previously helped build a concept glossary for this material. Now write a full study item for EACH of the following concept(s):
+
+${conceptList}
+
+- "term": copy verbatim from the list above.
+- "clue": a definition or description of the term. It must NOT contain the term itself, or any obvious variant of it.
+- "example_sentence": a sentence from or faithful to the source material that CONTAINS the term verbatim.
+- "variants": other acceptable answers for the term — abbreviations, plurals, common alternate spellings. Empty array if none.
+- "distractors": exactly 3 wrong-answer options. Each must be plausible but WRONG — a near miss, never a synonym of the term. Where the term has a natural head noun, SHARE it across the distractor set rather than avoiding it. Never reuse the term itself as a distractor.
+- "cognitive_level": "recall", "apply", "discriminate", "deduce", or "transfer".
+- "locator": copy verbatim from the (Locator: ...) listed above for each concept.
+- "source_excerpt": the words transcribed verbatim.
+
+Output as JSON array matching this schema:
+[
+  {
+    "term": "string",
+    "clue": "string",
+    "example_sentence": "string",
+    "variants": ["string"],
+    "distractors": ["string", "string", "string"],
+    "cognitive_level": "string",
+    "locator": "string",
+    "source_excerpt": "string"
+  }
+]
+
+Source Material:
+${clusterContent}
+`
+        try {
+          const itemsRes = await model.generateContent({
+            contents: [{ role: 'user', parts: [{ text: itemPrompt }] }],
+            generationConfig: { responseMimeType: 'application/json' }
+          })
+          const parsedTerms = JSON.parse(itemsRes.response.text())
+          if (Array.isArray(parsedTerms)) terms.push(...parsedTerms)
+        } catch (e) {
+          console.error('Failed to parse Terms for cluster:', cluster.hubLocator)
+        }
+      }
+    }
+  } else {
+    // 3. Upload to Google AI File Manager
+    console.log(`Uploading to Google AI File Manager...`)
+    const tmpFilePath = join(tmpdir(), `${sourceId}-${randomBytes(4).toString('hex')}.pdf`)
+    await writeFile(tmpFilePath, Buffer.from(arrBuffer))
+    
+    const uploadResult = await fileManager.uploadFile(tmpFilePath, {
+      mimeType: 'application/pdf',
+      displayName: source.filename,
+    })
+    
+    const fileUri = uploadResult.file.uri
+    console.log(`Uploaded to Gemini as ${fileUri}`)
+
+    let fileState = await fileManager.getFile(uploadResult.file.name)
+    while (fileState.state === 'PROCESSING') {
+      await new Promise(r => setTimeout(r, 3000))
+      fileState = await fileManager.getFile(uploadResult.file.name)
+    }
+
+    if (fileState.state === 'FAILED') {
+      throw new Error('Gemini failed to process the PDF')
+    }
+
+    const mcqPrompt = `
+      Analyze this presentation and generate 5 multiple choice questions.
+      Each question must stand alone: the student answering it will not have the deck in front of
+      them, so never refer to the slide, deck, document, presentation, chart, or figure it came from.
+      For each question, also report:
+      - "page": the single page/slide number the question is drawn from.
+      - "source_excerpt": the words on that page, transcribed verbatim, including words inside images.
+      These two fields are stored as metadata only, for grounding later pipeline stages -- they are
+      never shown to the student, so they must NOT change how you write the question text.
+      Output as JSON array matching this schema:
+      [
+        {
+          "topic": "The general topic",
+          "difficulty": 3,
+          "prompt": "The question text",
+          "options": ["Option A", "Option B", "Option C", "Option D"],
+          "answer": 0,
+          "why_this_difficulty": "Why this is a 3",
+          "page": 4,
+          "source_excerpt": "The words on that page, transcribed verbatim"
+        }
+      ]
+    `
+
+    console.log(`Calling Gemini for MCQs...`)
+    const mcqResponse = await model.generateContent({
+      contents: [{
+        role: 'user',
+        parts: [
+          { fileData: { fileUri, mimeType: 'application/pdf' } },
+          { text: mcqPrompt }
+        ]
+      }],
+      generationConfig: { responseMimeType: 'application/json' }
+    })
+
+    try {
+      questions = JSON.parse(mcqResponse.response.text())
+    } catch(e) {
+      console.error('Failed to parse Gemini MCQ JSON')
+    }
+
+    // 5. Generate Concepts Glossary (Stage 1)
+    const glossaryPrompt = `You are building a CONCEPT GLOSSARY from a university lecture slide deck.
 A concept is something with a definition that stands on its own — independent of any particular number, company, country, or year — that a student could be asked about in a context this deck never showed. A good disqualifying test: if stating the definition requires naming a specific company, country, or year, it is a DATA POINT, not a concept.
 
 Explicitly EXCLUDE: chart titles, exhibit captions, data points, company names, country names, and section headings.
@@ -284,31 +412,30 @@ Output as JSON array matching this schema:
   { "term": "string", "gloss": "string" }
 ]
 `
-  
-  console.log(`Calling Gemini for Glossary...`)
-  const glossaryResponse = await model.generateContent({
-    contents: [{
-      role: 'user',
-      parts: [
-        { fileData: { fileUri, mimeType: 'application/pdf' } },
-        { text: glossaryPrompt }
-      ]
-    }],
-    generationConfig: { responseMimeType: 'application/json' }
-  })
+    
+    console.log(`Calling Gemini for Glossary...`)
+    const glossaryResponse = await model.generateContent({
+      contents: [{
+        role: 'user',
+        parts: [
+          { fileData: { fileUri, mimeType: 'application/pdf' } },
+          { text: glossaryPrompt }
+        ]
+      }],
+      generationConfig: { responseMimeType: 'application/json' }
+    })
 
-  let concepts: any[] = []
-  try {
-    concepts = JSON.parse(glossaryResponse.response.text())
-  } catch(e) {
-    console.error('Failed to parse Gemini Glossary JSON')
-  }
+    let concepts: any[] = []
+    try {
+      concepts = JSON.parse(glossaryResponse.response.text())
+    } catch(e) {
+      console.error('Failed to parse Gemini Glossary JSON')
+    }
 
-  // 6. Generate Term Items (Stage 2)
-  let terms: any[] = []
-  if (concepts.length > 0) {
-    const conceptList = concepts.map((c, i) => `${i + 1}. "${c.term}" — ${c.gloss}`).join('\n')
-    const itemPrompt = `You previously helped build a concept glossary for this deck. Now write a full study item for EACH of the following concept(s):
+    // 6. Generate Term Items (Stage 2)
+    if (concepts.length > 0) {
+      const conceptList = concepts.map((c, i) => `${i + 1}. "${c.term}" — ${c.gloss}`).join('\n')
+      const itemPrompt = `You previously helped build a concept glossary for this deck. Now write a full study item for EACH of the following concept(s):
 
 ${conceptList}
 
@@ -344,22 +471,23 @@ Output as JSON array matching this schema:
   }
 ]
 `
-    console.log(`Calling Gemini for Term Items...`)
-    const itemsResponse = await model.generateContent({
-      contents: [{
-        role: 'user',
-        parts: [
-          { fileData: { fileUri, mimeType: 'application/pdf' } },
-          { text: itemPrompt }
-        ]
-      }],
-      generationConfig: { responseMimeType: 'application/json' }
-    })
+      console.log(`Calling Gemini for Term Items...`)
+      const itemsResponse = await model.generateContent({
+        contents: [{
+          role: 'user',
+          parts: [
+            { fileData: { fileUri, mimeType: 'application/pdf' } },
+            { text: itemPrompt }
+          ]
+        }],
+        generationConfig: { responseMimeType: 'application/json' }
+      })
 
-    try {
-      terms = JSON.parse(itemsResponse.response.text())
-    } catch(e) {
-      console.error('Failed to parse Gemini Terms JSON')
+      try {
+        terms = JSON.parse(itemsResponse.response.text())
+      } catch(e) {
+        console.error('Failed to parse Gemini Terms JSON')
+      }
     }
   }
 
@@ -416,26 +544,66 @@ Output as JSON array matching this schema:
     for (const q of validQuestions) {
       const contentId = 'itm_' + randomBytes(8).toString('hex')
       const page = normalizePage(q.page) ?? null
+      const locator = typeof q.locator === 'string' && q.locator.trim() ? q.locator : null
       const sourceExcerpt = typeof q.source_excerpt === 'string' && q.source_excerpt.trim() ? q.source_excerpt : null
       await client.query(
-        `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, source_excerpt, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())`,
-        [contentId, sourceId, source.subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(), page, sourceExcerpt]
+        `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, locator, source_excerpt, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
+        [contentId, sourceId, source.subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(), page, locator, sourceExcerpt]
       )
     }
 
     for (const t of terms) {
       const contentId = 'itm_' + randomBytes(8).toString('hex')
       const page = normalizePage(t.page) ?? null
+      const locator = typeof t.locator === 'string' && t.locator.trim() ? t.locator : null
       const sourceExcerpt = typeof t.source_excerpt === 'string' && t.source_excerpt.trim() ? t.source_excerpt : null
       await client.query(
-        `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, source_excerpt, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())`,
-        [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, sourceExcerpt]
+        `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
+        [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, locator, sourceExcerpt]
       )
     }
 
     // 8. Update source status
+    
+    // 8.5 Build Course Index (Wiki Index) if vault
+    if (source.kind === 'vault_snapshot' && vaultGraph) {
+      console.log('Building auto-updating Course Index...')
+      
+      let indexMd = '# Course Index\n\n'
+      
+      // Fetch the terms we just inserted
+      const res = await client.query('SELECT locator, term, id FROM content_items WHERE source_id = $1 AND kind = \'term_definition\'', [sourceId])
+      const extractedTerms = res.rows
+      
+      // Organize by Hubs (files/nodes that have incoming links)
+      // Sort hubs by inDegree
+      const hubs = Array.from(vaultGraph.inDegrees.entries()).sort((a: any, b: any) => b[1] - a[1]) as [string, number][]
+      
+      for (const [hubLocator, inDegree] of hubs) {
+        // Find chunks mapped to this hub
+        let hubTitle = hubLocator
+        const chunk = vaultGraph.chunks.get(hubLocator)
+        if (chunk) hubTitle = chunk.title
+        
+        indexMd += `## Hub: ${hubTitle} (${inDegree} incoming links)\n`
+        
+        // Find any concepts that were generated from this hub
+        const hubTerms = extractedTerms.filter((t: any) => t.locator === hubLocator || (t.locator && t.locator.startsWith(hubLocator + '#')))
+        if (hubTerms.length > 0) {
+          for (const t of hubTerms) {
+            indexMd += `- Concept: ${t.term} (ID: ${t.id})\n`
+          }
+        } else {
+          indexMd += `- No specific concepts extracted yet.\n`
+        }
+        indexMd += '\n'
+      }
+      
+      await client.query(`UPDATE sources SET knowledge_index = $1 WHERE id = $2`, [indexMd, sourceId])
+    }
+    
     await client.query(
       `UPDATE sources SET status = 'ready' WHERE id = $1`,
       [sourceId]
@@ -518,6 +686,7 @@ Output as JSON array matching this schema:
     }
   }
 }
+export { processSource }
 
 // ============================================================================================
 // POST /boards implementation -- increment 5 ("Orchestration" / "Crossword" / "Connections" in
@@ -719,11 +888,11 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
   // db/030's header) and would otherwise let this query pull another course's approved items into a
   // board this run then stamps with THIS course's id.
   const { rows } = await pool.query(
-    `select ci.id, ci.term, ci.clue, ci.page, ci.subject, ci.source_id
+    `select ci.id, ci.term, ci.clue, ci.page, ci.locator, ci.subject, ci.source_id
        from content_items ci
        join sources s on s.id = ci.source_id
       where ci.kind = 'term_definition' and ci.retired_at is null
-        and ci.reviewed_at is not null and ci.page is not null
+        and ci.reviewed_at is not null and (ci.page is not null or ci.locator is not null)
         and (s.course_id = $1 or (s.course_id is null and ci.subject = $2))
       order by ci.id`,
     [courseId, subject]
@@ -739,7 +908,7 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
       ok: false,
       report: {
         status: 'pending-pool',
-        reason: `no approved, page-bearing term_definition rows for subject "${subject}" yet -- approve some terms, and check they carry a page (scripts/backfill-provenance.mjs)`,
+        reason: `no approved, provenance-bearing term_definition rows for subject "${subject}" yet -- approve some terms, and check they carry a page or locator (scripts/backfill-provenance.mjs)`,
       },
     }
   }
@@ -1199,18 +1368,20 @@ function classifyRejectionProblem(p: string): string {
 async function buildConnectionsStage(sourceId: string, leaseId: string | null, opts: { dryRun?: boolean } = {}): Promise<StageReport> {
   const dryRun = opts.dryRun ?? false
 
-  const { rows: sourceRows } = await pool.query(`select subject, course_id from sources where id = $1`, [sourceId])
+  const { rows: sourceRows } = await pool.query(`select subject, course_id, kind, filename from sources where id = $1`, [sourceId])
   if (sourceRows.length === 0) {
     return { ok: false, report: { status: 'failed', reason: `source ${sourceId} not found` } }
   }
   const subject: string = sourceRows[0].subject
   const courseId: string | null = sourceRows[0].course_id
+  const kind: string = sourceRows[0].kind
+  const filename: string = sourceRows[0].filename
 
   // Course-scoped, not source-scoped -- mirrors scripts/propose-connections-groups.mjs:78-101
   // exactly, including the null-course_id fallback to `subject` for CLI-authored rows (db/027).
   const { rows: candidateRows } = courseId != null
     ? await pool.query(
-        `select ci.id, ci.term, ci.clue
+        `select ci.id, ci.term, ci.clue, ci.locator
            from content_items ci
            join sources s on s.id = ci.source_id
           where ci.kind = 'term_definition'
@@ -1223,7 +1394,7 @@ async function buildConnectionsStage(sourceId: string, leaseId: string | null, o
         [courseId, subject]
       )
     : await pool.query(
-        `select id, term, clue
+        `select id, term, clue, locator
            from content_items
           where kind = 'term_definition'
             and retired_at is null
@@ -1265,10 +1436,61 @@ async function buildConnectionsStage(sourceId: string, leaseId: string | null, o
     }
   }
 
-  const client = createClient('gemini', { model: process.env.GEMINI_MODEL })
-  const prompt = buildProposalPrompt({ subject, terms })
-  const { data } = await client.generateJSON({ ref: null, prompt, schema: PROPOSAL_SCHEMA })
-  const proposedGroups: any[] = data.groups ?? []
+  let proposedGroups: any[] = []
+
+  if (kind === 'vault_snapshot') {
+    // Graph-Based Deterministic Connections
+    console.log('Using graph-based deterministic connections generation...')
+    try {
+      const s3Res = await fetch(process.env.S3_ENDPOINT + '/' + process.env.S3_BUCKET + '/' + filename)
+      if (s3Res.ok) {
+        const arrBuffer = await s3Res.arrayBuffer()
+        const vaultGraph = await loadVaultSnapshot(arrBuffer, sourceId)
+        // Find hubs with inDegree >= 4
+        for (const [hubLocator, inDegree] of vaultGraph.inDegrees.entries()) {
+          if (inDegree < 4) continue
+          
+          // Find all locators that link to this hub
+          const linkedLocators = new Set<string>()
+          for (const [loc, edges] of vaultGraph.adjacency.entries()) {
+            if (edges.includes(hubLocator)) linkedLocators.add(loc)
+          }
+
+          // Find candidate terms matching these locators
+          const memberIndices = []
+          for (const [index, r] of usableRows.entries()) {
+            if (r.locator && linkedLocators.has(r.locator)) {
+              memberIndices.push(index)
+            }
+          }
+
+          // If we found at least 4 valid items that link to this hub, we have a group!
+          if (memberIndices.length >= 4) {
+            // Trim to exactly 4 members
+            const groupMembers = memberIndices.slice(0, 4)
+            // The label is the hub's note title (extracted from the locator: e.g. "sourceId Note Title > Heading" -> "Note Title")
+            const hubChunk = vaultGraph.chunks.get(hubLocator)
+            const label = hubChunk ? hubChunk.title : hubLocator.split(' ').slice(1).join(' ').split('>')[0].trim()
+            
+            proposedGroups.push({
+              label,
+              member_indices: groupMembers
+            })
+          }
+        }
+      } else {
+        console.error('Failed to fetch vault snapshot from S3 for Connections drafting.')
+      }
+    } catch (err) {
+      console.error('Error during graph-based connections drafting:', err)
+    }
+  } else {
+    // Legacy LLM-Based Connections for PDF/Docx
+    const client = createClient('gemini', { model: process.env.GEMINI_MODEL })
+    const prompt = buildProposalPrompt({ subject, terms })
+    const { data } = await client.generateJSON({ ref: null, prompt, schema: PROPOSAL_SCHEMA })
+    proposedGroups = data.groups ?? []
+  }
 
   const surviving: { groupId: string; label: string; sortedContentItemIds: string[] }[] = []
   const rejectedByReason: Record<string, number> = {}
