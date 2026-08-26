@@ -207,6 +207,7 @@ async function processSource(sourceId: string, requestUrl: string) {
   const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-3.7-flash' })
 
   if (source.kind === 'vault_snapshot') {
+    await pool.query(`UPDATE sources SET processing_message = 'Unpacking vault and building graph...', processing_updated_at = NOW() WHERE id = $1`, [sourceId])
     console.log(`Extracting Vault Snapshot...`)
     vaultGraph = await loadVaultSnapshot(arrBuffer, sourceId)
     const lintWarnings = lintVaultGraph(vaultGraph)
@@ -216,7 +217,12 @@ async function processSource(sourceId: string, requestUrl: string) {
     }
     const clusters = partitionGraphIntoClusters(vaultGraph)
     
+    await pool.query(`UPDATE sources SET processing_message = 'Found ' || $1 || ' clusters. Starting generation...', processing_updated_at = NOW() WHERE id = $2`, [clusters.length.toString(), sourceId])
+
+    let clusterIndex = 0;
     for (const cluster of clusters) {
+      clusterIndex++;
+      await pool.query(`UPDATE sources SET processing_message = 'Generating questions (Cluster ' || $1 || ' of ' || $2 || ')...', processing_updated_at = NOW() WHERE id = $3`, [clusterIndex.toString(), clusters.length.toString(), sourceId])
       console.log(`Processing vault cluster: ${cluster.hubLocator} (size: ${cluster.chunks.length})`)
       
       // Combine all chunks in the cluster into one large text for the LLM

@@ -40,7 +40,9 @@ export async function getSourceStatuses(courseId: number, sourceIds: string[]) {
         coalesce(c.count, 0)::int as "itemCount",
         s.games_status as "gamesStatus",
         s.games_built_at as "gamesBuiltAt",
-        s.games_report as "gamesReport"
+        s.games_report as "gamesReport",
+        s.processing_message as "processingMessage",
+        s.processing_updated_at as "processingUpdatedAt"
       from sources s
       left join item_counts c on c.source_id = s.id
       where s.id = any(${sourceIds}::text[])
@@ -56,7 +58,9 @@ export async function getSourceStatuses(courseId: number, sourceIds: string[]) {
         itemCount: r.itemCount,
         gamesStatus: r.gamesStatus,
         gamesBuiltAt: r.gamesBuiltAt ? r.gamesBuiltAt.toISOString() : null,
-        gamesReport: r.gamesReport
+        gamesReport: r.gamesReport,
+        processingMessage: r.processingMessage,
+        processingUpdatedAt: r.processingUpdatedAt ? r.processingUpdatedAt.toISOString() : null
       }))
     }
   } catch (err: any) {

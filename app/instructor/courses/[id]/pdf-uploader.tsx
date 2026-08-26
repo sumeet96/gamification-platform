@@ -21,6 +21,8 @@ type TrackedJob = {
   sourceId: string | null
   state: JobState
   itemCount: number
+  processingMessage?: string | null
+  processingUpdatedAt?: string | null
   // 'not_attempted' until the first status poll returns a games_status --
   // that read is correct for a job that hasn't even started uploading yet
   // (there is no source row to have a games_status), and deriveGamesState
@@ -68,10 +70,10 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
           const updated = res.sources!.find(s => s.sourceId === job.sourceId)
           if (!updated) return job
 
-          const newState = deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now())
+          const newState = deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now(), updated.processingUpdatedAt)
           const newGamesState = deriveGamesState(updated.gamesStatus as any, updated.gamesBuiltAt, Date.now())
           const drafted = updated.gamesReport?.connections?.drafted ?? 0
-          return { ...job, state: newState, itemCount: updated.itemCount || 0, gamesState: newGamesState, connectionsDrafted: drafted }
+          return { ...job, state: newState, itemCount: updated.itemCount || 0, gamesState: newGamesState, connectionsDrafted: drafted, processingMessage: updated.processingMessage, processingUpdatedAt: updated.processingUpdatedAt }
         }))
       } else if (mounted) {
         // A failed request must reschedule explicitly. Rescheduling only
@@ -362,7 +364,7 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
                 {job.state === 'failed' && <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />}
                 {job.state === 'ready' && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
                 <span className={job.state === 'failed' || job.state === 'queued_stale' ? 'text-red-400' : 'text-slate-400'}>
-                  {getJobMessage(job.state, job.itemCount)}
+                  {getJobMessage(job.state, job.itemCount, job.processingMessage)}
                 </span>
               </div>
               {/* Second pipeline stage (board building) -- a separate line, not folded into the
