@@ -359,14 +359,30 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
                   </button>
                 )}
               </div>
-              <div className="flex items-center gap-2.5 text-sm">
-                {!isJobTerminal(job.state) && <Loader2 className="w-4 h-4 animate-spin text-emerald-400 shrink-0" />}
-                {job.state === 'failed' && <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />}
-                {job.state === 'ready' && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
-                <span className={job.state === 'failed' || job.state === 'queued_stale' ? 'text-red-400' : 'text-slate-400'}>
-                  {getJobMessage(job.state, job.itemCount, job.processingMessage)}
-                </span>
-              </div>
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center gap-2.5 text-sm">
+                    {!isJobTerminal(job.state) && <Loader2 className="w-4 h-4 animate-spin text-emerald-400 shrink-0" />}
+                    {job.state === 'failed' && <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />}
+                    {job.state === 'ready' && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
+                    <span className={job.state === 'failed' || job.state === 'queued_stale' ? 'text-red-400' : 'text-slate-400'}>
+                      {getJobMessage(job.state, job.itemCount, job.processingMessage)}
+                    </span>
+                  </div>
+                  {job.state === 'processing' && job.processingMessage?.includes('Google Batch API') && (
+                    <details className="text-xs text-slate-500 mt-1 cursor-pointer">
+                      <summary className="hover:text-slate-400 font-semibold mb-2">Need it now? (Turbo Override)</summary>
+                      <form className="flex items-center gap-2" action={async (formData) => {
+                        const pwd = formData.get('password') as string;
+                        const { forceTurboMode } = await import('./turbo-actions');
+                        const res = await forceTurboMode(courseId, job.sourceId!, pwd);
+                        if (!res.success) alert(res.error);
+                      }}>
+                        <input type="password" name="password" placeholder="Password" className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-200 outline-none w-32" />
+                        <button type="submit" className="bg-emerald-600 hover:bg-emerald-500 text-white rounded px-2 py-1 transition-colors">Force Turbo</button>
+                      </form>
+                    </details>
+                  )}
+                </div>
               {/* Second pipeline stage (board building) -- a separate line, not folded into the
                   message above, because the two stages can disagree: content can be 'ready' while
                   games is still 'building', or games can be 'games_failed' while content questions

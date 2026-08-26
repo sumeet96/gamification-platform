@@ -34,6 +34,7 @@ import {
 import { createClient } from '../scripts/lib/llm-client.mjs'
 import { loadVaultSnapshot, lintVaultGraph } from '../lib/vault-loader'
 import { partitionGraphIntoClusters } from '../lib/vault-cluster'
+import { GoogleGenAI } from '@google/genai'
 
 // The one shape a `page` value must have to reach the DB or the validator: a positive integer
 // that fits Postgres `int4`. Gemini is prompted for a page number but nothing enforces its type,
@@ -175,7 +176,7 @@ async function processSource(sourceId: string, requestUrl: string) {
 
   // 1. Fetch source details from DB
   const { rows } = await pool.query(
-    `SELECT subject, filename, status, kind FROM sources WHERE id = $1`,
+    `SELECT subject, filename, status, kind, is_turbo FROM sources WHERE id = $1`,
     [sourceId]
   )
   if (rows.length === 0) {
@@ -217,13 +218,20 @@ async function processSource(sourceId: string, requestUrl: string) {
     }
     const clusters = partitionGraphIntoClusters(vaultGraph)
     
-    await pool.query(`UPDATE sources SET processing_message = 'Found ' || $1 || ' clusters. Starting generation...', processing_updated_at = NOW() WHERE id = $2`, [clusters.length.toString(), sourceId])
+    if (source.is_turbo) {
+      await pool.query(`UPDATE sources SET processing_message = 'Found ' || $1 || ' clusters. Starting TURBO generation...', processing_updated_at = NOW() WHERE id = $2`, [clusters.length.toString(), sourceId])
 
-    let clusterIndex = 0;
-    for (const cluster of clusters) {
-      clusterIndex++;
-      await pool.query(`UPDATE sources SET processing_message = 'Generating questions (Cluster ' || $1 || ' of ' || $2 || ')...', processing_updated_at = NOW() WHERE id = $3`, [clusterIndex.toString(), clusters.length.toString(), sourceId])
-      console.log(`Processing vault cluster: ${cluster.hubLocator} (size: ${cluster.chunks.length})`)
+      let clusterIndex = 0;
+      for (const cluster of clusters) {
+        clusterIndex++;
+        
+        // RATE LIMIT SLEEP: Wait 3 seconds between clusters to respect Tier 1 RPM limits
+        if (clusterIndex > 1) {
+          await new Promise(resolve => setTimeout(resolve, 3000));
+        }
+
+        await pool.query(`UPDATE sources SET processing_message = 'Generating questions (Cluster ' || $1 || ' of ' || $2 || ')...', processing_updated_at = NOW() WHERE id = $3`, [clusterIndex.toString(), clusters.length.toString(), sourceId])
+        console.log(`Processing vault cluster: ${cluster.hubLocator} (size: ${cluster.chunks.length})`)
       
       // Combine all chunks in the cluster into one large text for the LLM
       const clusterContent = cluster.chunks.map((c: any) => `--- [Locator: ${c.locator}] ---\n${c.content}\n`).join('\n')
@@ -335,6 +343,44 @@ ${clusterContent}
           console.error('Failed to parse Terms for cluster:', cluster.hubLocator)
         }
       }
+    } else {
+      // Track A (Batch Setup)
+      await pool.query(`UPDATE sources SET processing_message = 'Packaging ' || $1 || ' clusters for Google Batch API...', processing_updated_at = NOW() WHERE id = $2`, [clusters.length.toString(), sourceId])
+      
+      const inlineRequests = [];
+      let clusterIndex = 0;
+      for (const cluster of clusters) {
+        clusterIndex++;
+        const clusterContent = cluster.chunks.map((c: any) => `--- [Locator: ${c.locator}] ---\n${c.content}\n`).join('\n')
+        
+        const mcqPrompt = `Analyze the following cluster of interconnected concepts from a knowledge graph. Generate up to 3 cognitively demanding, scenario-based multiple-choice questions. Output as JSON array matching this schema: [{"topic": "...", "difficulty": 3, "prompt": "...", "options": ["...", "...", "...", "..."], "answer": 0, "why_this_difficulty": "...", "locator": "...", "source_excerpt": "..."}]\nSource Material:\n${clusterContent}`
+        
+        inlineRequests.push({
+          model: process.env.GEMINI_MODEL || 'gemini-3.7-flash',
+          contents: [{ role: 'user', parts: [{ text: mcqPrompt }] }],
+          metadata: { clusterIndex: clusterIndex.toString(), type: 'mcq' }
+        })
+        
+        const glossaryPrompt = `You are building a CONCEPT GLOSSARY from a cluster of knowledge graph chunks. Output as JSON array matching this schema: [{"term": "...", "gloss": "...", "locator": "...", "source_excerpt": "..."}]\nSource Material:\n${clusterContent}`
+
+        inlineRequests.push({
+          model: process.env.GEMINI_MODEL || 'gemini-3.7-flash',
+          contents: [{ role: 'user', parts: [{ text: glossaryPrompt }] }],
+          metadata: { clusterIndex: clusterIndex.toString(), type: 'glossary', clusterContent }
+        })
+      }
+
+      const genai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+      const batchJob = await genai.batches.create({
+        model: process.env.GEMINI_MODEL || 'gemini-3.7-flash',
+        src: inlineRequests,
+        config: { displayName: `Vault_${sourceId}` }
+      })
+
+      // Update DB and exit early
+      await pool.query(`UPDATE sources SET batch_job_id = $1, processing_message = 'Waiting on Google Batch API... (up to 24h)', processing_updated_at = NOW() WHERE id = $2`, [batchJob.name, sourceId])
+      console.log(`Dispatched to Batch API: ${batchJob.name}`)
+      return; // Exit processSource, the poller will pick up the batch_job_id later
     }
   } else {
     // 3. Upload to Google AI File Manager
