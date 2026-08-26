@@ -110,11 +110,12 @@ const GLOSSARY_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['term', 'gloss', 'page'],
+        required: ['term', 'gloss', 'page', 'locator'],
         properties: {
           term: { type: 'string' },
           gloss: { type: 'string' },
-          page: { type: 'integer' },
+          page: { type: ['integer', 'null'] },
+          locator: { type: ['string', 'null'] },
         },
       },
     },
@@ -142,14 +143,15 @@ const SCHEMA = {
         // unrepresentable rather than discouraged: there is nowhere to record which option is
         // correct, so there is nothing to elaborate toward. A separate call (ANSWER_SCHEMA) then
         // reads the four options cold and says which one is right.
-        required: ['topic', 'cognitive_level', 'difficulty', 'prompt', 'options', 'page', 'source_excerpt', 'source_layout'],
+        required: ['topic', 'cognitive_level', 'difficulty', 'prompt', 'options', 'page', 'locator', 'source_excerpt', 'source_layout'],
         properties: {
           topic: { type: 'string' },
           cognitive_level: { type: 'string', enum: ['recall', 'apply', 'discriminate', 'deduce', 'transfer'] },
           difficulty: { type: 'integer' },
           prompt: { type: 'string' },
           options: { type: 'array', items: { type: 'string' } },
-          page: { type: 'integer' },
+          page: { type: ['integer', 'null'] },
+          locator: { type: ['string', 'null'] },
           source_excerpt: { type: 'string' },
           // Separate from source_excerpt on purpose. Asked for as one field, the model returns a
           // transcription and silently drops the spatial information; asked for as its own field it
@@ -206,35 +208,57 @@ For each question return:
 
 Do not guess to avoid marking something unanswerable. An item with two defensible options is broken, and saying so is more useful than picking one.`
 
-const glossaryPromptFor = (from, to) => `You are building a CONCEPT GLOSSARY from a university lecture slide deck, for pages ${from} to ${to} only. Ignore every other page.
+const glossaryPromptFor = (chunk) => {
+  const scope = chunk.type === 'page_window'
+    ? `pages ${chunk.from} to ${chunk.to} only. Ignore every other page`
+    : `the note "${chunk.title}". Ignore everything else`
+  const returnInstruct = chunk.type === 'page_window'
+    ? `- "page": the single page (between ${chunk.from} and ${chunk.to}) it comes from.\n- "locator": null`
+    : `- "page": null\n- "locator": "${chunk.locator}"`
 
-A concept is something with a definition that stands on its own — independent of any particular number, company, person, or year — that a student could be asked about in a context this deck never showed. A good disqualifying test: if stating the definition requires naming a specific company, person, country, or year, it is a DATA POINT, not a concept.
+  return `You are building a CONCEPT GLOSSARY from a university lecture source, for ${scope}.
+
+A concept is something with a definition that stands on its own — independent of any particular number, company, person, or year — that a student could be asked about in a context this source never showed. A good disqualifying test: if stating the definition requires naming a specific company, person, country, or year, it is a DATA POINT, not a concept.
 
 Explicitly EXCLUDE: chart titles, exhibit captions, data points, company names, people's names, job titles, team rosters, prices, percentages, and section headings. "Netflix Subscribers Statistics 2025", "the commission percentage on each transaction" and "Session 6 Agenda" are captions and data lifted from a slide, not concepts — do not list them.
 
 Do not list two concepts that are near-synonyms or that would share a definition. Merge them into one entry and keep whichever name the material actually uses.
 
-There is NO required count and no target to hit. Return as many concepts as these pages genuinely teach — that may be zero, for a title page, a divider, a team slide, or a slide that is purely a chart or a cartoon. Returning an empty list is a CORRECT answer. Do not invent a concept to avoid an empty list, and do not pad the list to reach any particular number.
+There is NO required count and no target to hit. Return as many concepts as this material genuinely teaches — that may be zero, for a title page, a divider, a team slide, or a slide that is purely a chart or a cartoon. Returning an empty list is a CORRECT answer. Do not invent a concept to avoid an empty list, and do not pad the list to reach any particular number.
 
 For each concept you DO list, give:
 - "term": the concept's name, at most 5 words, taken from or clearly named in the material.
 - "gloss": one line stating what it means, on its own, without naming a specific company/person/year.
-- "page": the single page (between ${from} and ${to}) it comes from.`
+${returnInstruct}`
+}
 
 // --- stage 2: one question per glossary concept. One concept in, one question out, so there is no
 // quota anywhere in this flow — if stage 1 returned nothing for a window, stage 2 is never called. ---
-const questionPromptFor = (from, to, concepts) => `You previously helped build a concept glossary from this lecture slide deck. Now write ONE multiple-choice question for EACH of the following ${concepts.length} concept(s), all already confirmed to come from pages ${from}-${to} of this PDF:
+const questionPromptFor = (chunk, concepts) => {
+  const scope = chunk.type === 'page_window'
+    ? `pages ${chunk.from}-${chunk.to} of this PDF`
+    : `the note "${chunk.title}"`
+  
+  const returnInstruct = chunk.type === 'page_window'
+    ? `- "page": the single page the question comes from. It MUST be between ${chunk.from} and ${chunk.to}.\n- "locator": null`
+    : `- "page": null\n- "locator": "${chunk.locator}"`
 
-${concepts.map((c, i) => `${i + 1}. "${c.term}" — ${c.gloss} (page ${c.page})`).join('\n')}
+  const conceptList = chunk.type === 'page_window'
+    ? concepts.map((c, i) => `${i + 1}. "${c.term}" — ${c.gloss} (page ${c.page})`).join('\n')
+    : concepts.map((c, i) => `${i + 1}. "${c.term}" — ${c.gloss}`).join('\n')
 
-Write exactly ${concepts.length} question(s), one per concept, in that order. Each question must test the CONCEPT — something a student could be asked in a context this deck never showed. It must NOT test a number, a name, a job title, a price, or anything else true only of this particular slide.
+  return `You previously helped build a concept glossary from this lecture material. Now write ONE multiple-choice question for EACH of the following ${concepts.length} concept(s), all already confirmed to come from ${scope}:
+
+${conceptList}
+
+Write exactly ${concepts.length} question(s), one per concept, in that order. Each question must test the CONCEPT — something a student could be asked in a context this material never showed. It must NOT test a number, a name, a job title, a price, or anything else true only of this particular source.
 
 For each one:
-- "page": the single page the question comes from. It MUST be between ${from} and ${to}.
-- "source_excerpt": the words on that page, transcribed verbatim, including words inside images.
-- "source_layout": if the page is a diagram, chart, matrix or quadrant, describe where things sit —
+${returnInstruct}
+- "source_excerpt": the words providing the definition, transcribed verbatim, including words inside images.
+- "source_layout": if the source is a diagram, chart, matrix or quadrant, describe where things sit —
   what each axis means, which end is which, and which items fall in which quadrant or region. If the
-  page has no meaningful spatial arrangement, use an empty string. Do not repeat the transcription
+  source has no meaningful spatial arrangement, use an empty string. Do not repeat the transcription
   here.
 - "cognitive_level": what the question demands. "recall" = remember a stated fact. "apply" = use a
   definition on a new instance. "discriminate" = tell two similar concepts apart. "deduce" = infer
@@ -269,19 +293,27 @@ let tokensIn = 0, tokensOut = 0
 let concepts = 0, emptyWindows = 0, unanswerable = 0, unmarked = 0, malformed = 0
 
 try {
+  const chunks = []
+  // In V2, we still only parse PDFs, so chunks are page_windows. V3 will inject vault notes here.
   for (let from = firstPage; from <= lastPage; from += windowSize) {
     const to = Math.min(from + windowSize - 1, lastPage)
+    chunks.push({ type: 'page_window', from, to, label: `pages ${String(from).padStart(2)}-${String(to).padStart(2)}` })
+  }
 
+  for (const chunk of chunks) {
     // ---- stage 1: what does this window teach? ----
     let windowConcepts = []
     try {
-      const { data, usage } = await client.generateJSON({ ref, prompt: glossaryPromptFor(from, to), schema: GLOSSARY_SCHEMA })
+      const { data, usage } = await client.generateJSON({ ref, prompt: glossaryPromptFor(chunk), schema: GLOSSARY_SCHEMA })
       tokensIn += usage.in ?? 0; tokensOut += usage.out ?? 0
       // Same window guard as stage 2 below: the model can see the whole PDF via the file
       // reference, so a concept can claim a page it did not come from.
-      windowConcepts = (data?.concepts ?? []).filter((c) => Number.isInteger(c?.page) && c.page >= from && c.page <= to)
+      windowConcepts = (data?.concepts ?? []).filter((c) => {
+        if (chunk.type === 'page_window') return Number.isInteger(c?.page) && c.page >= chunk.from && c.page <= chunk.to
+        return c?.locator === chunk.locator
+      })
     } catch (err) {
-      console.error(`  [glossary] pages ${from}-${to}: FAILED — ${err.message}`)
+      console.error(`  [glossary] ${chunk.label}: FAILED — ${err.message}`)
       continue
     }
     concepts += windowConcepts.length
@@ -289,19 +321,19 @@ try {
       // The whole point of the rebuild: an empty window is a CORRECT answer, not a failure to
       // retry or pad. A title page or a cartoon teaches nothing and must yield nothing.
       emptyWindows++
-      console.log(`  pages ${String(from).padStart(2)}-${String(to).padStart(2)}: 0 concepts, no questions`)
+      console.log(`  ${chunk.label}: 0 concepts, no questions`)
       continue
     }
 
     // ---- stage 2: one question per concept ----
     let batch = []
     try {
-      const { data, usage } = await client.generateJSON({ ref, prompt: questionPromptFor(from, to, windowConcepts), schema: SCHEMA })
+      const { data, usage } = await client.generateJSON({ ref, prompt: questionPromptFor(chunk, windowConcepts), schema: SCHEMA })
       batch = Array.isArray(data?.questions) ? data.questions : []
       tokensIn += usage.in ?? 0; tokensOut += usage.out ?? 0
     } catch (err) {
       // One dead window must not lose the whole deck. Report it and carry on.
-      console.error(`  [items] pages ${from}-${to}: FAILED — ${err.message}`)
+      console.error(`  [items] ${chunk.label}: FAILED — ${err.message}`)
       continue
     }
     // Enforce the window. The model can see the whole PDF via the file reference, so it can still
@@ -313,7 +345,10 @@ try {
     for (const q of batch) {
       if (q?.source_layout?.trim()) q.source_excerpt = `${q.source_excerpt ?? ''}\n\nLAYOUT: ${q.source_layout.trim()}`.trim()
     }
-    const kept = batch.filter((q) => Number.isInteger(q?.page) && q.page >= from && q.page <= to)
+    const kept = batch.filter((q) => {
+      if (chunk.type === 'page_window') return Number.isInteger(q?.page) && q.page >= chunk.from && q.page <= chunk.to
+      return q?.locator === chunk.locator
+    })
     outOfWindow += batch.length - kept.length
 
     // ---- stage 3: mark the answer, cold ----

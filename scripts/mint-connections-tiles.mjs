@@ -233,14 +233,21 @@ const CLUE_SCHEMA = {
   },
 }
 
-const cluePromptForStrict = (term, groupLabel, siblingContext, excerpt, page) => `You are writing ONE definition-style clue for a term that will become a game tile. Later, this same row may be reused by a match-the-following or choose-the-right-word game that DOES show this clue to a student picking among "${term}" and its group-mates -- so the clue must genuinely distinguish it, not just gesture at the category.
+const getProvenanceText = (page, locator) => {
+  if (locator && typeof locator === 'string' && locator.trim()) {
+    return `Source material (${locator})`
+  }
+  return `Source material (page ${page} of the deck)`
+}
+
+const cluePromptForStrict = (term, groupLabel, siblingContext, excerpt, page, locator) => `You are writing ONE definition-style clue for a term that will become a game tile. Later, this same row may be reused by a match-the-following or choose-the-right-word game that DOES show this clue to a student picking among "${term}" and its group-mates -- so the clue must genuinely distinguish it, not just gesture at the category.
 
 Term to define: "${term}"
 Category it belongs to: "${groupLabel}"
 Its group-mates in the SAME category (the near-neighbours the clue must be distinguishable from):
 ${siblingContext}
 
-Source material (page ${page} of the deck), the ONLY thing you may draw on -- no outside knowledge:
+${getProvenanceText(page, locator)}, the ONLY thing you may draw on -- no outside knowledge:
 """
 ${excerpt}
 """
@@ -259,12 +266,12 @@ If the excerpt does NOT contain enough information to write a clue meeting ALL o
 // teaches this term, using nothing but the excerpt. If the excerpt only NAMES the term in a list,
 // the honest clue says exactly that -- it does not need to say more, but it must not say anything
 // the excerpt doesn't support.
-const cluePromptForProvenance = (term, groupLabel, excerpt, page) => `You are writing a PROVENANCE clue for a term that will become a Connections game tile. This clue is NEVER shown to a student during play -- only the category label is the in-game hint -- so its only job is to record, on this row, that "${term}" is genuinely something the source material teaches. It does not need to distinguish "${term}" from its group-mates.
+const cluePromptForProvenance = (term, groupLabel, excerpt, page, locator) => `You are writing a PROVENANCE clue for a term that will become a Connections game tile. This clue is NEVER shown to a student during play -- only the category label is the in-game hint -- so its only job is to record, on this row, that "${term}" is genuinely something the source material teaches. It does not need to distinguish "${term}" from its group-mates.
 
 Term: "${term}"
 Category it belongs to: "${groupLabel}"
 
-Source material (page ${page} of the deck), the ONLY thing you may draw on -- no outside knowledge:
+${getProvenanceText(page, locator)}, the ONLY thing you may draw on -- no outside knowledge:
 """
 ${excerpt}
 """
@@ -320,8 +327,8 @@ for (const { boardId, groupLabel, allMembers, toMint: members } of byGroup.value
     }
 
     const prompt = CLUE_BAR === 'provenance'
-      ? cluePromptForProvenance(term, groupLabel, info.excerpt, info.page)
-      : cluePromptForStrict(term, groupLabel, siblingLines(term), info.excerpt, info.page)
+      ? cluePromptForProvenance(term, groupLabel, info.excerpt, info.page, info.locator)
+      : cluePromptForStrict(term, groupLabel, siblingLines(term), info.excerpt, info.page, info.locator)
     let result
     try {
       const { data, usage } = await ensureClient().generateJSON({ ref: null, prompt, schema: CLUE_SCHEMA })
@@ -349,7 +356,7 @@ for (const { boardId, groupLabel, allMembers, toMint: members } of byGroup.value
 
     // Mechanical backstop -- reused checks, not reimplemented (see header). Distractors/example_
     // sentence are deliberately absent from this pass, so only the checks that don't assume them run.
-    const asItem = { term, clue: result.clue, example_sentence: null, page: info.page }
+    const asItem = { term, clue: result.clue, example_sentence: null, page: info.page, locator: info.locator ?? null }
     const fail = checkClueLeak(asItem) || checkChartTitle(asItem) || checkSourceLeak(asItem) || checkProvenance(asItem, new Set())
     if (fail) {
       candidates.push({

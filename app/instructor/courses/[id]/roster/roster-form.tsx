@@ -1,6 +1,7 @@
 'use client'
 
-import { useFormState, useFormStatus } from 'react-dom'
+import { useActionState } from 'react'
+import { useFormStatus } from 'react-dom'
 import { Upload, Trash2 } from 'lucide-react'
 import GlassPanel from '@/components/GlassPanel'
 import {
@@ -44,7 +45,7 @@ function AddSubmitButton() {
 /** Paste target + receipt. There is deliberately no "replace roster" control here --
  *  one mis-paste would orphan every student already claimed. */
 export default function RosterForm({ courseId }: { courseId: number }) {
-  const [state, formAction] = useFormState(addRosterEntries, initialAddState)
+  const [state, formAction] = useActionState(addRosterEntries, initialAddState)
 
   return (
     <GlassPanel className="p-6">
@@ -120,7 +121,7 @@ function RemoveSubmitButton() {
 /** Single-entry remove control for one unclaimed roster row. There is deliberately no
  *  bulk-remove -- the table only ever offers this per row, and only for unclaimed rows. */
 export function RemoveRosterButton({ courseId, rollNumber }: { courseId: number; rollNumber: string }) {
-  const [state, formAction] = useFormState(removeRosterEntry, initialRemoveState)
+  const [state, formAction] = useActionState(removeRosterEntry, initialRemoveState)
 
   return (
     <form action={formAction} className="flex items-center justify-end gap-2">

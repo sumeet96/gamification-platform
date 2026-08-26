@@ -34,6 +34,7 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
   const [stagedFiles, setStagedFiles] = useState<File[]>([])
   const [isUploading, setIsUploading] = useState(false)
   const [progress, setProgress] = useState(0)
+  const [sourceKind, setSourceKind] = useState<'pdf'|'docx'|'pptx'|'vault_snapshot'>('pdf')
   const fileInputRef = useRef<HTMLInputElement>(null)
   
   const [jobs, setJobs] = useState<TrackedJob[]>([])
@@ -115,10 +116,16 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || [])
     if (files.length === 0) return
-    const validFiles = files.filter(f => f.type === 'application/pdf')
+    
+    // Check against current sourceKind
+    const validFiles = files.filter(f => {
+      if (sourceKind === 'pdf') return f.type === 'application/pdf'
+      if (sourceKind === 'vault_snapshot') return f.type === 'application/zip' || f.name.endsWith('.zip')
+      return true // TODO docx/pptx
+    })
     
     if (validFiles.length !== files.length) {
-      alert('Only PDF files are allowed.')
+      alert(`Only files matching the selected type (${sourceKind}) are allowed.`)
     }
 
     setStagedFiles(prev => {
@@ -179,18 +186,20 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
         })
         
         try {
+          const titleWithoutExt = file.name.replace(/\.[^/.]+$/, "")
           const { sourceId, uploadUrl } = await createUploadSession(
             courseId, 
             courseJoinCode, 
             file.name, 
-            file.name.replace('.pdf', '')
+            titleWithoutExt,
+            sourceKind
           )
           
           const uploadRes = await fetch(uploadUrl, {
             method: 'PUT',
             body: file,
             headers: {
-              'Content-Type': 'application/pdf',
+              'Content-Type': sourceKind === 'vault_snapshot' ? 'application/zip' : 'application/pdf',
             },
           })
 
@@ -223,12 +232,35 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
     }
   }
 
+  const getAcceptType = () => {
+    switch (sourceKind) {
+      case 'vault_snapshot': return '.zip,application/zip'
+      default: return '.pdf,application/pdf'
+    }
+  }
+
   return (
     <div className="relative w-full flex flex-col gap-4">
+      <div className="flex flex-col gap-2">
+        <label className="text-sm font-semibold text-slate-300">Source Type</label>
+        <select 
+          value={sourceKind} 
+          onChange={e => {
+            setSourceKind(e.target.value as any)
+            setStagedFiles([]) // clear staged files on type change
+          }}
+          disabled={isUploading || stagedFiles.length > 0}
+          className="bg-slate-900 border border-slate-700 text-slate-200 text-sm rounded-lg focus:ring-emerald-500 focus:border-emerald-500 block w-full p-2.5"
+        >
+          <option value="pdf">PDF Lecture Deck</option>
+          <option value="vault_snapshot">Obsidian Vault Snapshot (.zip)</option>
+        </select>
+      </div>
+
       <input 
         type="file" 
         multiple
-        accept=".pdf,application/pdf" 
+        accept={getAcceptType()} 
         className="hidden" 
         ref={fileInputRef}
         onChange={handleFileSelect}
@@ -247,7 +279,7 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
       >
         <FileText className="w-8 h-8" />
         <div className="flex flex-col items-center gap-1">
-          <span className="font-semibold text-sm">Select PDF Files</span>
+          <span className="font-semibold text-sm">Select Files</span>
           <span className="text-xs opacity-60">Click to browse or drag and drop</span>
         </div>
       </button>

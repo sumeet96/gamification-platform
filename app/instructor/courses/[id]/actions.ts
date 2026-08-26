@@ -357,15 +357,15 @@ export async function updateContentItem(
               update content_items
               set retired_at = now(), retired_reason = 'corrected'
               where id = ${itemId}
-              returning source_id, subject, topic, page, cognitive_level, recipe,
+              returning source_id, subject, topic, page, locator, cognitive_level, recipe,
                         generator_model, source_excerpt, difficulty, simulated_p, simulated_n,
                         simulator_model, simulator_method
             )
             insert into content_items
-              (id, source_id, subject, topic, page, kind, cognitive_level, recipe,
+              (id, source_id, subject, topic, page, locator, kind, cognitive_level, recipe,
                generator_model, source_excerpt, difficulty, simulated_p, simulated_n, simulator_model, simulator_method,
                stem, options, answer)
-            select ${newId}, source_id, subject, topic, page, 'mcq', cognitive_level, recipe,
+            select ${newId}, source_id, subject, topic, page, locator, 'mcq', cognitive_level, recipe,
                    generator_model, source_excerpt, difficulty, simulated_p, simulated_n, simulator_model, simulator_method,
                    ${stem}, ${JSON.stringify(options)}::jsonb, ${answer}
             from retired
@@ -376,15 +376,15 @@ export async function updateContentItem(
               update content_items
               set retired_at = now(), retired_reason = 'corrected'
               where id = ${itemId}
-              returning source_id, subject, topic, page, cognitive_level, recipe,
+              returning source_id, subject, topic, page, locator, cognitive_level, recipe,
                         generator_model, source_excerpt, difficulty, simulated_p, simulated_n,
                         simulator_model, simulator_method, example_sentence, variants, distractors
             )
             insert into content_items
-              (id, source_id, subject, topic, page, kind, cognitive_level, recipe,
+              (id, source_id, subject, topic, page, locator, kind, cognitive_level, recipe,
                generator_model, source_excerpt, difficulty, simulated_p, simulated_n, simulator_model, simulator_method,
                term, clue, example_sentence, variants, distractors)
-            select ${newId}, source_id, subject, topic, page, 'term_definition', cognitive_level, recipe,
+            select ${newId}, source_id, subject, topic, page, locator, 'term_definition', cognitive_level, recipe,
                    generator_model, source_excerpt, difficulty, simulated_p, simulated_n, simulator_model, simulator_method,
                    ${term}, ${clue}, example_sentence, variants, distractors
             from retired

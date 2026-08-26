@@ -73,12 +73,21 @@ function checkOptionLengthBalance(q) {
 
 // `page` is the honest name for the provenance unit and is what the generator emits
 // (generator-spec.md, "Input is PDF"). `slide` is still accepted so pre-existing batches validate
-// unchanged; the reject message quotes whichever field the batch actually used.
-function checkProvenance(q, ignoreSlides) {
+// unchanged; `locator` is accepted for knowledge-repository/vault chunks (<source_id> <path>#<heading>);
+// the reject message quotes whichever field the batch actually used.
+export function checkProvenance(q, ignoreSlides = new Set()) {
+  const ignore = ignoreSlides instanceof Set ? ignoreSlides : new Set(ignoreSlides)
+  if (q.locator && typeof q.locator === 'string' && q.locator.trim().length > 0) {
+    // Provenance satisfied by locator; pages/slides don't apply
+    return null
+  }
+  if ('locator' in q && (!q.locator || typeof q.locator !== 'string' || !q.locator.trim()) && !('page' in q) && !('slide' in q)) {
+    return { rule: 'provenance', quote: `locator=${JSON.stringify(q.locator)} is invalid and page is absent` }
+  }
   const field = 'page' in q ? 'page' : 'slide'
   const value = q[field]
-  if (!Number.isInteger(value) || value <= 0) return { rule: 'provenance', quote: `${field}=${JSON.stringify(value)}` }
-  if (ignoreSlides.has(value)) return { rule: 'provenance', quote: `${field} ${value} is in --ignore-slides` }
+  if (!Number.isInteger(value) || value <= 0) return { rule: 'provenance', quote: `${field}=${JSON.stringify(value)} and locator is absent` }
+  if (ignore.has(value)) return { rule: 'provenance', quote: `${field} ${value} is in --ignore-slides` }
   return null
 }
 
@@ -116,7 +125,7 @@ function shuffleQuestion(q) {
  * Validate a batch of generated questions.
  *
  * Provenance is checked PER QUESTION, not batch-wide: a question is checked only if it itself
- * carries a `slide`/`page` field. This used to be inferred once for the whole batch (checked if
+ * carries a `slide`/`page`/`locator` field. This used to be inferred once for the whole batch (checked if
  * ANY question carried the field) — matching the original CLI, back when every question in a batch
  * came from the same generator run and either all or none would carry it. Now that the prompt no
  * longer requests page/slide at all, a single stray key on one Gemini-generated question would
@@ -125,7 +134,7 @@ function shuffleQuestion(q) {
  * the safe direction (AGENTS.md); it destroys yield as surely as a loose one lets bad data through.
  * Checking per-question instead means a batch with no slide numbers at all still validates cleanly
  * (a pre-provenance batch, not a batch that failed provenance), a batch where every question
- * legitimately carries page/slide still enforces it on every one of them, and a batch where only
+ * legitimately carries page/slide/locator still enforces it on every one of them, and a batch where only
  * some questions carry it now holds only those ones accountable.
  *
  * @returns {{ passed: object[], rejected: {index:number, rule:string, quote:string}[] }}
@@ -144,7 +153,7 @@ export function validateQuestions(questions, { ignoreSlides = [] } = {}) {
       const fail = check(q)
       if (fail) { rejected.push({ index, ...fail }); return }
     }
-    if ('slide' in q || 'page' in q) {
+    if ('slide' in q || 'page' in q || 'locator' in q) {
       const provenanceFail = checkProvenance(q, ignore)
       if (provenanceFail) { rejected.push({ index, ...provenanceFail }); return }
     }
@@ -160,3 +169,5 @@ export function answerDistribution(questions) {
   for (const q of questions) dist[q.answer]++
   return dist
 }
+
+export { checkShape, checkSelfContainment, checkDuplicateOptions, checkOptionLengthBalance }

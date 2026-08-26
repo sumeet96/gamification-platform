@@ -8,7 +8,7 @@ import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 import { randomBytes } from 'crypto'
 import { revalidatePath } from 'next/cache'
 
-export async function createUploadSession(courseId: number, courseJoinCode: string, filename: string, title: string) {
+export async function createUploadSession(courseId: number, courseJoinCode: string, filename: string, title: string, kind: string = 'pdf') {
   const instructor = await getCurrentInstructor()
   if (!instructor) throw new Error('Unauthorized')
 
@@ -25,19 +25,20 @@ export async function createUploadSession(courseId: number, courseJoinCode: stri
   
   // SEC FIX 2: Sanitize join code to prevent S3 path traversal attacks
   const safeJoinCode = courseJoinCode.replace(/[^a-zA-Z0-9_-]/g, '')
-  const objectKey = `${safeJoinCode}/${sourceId}.pdf`
+  const extension = kind === 'vault_snapshot' ? 'zip' : 'pdf'
+  const objectKey = `${safeJoinCode}/${sourceId}.${extension}`
 
   // 1. Record the intent to upload in the DB
   await sql`
-    insert into sources (id, subject, title, filename, uploaded_by, status, course_id)
-    values (${sourceId}, ${safeJoinCode}, ${title}, ${filename}, ${instructor.id}, 'pending', ${courseId})
+    insert into sources (id, subject, title, filename, uploaded_by, status, course_id, kind)
+    values (${sourceId}, ${safeJoinCode}, ${title}, ${filename}, ${instructor.id}, 'pending', ${courseId}, ${kind})
   `
 
   // 2. Generate the S3 Pre-signed URL
   const command = new PutObjectCommand({
     Bucket: bucketName,
     Key: objectKey,
-    ContentType: 'application/pdf',
+    ContentType: kind === 'vault_snapshot' ? 'application/zip' : 'application/pdf',
   })
 
   // URL valid for 5 minutes
@@ -57,8 +58,12 @@ export async function confirmUpload(sourceId: string, courseId: number) {
   const [course] = await sql`select id, join_code from courses where id = ${courseId} and instructor_id = ${instructor.id}`
   if (!course) throw new Error('Forbidden')
   
+  const [source] = await sql`select kind from sources where id = ${sourceId} and course_id = ${courseId}`
+  if (!source) throw new Error('Source not found')
+
   const safeJoinCode = course.join_code.replace(/[^a-zA-Z0-9_-]/g, '')
-  const objectKey = `${safeJoinCode}/${sourceId}.pdf`
+  const extension = source.kind === 'vault_snapshot' ? 'zip' : 'pdf'
+  const objectKey = `${safeJoinCode}/${sourceId}.${extension}`
 
   // SEC FIX 3: Don't blindly trust the client. Verify the file actually exists in S3.
   try {

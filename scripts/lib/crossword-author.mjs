@@ -306,10 +306,14 @@ export async function mintClues({ entries, rowsById, rowFragsById, generateJSON,
   for (const e of entries) {
     const row = rowsById.get(e.contentItemId)
     const page = row?.page ?? null
+    const locator = row?.locator ?? null
 
-    if (!Number.isInteger(page) || page <= 0) {
+    const hasPage = Number.isInteger(page) && page > 0
+    const hasLocator = typeof locator === 'string' && locator.trim().length > 0
+
+    if (!hasPage && !hasLocator) {
       e.clue = null; e.clueStatus = 'needs_review'; e.clueReason = 'no-provenance'
-      log(`  "${e.fragment}" (${e.term}): needs_review (no-provenance) -- item has no usable page to ground a clue in.`)
+      log(`  "${e.fragment}" (${e.term}): needs_review (no-provenance) -- item has no usable page or locator to ground a clue in.`)
       continue
     }
 

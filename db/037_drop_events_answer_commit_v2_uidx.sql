@@ -1,0 +1,47 @@
+-- Migration 037: drops events_answer_commit_v2_uidx -- step 7 of the
+-- migration sequence in docs/architecture/answer-scoring-anchor-design.md
+-- (revision 2). The final index retirement in the transition of all item games
+-- to single-use token nonces (`events_answer_nonce_uidx`, db/035).
+--
+-- DRAFT -- NOT YET APPLIED. Read-only work only; no DDL has been run against
+-- live Neon for this file.
+--
+-- HARD PREREQUISITE, IN ORDER -- do not apply this file until ALL hold:
+--
+--   1. Package 2 (app/api/answer/route.ts's and app/api/questions/route.ts's
+--      rekey to db/035's events_answer_nonce_uidx/events_serve_bucket_uidx)
+--      is deployed to Vercel and confirmed live.
+--   2. Verify zero quiz submissions are hitting events_answer_commit_v2_uidx.
+--      Dropping this index while any legacy app code with an ON CONFLICT clause
+--      targeting it is still live will throw error 42P10 and 500 every quiz submit.
+--
+-- WHY DROP AT ALL (MIGRATIONS ARE ADDITIVE-ONLY, AGENTS.md)
+--
+-- The additive-only rule exists to protect DATA. Dropping a now-redundant
+-- index deletes no data, dangles no foreign keys, and leaves all quiz/word
+-- scoring protected by `events_answer_nonce_uidx`.
+--
+-- WHY DROP INDEX CONCURRENTLY
+--
+-- CONCURRENTLY avoids an ACCESS EXCLUSIVE lock on `events`, matching the
+-- lock-avoidance discipline of db/036a and db/036b. DROP INDEX CONCURRENTLY
+-- cannot run inside a transaction block; the statement below must be
+-- executed on its own.
+--
+-- PREFLIGHT (read-only, run before applying)
+--
+--   select indexname from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_commit_v2_uidx';
+--     -- expect one row -- confirms the index this file drops still exists.
+
+drop index concurrently if exists events_answer_commit_v2_uidx;
+
+-- Verify after running (read-only, safe to run anytime):
+--
+--   select indexname from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_commit_v2_uidx';
+--     -- expect (empty) -- the v2 index is gone.
+--
+--   select indexname from pg_indexes
+--   where tablename = 'events' and indexname = 'events_answer_nonce_uidx';
+--     -- expect one row -- confirms events_answer_nonce_uidx remains standing.

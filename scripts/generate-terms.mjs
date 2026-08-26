@@ -139,11 +139,12 @@ const GLOSSARY_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['term', 'gloss', 'page'],
+        required: ['term', 'gloss', 'page', 'locator'],
         properties: {
           term: { type: 'string' },
           gloss: { type: 'string' },
-          page: { type: 'integer' },
+          page: { type: ['integer', 'null'] },
+          locator: { type: ['string', 'null'] },
         },
       },
     },
@@ -163,7 +164,7 @@ const ITEM_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['topic', 'cognitive_level', 'term', 'clue', 'example_sentence', 'variants', 'distractors', 'page', 'source_excerpt', 'source_layout'],
+        required: ['topic', 'cognitive_level', 'term', 'clue', 'example_sentence', 'variants', 'distractors', 'page', 'locator', 'source_excerpt', 'source_layout'],
         properties: {
           topic: { type: 'string' },
           cognitive_level: { type: 'string', enum: ['recall', 'apply', 'discriminate', 'deduce', 'transfer'] },
@@ -173,7 +174,8 @@ const ITEM_SCHEMA = {
           example_sentence: { type: ['string', 'null'] },
           variants: { type: 'array', items: { type: 'string' } },
           distractors: { type: 'array', items: { type: 'string' } },
-          page: { type: 'integer' },
+          page: { type: ['integer', 'null'] },
+          locator: { type: ['string', 'null'] },
           source_excerpt: { type: 'string' },
           source_layout: { type: 'string' },
         },
@@ -183,37 +185,59 @@ const ITEM_SCHEMA = {
 }
 
 // --- stage 1: concept glossary, no quota ---
-const glossaryPromptFor = (from, to) => `You are building a CONCEPT GLOSSARY from a university lecture slide deck, for pages ${from} to ${to} only. Ignore every other page.
+const glossaryPromptFor = (chunk) => {
+  const scope = chunk.type === 'page_window'
+    ? `pages ${chunk.from} to ${chunk.to} only. Ignore every other page`
+    : `the note "${chunk.title}". Ignore everything else`
+  const returnInstruct = chunk.type === 'page_window'
+    ? `- "page": the single page (between ${chunk.from} and ${chunk.to}) it comes from.\n- "locator": null`
+    : `- "page": null\n- "locator": "${chunk.locator}"`
 
-A concept is something with a definition that stands on its own — independent of any particular number, company, country, or year — that a student could be asked about in a context this deck never showed. A good disqualifying test: if stating the definition requires naming a specific company, country, or year, it is a DATA POINT, not a concept.
+  return `You are building a CONCEPT GLOSSARY from a university lecture source, for ${scope}.
+
+A concept is something with a definition that stands on its own — independent of any particular number, company, country, or year — that a student could be asked about in a context this source never showed. A good disqualifying test: if stating the definition requires naming a specific company, country, or year, it is a DATA POINT, not a concept.
 
 Explicitly EXCLUDE: chart titles, exhibit captions, data points, company names, country names, and section headings. "Netflix Subscribers Statistics 2025", "Mattel Japan Market Share" and "Session 6 Agenda" are captions and headings lifted from a slide title, not concepts — do not list them.
 
 Do not list two concepts that are near-synonyms or that would share a definition — e.g. one concept describing a company's expansion into multiple countries and another describing its resulting geographic spread are the same idea twice. Merge them into one entry and keep whichever name the material actually uses. This matters beyond tidiness: two near-synonym concepts later become an MCQ's correct answer and its own distractor, which makes the item unanswerable.
 
-There is NO required count and no target to hit. Return as many concepts as these pages genuinely teach — that may be zero, for a title page, a divider, or a slide that is purely a chart or case data. Returning an empty list is a CORRECT answer. Do not invent a concept to avoid an empty list, and do not pad the list to reach any particular number.
+There is NO required count and no target to hit. Return as many concepts as this material genuinely teaches — that may be zero, for a title page, a divider, or a slide that is purely a chart or case data. Returning an empty list is a CORRECT answer. Do not invent a concept to avoid an empty list, and do not pad the list to reach any particular number.
 
 For each concept you DO list, give:
 - "term": the concept's name, at most 5 words, taken from or clearly named in the material.
 - "gloss": one line stating what it means, on its own, without naming a specific company/country/year.
-- "page": the single page (between ${from} and ${to}) it comes from.`
+${returnInstruct}`
+}
 
 // --- stage 2: item fields (including distractors) for each glossary concept, grounded and quota-free (one concept in, one item out) ---
-const itemFieldsPromptFor = (from, to, concepts) => `You previously helped build a concept glossary for this deck. Now write a full study item for EACH of the following ${concepts.length} concept(s), all already confirmed to come from pages ${from}-${to} of this PDF:
+const itemFieldsPromptFor = (chunk, concepts) => {
+  const scope = chunk.type === 'page_window'
+    ? `pages ${chunk.from}-${chunk.to} of this PDF`
+    : `the note "${chunk.title}"`
+  
+  const returnInstruct = chunk.type === 'page_window'
+    ? `- "page": the single page this concept comes from. It MUST be between ${chunk.from} and ${chunk.to}.\n- "locator": null`
+    : `- "page": null\n- "locator": "${chunk.locator}"`
 
-${concepts.map((c, i) => `${i + 1}. "${c.term}" — ${c.gloss} (page ${c.page})`).join('\n')}
+  const conceptList = chunk.type === 'page_window'
+    ? concepts.map((c, i) => `${i + 1}. "${c.term}" — ${c.gloss} (page ${c.page})`).join('\n')
+    : concepts.map((c, i) => `${i + 1}. "${c.term}" — ${c.gloss}`).join('\n')
+
+  return `You previously helped build a concept glossary for this material. Now write a full study item for EACH of the following ${concepts.length} concept(s), all already confirmed to come from ${scope}:
+
+${conceptList}
 
 Return exactly one item per concept above, in the same order, and echo the "term" field back EXACTLY as given — do not reword it.
 
 Each item you write feeds FOUR different games at once: a crossword clue, a match-the-following pairing, a fill-in-the-blanks sentence, and a Wordle hint. For each concept:
 - "term": copy verbatim from the list above.
 - "clue": a definition or description of the term, usable as a crossword clue, a match-the-following target, and a Wordle hint. It must define the CONCEPT, not describe an exhibit — a clue that reports a statistic, a ranking, or a year is a caption in disguise (bad example: "Percentage share of the search engine market worldwide, as of September 2025"). It must NOT contain the term itself, or any obvious variant of it (e.g. if the term is "automation", the clue may not contain "automate" or "automating" either) — that would hand every one of those games its own answer. It also must not contain a detail (a country, a year, a proper noun) that would let a student answer on that one word alone, without knowing the material.
-- "example_sentence": a sentence from or faithful to the source material that CONTAINS the term verbatim. This is what a fill-in-the-blanks game blanks out. Use null if no such sentence exists on these pages — do not invent one that misrepresents the source.
+- "example_sentence": a sentence from or faithful to the source material that CONTAINS the term verbatim. This is what a fill-in-the-blanks game blanks out. Use null if no such sentence exists — do not invent one that misrepresents the source.
 - "variants": other acceptable answers for the term — abbreviations, plurals, common alternate spellings. Empty array if there are none.
 - "distractors": exactly 3 wrong-answer options for a multiple-choice rendering of this item. Each must be plausible but WRONG — a near miss, never a synonym of the term. If a student who knows the material could reasonably argue a distractor is also correct, it is not a valid distractor; discard it and write a different one. Where the term has a natural head noun, SHARE it across the distractor set rather than avoiding it (term "Story Wall" -> distractors like "Release Wall", "Story Board") — that is what stops a distractor set from giving the answer away by elimination on a shared word. Never reuse the term itself, or an obvious inflection of it, as a distractor.
-- "page": the single page this concept comes from. It MUST be between ${from} and ${to}.
-- "source_excerpt": the words on that page, transcribed verbatim, including words inside images.
-- "source_layout": if the page is a diagram, chart, matrix or quadrant, describe where things sit — what each axis means, which end is which, and which items fall in which quadrant or region. If the page has no meaningful spatial arrangement, use an empty string.
+${returnInstruct}
+- "source_excerpt": the words providing the definition, transcribed verbatim, including words inside images.
+- "source_layout": if the source is a diagram, chart, matrix or quadrant, describe where things sit — what each axis means, which end is which, and which items fall in which quadrant or region. If it has no meaningful spatial arrangement, use an empty string.
 - "cognitive_level": what engaging with this term demands. "recall" = remember a stated fact. "apply" = use a definition on a new instance. "discriminate" = tell two similar concepts apart. "deduce" = infer from incomplete information. "transfer" = apply to a case not in the material.
 - "topic": a short topic label for this concept within the subject.
 
@@ -221,7 +245,8 @@ Before you finish each item, check the clue against EACH of its own distractors 
 
 Hard rules:
 - The clue must stand alone. NEVER refer to "the slide", "the deck", "the diagram above" or the presentation itself.
-- Base every item strictly on pages ${from}-${to}. Do not use outside knowledge.`
+- Base every item strictly on ${scope}. Do not use outside knowledge.`
+}
 
 // --- distractor repair (kept, unchanged) ---
 // checkOptionSetGiveaway (terms-validate.mjs) fires when a clue shares a content word with the
@@ -263,23 +288,34 @@ let passed, rejected, repaired = [], repairFailed = []
 let glossary = [], drafts = []
 
 try {
-  // ---- stage 1: glossary ----
-  const glossaryRaw = []
+  const chunks = []
+  // In V2, we still only parse PDFs, so chunks are page_windows. V3 will inject vault notes here.
   for (let from = firstPage; from <= lastPage; from += windowSize) {
     const to = Math.min(from + windowSize - 1, lastPage)
+    chunks.push({ type: 'page_window', from, to, label: `pages ${String(from).padStart(2)}-${String(to).padStart(2)}` })
+  }
+
+  // ---- stage 1: glossary ----
+  const glossaryRaw = []
+  for (const chunk of chunks) {
     let batch = []
     try {
-      const { data, usage } = await client.generateJSON({ ref, prompt: glossaryPromptFor(from, to), schema: GLOSSARY_SCHEMA })
+      const { data, usage } = await client.generateJSON({ ref, prompt: glossaryPromptFor(chunk), schema: GLOSSARY_SCHEMA })
       batch = Array.isArray(data?.concepts) ? data.concepts : []
       tokensIn += usage.in ?? 0; tokensOut += usage.out ?? 0
     } catch (err) {
-      console.error(`  [glossary] pages ${from}-${to}: FAILED — ${err.message}`)
+      console.error(`  [glossary] ${chunk.label}: FAILED — ${err.message}`)
       continue
     }
-    const kept = batch.filter((c) => Number.isInteger(c?.page) && c.page >= from && c.page <= to && typeof c?.term === 'string' && c.term.trim())
+    const kept = batch.filter((c) => {
+      const hasTerm = typeof c?.term === 'string' && c.term.trim()
+      if (!hasTerm) return false
+      if (chunk.type === 'page_window') return Number.isInteger(c?.page) && c.page >= chunk.from && c.page <= chunk.to
+      return c?.locator === chunk.locator
+    })
     glossaryOutOfWindow += batch.length - kept.length
     glossaryRaw.push(...kept)
-    console.log(`  [glossary] pages ${String(from).padStart(2)}-${String(to).padStart(2)}: ${kept.length} concept(s)${batch.length - kept.length ? `, ${batch.length - kept.length} out-of-window` : ''}`)
+    console.log(`  [glossary] ${chunk.label}: ${kept.length} concept(s)${batch.length - kept.length ? `, ${batch.length - kept.length} out-of-window/locator` : ''}`)
   }
   const seenGlossaryTerms = new Set()
   for (const c of glossaryRaw) {
@@ -291,23 +327,25 @@ try {
   console.log(`\nGlossary: ${glossary.length} concept(s)${glossaryDupes ? ` (${glossaryDupes} duplicate term(s) dropped)` : ''}.`)
   // With no quota, this list is the number that tells us whether a deck is worth mining at all —
   // print it in full rather than leaving it implied by the eventual item count.
-  for (const c of glossary) console.log(`  - ${c.term} (page ${c.page})`)
+  for (const c of glossary) console.log(`  - ${c.term} (${c.page ? `page ${c.page}` : `locator ${c.locator}`})`)
 
   // ---- stage 2a: item fields, grounded per concept, batched by the same windows ----
-  for (let from = firstPage; from <= lastPage; from += windowSize) {
-    const to = Math.min(from + windowSize - 1, lastPage)
-    const windowConcepts = glossary.filter((c) => c.page >= from && c.page <= to)
+  for (const chunk of chunks) {
+    const windowConcepts = glossary.filter((c) => {
+      if (chunk.type === 'page_window') return c.page >= chunk.from && c.page <= chunk.to
+      return c.locator === chunk.locator
+    })
     if (!windowConcepts.length) {
-      console.log(`  [items] pages ${String(from).padStart(2)}-${String(to).padStart(2)}: 0 glossary concepts, skipping`)
+      console.log(`  [items] ${chunk.label}: 0 glossary concepts, skipping`)
       continue
     }
     let batch = []
     try {
-      const { data, usage } = await client.generateJSON({ ref, prompt: itemFieldsPromptFor(from, to, windowConcepts), schema: ITEM_SCHEMA })
+      const { data, usage } = await client.generateJSON({ ref, prompt: itemFieldsPromptFor(chunk, windowConcepts), schema: ITEM_SCHEMA })
       batch = Array.isArray(data?.items) ? data.items : []
       tokensIn += usage.in ?? 0; tokensOut += usage.out ?? 0
     } catch (err) {
-      console.error(`  [items] pages ${from}-${to}: FAILED — ${err.message}`)
+      console.error(`  [items] ${chunk.label}: FAILED — ${err.message}`)
       continue
     }
     for (const t of batch) {
@@ -316,14 +354,20 @@ try {
     const conceptKeys = new Set(windowConcepts.map((c) => c.term.trim().toLowerCase()))
     const kept = []
     for (const t of batch) {
-      if (!Number.isInteger(t?.page) || t.page < from || t.page > to) { itemOutOfWindow++; continue }
+      let withinBounds = false
+      if (chunk.type === 'page_window') {
+        withinBounds = Number.isInteger(t?.page) && t.page >= chunk.from && t.page <= chunk.to
+      } else {
+        withinBounds = t?.locator === chunk.locator
+      }
+      if (!withinBounds) { itemOutOfWindow++; continue }
       if (typeof t?.term !== 'string' || !conceptKeys.has(t.term.trim().toLowerCase())) { itemOffGlossary++; continue }
       kept.push(t)
     }
     drafts.push(...kept)
     const rejectedNote = []
     if (batch.length - kept.length) rejectedNote.push(`${batch.length - kept.length} rejected`)
-    console.log(`  [items] pages ${String(from).padStart(2)}-${String(to).padStart(2)}: ${windowConcepts.length} concept(s) -> ${kept.length} item(s)${rejectedNote.length ? `, ${rejectedNote}` : ''}`)
+    console.log(`  [items] ${chunk.label}: ${windowConcepts.length} concept(s) -> ${kept.length} item(s)${rejectedNote.length ? `, ${rejectedNote}` : ''}`)
   }
 
   // example_sentence is fed only to fill-in-the-blanks (not yet built) — null a doomed one BEFORE

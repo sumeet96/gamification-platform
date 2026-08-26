@@ -2,169 +2,145 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { ChevronLeft, Check, X, Clock, Brain } from 'lucide-react'
+import { ChevronLeft, Check, X, Clock, Brain, AlertTriangle } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
-import { QUESTIONS, pickQuestion, type Question } from '@/lib/game/questions'
+import { type Question } from '@/lib/game/questions'
 import {
   roundLength, quizGameId, QUIZ_OWNER_ID,
   initialLeverState, resolveLever, advanceLeverState, type LeverState,
-  START_DIFFICULTY, TIME_BASE,
+  START_DIFFICULTY, TIME_BASE, type GameConfig,
 } from '@/lib/game/engine'
 
+interface QuizQuestion extends Question {
+  token: string
+}
+
 type Feedback = 'none' | 'correct' | 'wrong'
+type Phase = 'loading' | 'playing' | 'timedOut' | 'duplicateAnswer'
+
 interface RoundTally {
-  net: number; potential: number; correct: number; wrong: number
-  answered: number; peakDifficulty: number; bestTimeMs: number | null
+  net: number
+  potential: number
+  correct: number
+  wrong: number
+  answered: number
+  peakDifficulty: number
+  bestTimeMs: number | null
+}
+
+interface AnswerResult {
+  correct: boolean
+  correctIndex: number
+  pointsDelta: number
+  netAfter: number
 }
 
 export default function Quiz() {
   const router = useRouter()
   const { getConfig, session, sessionId, studentId, recordRound, emit, abandonRound } = useGame()
-  // FIX 5 (A5 review): getConfig(QUIZ_OWNER_ID) returns null unless the
-  // persisted config was actually set by this game's own setup screen
-  // (app/game-setup/page.tsx) -- a browser-back from a lever-less game like
-  // Connections must not hand the quiz that game's config. Every `config`
-  // read below is unchanged; only how it's obtained changed.
   const config = getConfig(QUIZ_OWNER_ID)
 
-  const [pool, setPool] = useState<Question[]>(QUESTIONS)
-  // Set when /api/questions refuses to serve (409 -- subject unresolved or no
-  // approved mcq items for this student's course), or when its response is
-  // unreadable. Distinct from the seed-bank case below: this must NEVER fall
-  // back to the client QUESTIONS bank, or /api/answer ends up scoring against
-  // seed ids that don't exist in content_items (HIGH 1, adversarial review 20
-  // Aug 2026 -- see the pool-fetch effect for the full reasoning).
+  const [phase, setPhase] = useState<Phase>('loading')
   const [shortage, setShortage] = useState(false)
-  const [q, setQ] = useState<Question | null>(null)
-  const [index, setIndex] = useState(0)
-  // Both difficulty and streak are now a single `LeverState` (lib/game/engine.ts),
-  // read and advanced only through resolveLever/advanceLeverState -- see the
-  // per-site comments below for exactly which decisions moved through the
-  // resolver and which stayed inline (Change 1). Placeholder before `config`
-  // arrives; the pool-fetch effect replaces it with initialLeverState(config).
+  const [q, setQ] = useState<QuizQuestion | null>(null)
   const [leverState, setLeverState] = useState<LeverState>({ difficulty: START_DIFFICULTY, streak: 0 })
   const [picked, setPicked] = useState<number | null>(null)
   const [feedback, setFeedback] = useState<Feedback>('none')
   const [timeLeft, setTimeLeft] = useState(TIME_BASE)
-  // Which option was actually correct -- only known once /api/answer replies, since
-  // the client is never handed the answer key up front (package Q1). Null until an
-  // answer has been scored.
   const [correctIndex, setCorrectIndex] = useState<number | null>(null)
-  // The points delta /api/answer actually recorded for the last answer -- rendered
-  // verbatim in the feedback banner rather than re-derived client-side, since the
-  // registry (lib/games/registry.ts) is the only source of truth for scoring now.
   const [lastDelta, setLastDelta] = useState(0)
-  // True between firing the /api/answer request and getting its response, so a
-  // second click (or the timeout timer) can't double-submit.
   const [submitting, setSubmitting] = useState(false)
   const [round, setRound] = useState<RoundTally>({
     net: 0, potential: 0, correct: 0, wrong: 0, answered: 0, peakDifficulty: START_DIFFICULTY, bestTimeMs: null,
   })
-  // Whether pickQuestion (lib/game/questions.ts) actually honoured a
-  // difficulty preference for the current question -- mirrors
-  // app/games/word/page.tsx's difficultyHonored. The quiz has no per-question
-  // server route (selection is client-side pickQuestion against the whole
-  // pool from /api/questions), so this comes straight off PickedQuestion
-  // rather than a parsed JSON field, but the gating it drives is identical:
-  // the "Level N" badge is hidden unless the pick was genuinely
-  // difficulty-ranked, never shown on a guess.
   const [difficultyHonored, setDifficultyHonored] = useState(false)
+  const [timerResetKey, setTimerResetKey] = useState(0)
 
-  const usedRef = useRef<Set<string>>(new Set())
   const qStartRef = useRef(0)
-  const limitRef = useRef<number | null>(null) // current question's time limit (time mode)
+  const limitRef = useRef<number | null>(null)
   const configRef = useRef(config)
   configRef.current = config
-  // FIX 3: a ref-based commit guard, not the `submitting` state. The timer
-  // interval below is created inside an effect keyed on [config, feedback, q]
-  // -- if a manual commit(1) fires while that interval is still ticking (the
-  // effect hasn't re-run yet because `feedback` hasn't updated across the
-  // await), the interval's *stale closure* over `commit` still sees the
-  // `submitting` state from the render it was created in, which was `false`.
-  // A ref is shared mutable state every closure reads fresh, so setting it
-  // synchronously at the top of commit() is visible to the stale interval
-  // tick immediately, not just after the next render. React StrictMode
-  // double-invoking the setTimeLeft updater in dev made this worse, not the
-  // root cause.
   const commitGuardRef = useRef(false)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const roundNetRef = useRef(0)
+  const appliedItemIdsRef = useRef<Set<string>>(new Set())
+  const serveSeqRef = useRef(0)
 
-  // `roundLength(mode)` is the NOMINAL round size (20 normal / 10 rapid), but the round actually
-  // ends when the pool runs out: pickQuestion (lib/game/questions.ts) returns null once usedRef
-  // holds every item, and next() maps that straight to finish(). Course 8 has 14 approved live mcq
-  // items against a nominal 20, so the progress bar read "Question 14 of 20" and then jumped to
-  // results -- the count was a promise the pool could not keep. Bound it by what can actually be
-  // served. This is display only: scoring is per-answer and server-side, so `total` is not a
-  // security value and nothing here can widen the pool or alter a score.
-  const total = config ? Math.min(roundLength(config.mode), pool.length) : 0
+  const total = config ? roundLength(config.mode) : 0
   const isTime = config?.lever === 'time'
   const roundNo = session.roundsPlayed + 1
 
-  // Fetch the question pool (AI-generated from Neon, else seed) and initialise the round.
-  useEffect(() => {
-    if (!config) return
-    let cancelled = false
-    ;(async () => {
-      let p: Question[]
-      try {
-        const res = await fetch('/api/questions')
-        const data = await res.json()
-        if (data?.source === 'seed' && Array.isArray(data?.questions)) {
-          // The ONLY legitimate fallback to the client seed bank: /api/questions
-          // returns this exact shape unconditionally when getSql() is unconfigured
-          // (local dev, no course to be wrong about) -- a real signal read off the
-          // response, not a guess made because something else failed.
-          p = data.questions
-        } else if (res.ok && Array.isArray(data?.questions) && data.questions.length) {
-          p = data.questions
-        } else {
-          // HIGH 1 (adversarial review, 20 Aug 2026): a non-2xx / `ok:false` /
-          // empty body here is /api/questions' fail-closed 409 -- the student's
-          // subject couldn't be resolved, or every mcq for their course is
-          // unapproved or retired. Falling back to QUESTIONS here is exactly the
-          // corruption that route exists to prevent: /api/answer would score
-          // against seed ids that don't exist in content_items, and
-          // question_answered events would carry them into the research
-          // dataset. Surface the shortage instead of playing the round -- same
-          // posture as app/games/word/page.tsx's 'not enough term items' branch.
-          if (!cancelled) setShortage(true)
+  async function fetchQuestion(cfg: GameConfig, state: LeverState, currentRoundNo: number, answeredThisRound: number) {
+    const seq = ++serveSeqRef.current
+    setPhase('loading')
+    const { difficulty, timeLimit } = resolveLever(cfg, state, 'item')
+    try {
+      const params = new URLSearchParams({
+        session_id: sessionId,
+        round: String(currentRoundNo),
+        difficulty: String(difficulty),
+        mode: cfg.mode,
+      })
+      const res = await fetch(`/api/questions?${params.toString()}`)
+      const data = await res.json()
+      if (seq !== serveSeqRef.current) return
+      if (!res.ok || !data?.ok) {
+        if (data?.error === 'round exhausted') {
+          if (answeredThisRound === 0) {
+            setShortage(true)
+            abandonRound(currentRoundNo, { game_type: quizGameId(cfg.mode), mode: cfg.mode, lever: cfg.lever })
+            return
+          }
+          finish()
           return
         }
-      } catch {
-        // A thrown fetch/parse failure can't be told apart from a real
-        // shortage from here, and the genuine no-DB dev case never throws (it
-        // resolves 200 with source:'seed') -- fail closed rather than risk
-        // serving the seed bank against a real, scoped deployment.
-        if (!cancelled) setShortage(true)
+        setShortage(true)
+        abandonRound(currentRoundNo, { game_type: quizGameId(cfg.mode), mode: cfg.mode, lever: cfg.lever })
         return
       }
-      if (cancelled) return
-      // Change 1: starting difficulty/time limit come from the resolver, not a
-      // re-implemented `config.lever === 'adaptive' ? ... : ...` here.
-      const startState = initialLeverState(config)
-      const { difficulty: startDiff, timeLimit: startLimit } = resolveLever(config, startState)
-      usedRef.current = new Set()
-      const first = pickQuestion(p, startDiff, usedRef.current)
-      if (first) usedRef.current.add(first.question.id)
-      // time_limit is only meaningful (and only logged) for the time lever --
-      // resolveLever always returns a number, so the null-out here is a logging
-      // convention (db/schema.sql), not a re-decision of which lever is active.
-      limitRef.current = config.lever === 'time' ? startLimit : null
-      setPool(p)
-      setLeverState(startState)
-      setIndex(0)
-      setRound({ net: 0, potential: 0, correct: 0, wrong: 0, answered: 0, peakDifficulty: startDiff, bestTimeMs: null })
-      setQ(first?.question ?? null)
-      setDifficultyHonored(first?.difficultyHonored ?? false)
+      setQ({
+        id: data.itemId,
+        difficulty: data.difficulty,
+        stem: data.stem,
+        options: data.options,
+        topic: data.topic,
+        token: data.token,
+      })
+      setDifficultyHonored(typeof data.difficultyHonored === 'boolean' ? data.difficultyHonored : false)
       setPicked(null)
       setFeedback('none')
       setCorrectIndex(null)
       setLastDelta(0)
-      setTimeLeft(startLimit)
+      limitRef.current = cfg.lever === 'time' ? timeLimit : null
+      setTimeLeft(timeLimit)
       qStartRef.current = Date.now()
-      emit({ event_type: 'round_start', game_type: quizGameId(config.mode), mode: config.mode, lever: config.lever, round: roundNo, difficulty_level: startDiff })
-    })()
-    return () => { cancelled = true }
+      setPhase('playing')
+    } catch (err) {
+      if (seq !== serveSeqRef.current) return
+      console.error('quiz: question fetch failed', err)
+      setShortage(true)
+      abandonRound(currentRoundNo, { game_type: quizGameId(cfg.mode), mode: cfg.mode, lever: cfg.lever })
+    }
+  }
+
+  // Initialise the round when config becomes available.
+  useEffect(() => {
+    if (!config) return
+    const startState = initialLeverState(config)
+    const { difficulty: startDiff } = resolveLever(config, startState, 'item')
+    setLeverState(startState)
+    setRound({ net: 0, potential: 0, correct: 0, wrong: 0, answered: 0, peakDifficulty: startDiff, bestTimeMs: null })
+    roundNetRef.current = 0
+    appliedItemIdsRef.current = new Set()
+    emit({
+      event_type: 'round_start',
+      game_type: quizGameId(config.mode),
+      mode: config.mode,
+      lever: config.lever,
+      round: roundNo,
+      difficulty_level: startDiff,
+    })
+    void fetchQuestion(config, startState, roundNo, 0)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config])
 
@@ -175,16 +151,9 @@ export default function Quiz() {
     return () => clearTimeout(t)
   }, [config, router])
 
-  // Scores the answer server-side (package Q1) instead of comparing `i === q.answer`
-  // locally -- the client never holds an answer key to compare against in the first
-  // place. `selected` is null for a time-pressure timeout (no option chosen), which
-  // /api/answer scores as wrong without treating it as a validation error.
-  async function commit(selected: number | null) {
+  async function commit(selected: number | null, trigger: 'manual' | 'timeout' = 'manual') {
     if (feedback !== 'none' || commitGuardRef.current || !config || !q) return
     commitGuardRef.current = true
-    // Stop the countdown the instant a commit starts, not just when the effect
-    // cleanup eventually runs on the next render -- see the guard comment
-    // above (FIX 3).
     if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null }
     setSubmitting(true)
     const elapsed = Date.now() - qStartRef.current
@@ -194,11 +163,9 @@ export default function Quiz() {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           session_id: sessionId,
-          // The tab's own belief about who it's playing as -- never trusted as
-          // the identity to write, only a mismatch signal the server can use
-          // to null out attribution (package Q1 FIX 6, mirrors /api/events).
           client_student_id: studentId ?? undefined,
           item_id: q.id,
+          token: q.token,
           selected,
           game_type: quizGameId(config.mode),
           mode: config.mode,
@@ -207,37 +174,68 @@ export default function Quiz() {
           difficulty_level: leverState.difficulty,
           time_limit: limitRef.current,
           time_taken_ms: elapsed,
-          round_net_before: round.net,
+          round_net_before: roundNetRef.current,
         }),
       })
       const data = await res.json()
       if (!res.ok || !data?.ok) {
         console.error('quiz: /api/answer failed', data)
+        if (data?.retry === 'refetch') {
+          console.warn('quiz: token rejected, fetching fresh question', data)
+          void fetchQuestion(config, leverState, roundNo, round.answered)
+          return
+        }
+        if (data?.duplicate) {
+          const recorded = data as Partial<AnswerResult>
+          const dupCorrect = !!recorded.correct
+          const dupDelta = typeof recorded.pointsDelta === 'number' ? recorded.pointsDelta : 0
+          if (!appliedItemIdsRef.current.has(q.id)) {
+            appliedItemIdsRef.current.add(q.id)
+            roundNetRef.current = typeof recorded.netAfter === 'number' ? recorded.netAfter : roundNetRef.current + dupDelta
+            setRound((r) => ({
+              net: r.net + dupDelta,
+              potential: r.potential + (dupCorrect ? dupDelta : 0),
+              correct: r.correct + (dupCorrect ? 1 : 0),
+              wrong: r.wrong + (dupCorrect ? 0 : 1),
+              answered: r.answered + 1,
+              peakDifficulty: Math.max(r.peakDifficulty, leverState.difficulty),
+              bestTimeMs: r.bestTimeMs,
+            }))
+          }
+          setPhase('duplicateAnswer')
+        } else if (trigger === 'timeout') {
+          setPhase('timedOut')
+        } else {
+          setTimerResetKey((k) => k + 1)
+        }
         return
       }
-      const correct: boolean = data.correct
-      const delta: number = data.pointsDelta
-      setRound((r) => ({
-        net: r.net + delta,
-        potential: r.potential + (correct ? delta : 0),
-        correct: r.correct + (correct ? 1 : 0),
-        wrong: r.wrong + (correct ? 0 : 1),
-        answered: r.answered + 1,
-        peakDifficulty: Math.max(r.peakDifficulty, leverState.difficulty),
-        // isTime here is bookkeeping for the round summary (which lever's "best
-        // time" stat to fill in), not a difficulty/time DECISION -- it doesn't
-        // feed back into what the student is given, so it's exempt from the
-        // resolver like the header badge below.
-        bestTimeMs: correct && isTime ? (r.bestTimeMs == null ? elapsed : Math.min(r.bestTimeMs, elapsed)) : r.bestTimeMs,
-      }))
-      // Change 1: difficulty AND streak advance together through the resolver's
-      // partner function, instead of a separate setStreak + conditional setDifficulty.
-      setLeverState((prev) => advanceLeverState(config, prev, correct))
-      setCorrectIndex(typeof data.correctIndex === 'number' ? data.correctIndex : null)
-      setLastDelta(delta)
-      setFeedback(correct ? 'correct' : 'wrong')
+
+      const result = data as AnswerResult
+      if (!appliedItemIdsRef.current.has(q.id)) {
+        appliedItemIdsRef.current.add(q.id)
+        roundNetRef.current += result.pointsDelta
+        setRound((r) => ({
+          net: r.net + result.pointsDelta,
+          potential: r.potential + (result.correct ? result.pointsDelta : 0),
+          correct: r.correct + (result.correct ? 1 : 0),
+          wrong: r.wrong + (result.correct ? 0 : 1),
+          answered: r.answered + 1,
+          peakDifficulty: Math.max(r.peakDifficulty, leverState.difficulty),
+          bestTimeMs: result.correct && config.lever === 'time'
+            ? (r.bestTimeMs == null ? elapsed : Math.min(r.bestTimeMs, elapsed))
+            : r.bestTimeMs,
+        }))
+        setLeverState((prev) => advanceLeverState(config, prev, result.correct))
+      }
+      setCorrectIndex(typeof result.correctIndex === 'number' ? result.correctIndex : null)
+      setLastDelta(result.pointsDelta)
+      setFeedback(result.correct ? 'correct' : 'wrong')
+      setPhase('playing')
     } catch (err) {
       console.error('quiz: /api/answer request failed', err)
+      if (trigger === 'timeout') setPhase('timedOut')
+      else setTimerResetKey((k) => k + 1)
     } finally {
       commitGuardRef.current = false
       setSubmitting(false)
@@ -246,14 +244,11 @@ export default function Quiz() {
 
   // Timer (time-pressure mode). Timeout = wrong answer.
   useEffect(() => {
-    if (!config || config.lever !== 'time' || feedback !== 'none' || !q) return
+    if (phase !== 'playing' || !config || config.lever !== 'time' || feedback !== 'none' || !q) return
     const iv = setInterval(() => {
-      // Belt-and-suspenders on top of the ref guard inside commit(): if a
-      // manual answer is already in flight, never queue a fabricated timeout
-      // on top of it (FIX 3).
       if (commitGuardRef.current) return
       setTimeLeft((prev) => {
-        if (prev <= 1) { setPicked(-1); void commit(null); return 0 }
+        if (prev <= 1) { setPicked(-1); void commit(null, 'timeout'); return 0 }
         return prev - 1
       })
     }, 1000)
@@ -263,35 +258,31 @@ export default function Quiz() {
       if (timerRef.current === iv) timerRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config, feedback, q])
+  }, [phase, config, feedback, q, timerResetKey])
 
   function handleAnswer(i: number) {
-    if (feedback !== 'none' || commitGuardRef.current || !q) return
+    if (phase !== 'playing' || feedback !== 'none' || commitGuardRef.current || !q || submitting) return
     setPicked(i)
-    void commit(i)
+    void commit(i, 'manual')
+  }
+
+  function retryTimedOutSubmit() {
+    if (!config) return
+    void commit(picked, 'manual')
+  }
+
+  function continueAfterDuplicate() {
+    setFeedback('none')
+    next()
   }
 
   function next() {
     if (!config) return
-    const nextIndex = index + 1
-    if (nextIndex >= total) return finish()
-    // Change 1: next question's difficulty + time limit both come from the
-    // resolver, not a re-implemented `config.lever === 'adaptive' ? ... : ...`.
-    const { difficulty: targetDiff, timeLimit } = resolveLever(config, leverState)
-    const nq = pickQuestion(pool, targetDiff, usedRef.current)
-    if (!nq) return finish()
-    usedRef.current.add(nq.question.id)
-    // time_limit null-out is the same logging convention as the round-start site above.
-    limitRef.current = isTime ? timeLimit : null
-    setQ(nq.question)
-    setDifficultyHonored(nq.difficultyHonored)
-    setIndex(nextIndex)
-    setPicked(null)
-    setFeedback('none')
-    setCorrectIndex(null)
-    setLastDelta(0)
-    setTimeLeft(timeLimit)
-    qStartRef.current = Date.now()
+    if (round.answered >= total) {
+      finish()
+    } else {
+      void fetchQuestion(config, leverState, roundNo, round.answered)
+    }
   }
 
   function finish() {
@@ -305,21 +296,10 @@ export default function Quiz() {
   }
 
   function exit() {
-    // This round hasn't been committed via recordRound yet (that only happens in
-    // finish()), so roundNo — computed from session.roundsPlayed the same way
-    // round_start above was — is the only correct number here. See app/results/page.tsx
-    // for the already-committed counterpart, which reads it off lastRound instead.
-    // Mid-round exit -> abandonRound (lib/game/game-context.tsx), not a bare emit --
-    // this is the abandonment case, not a decline-after-offer.
     abandonRound(roundNo, { game_type: config ? quizGameId(config.mode) : null, mode: config?.mode ?? null, lever: config?.lever ?? null })
     router.push('/')
   }
 
-  // HIGH 1: refuse to play rather than fall back to the seed bank -- see the
-  // pool-fetch effect. Same error-banner structure and copy convention as
-  // app/games/word/page.tsx's 'setup' phase and app/games/connections/page.tsx's
-  // boardError, adapted to quiz's simpler single-screen layout (no in-page
-  // setup/Start step to fall back to -- game-setup/page.tsx already ran).
   if (shortage) {
     return (
       <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
@@ -336,11 +316,84 @@ export default function Quiz() {
     )
   }
 
-  if (!config || !q) {
-    return <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 grid place-items-center"><p className="text-slate-500">Preparing round…</p></main>
+  if (phase === 'timedOut') {
+    return (
+      <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
+        <div className="mx-auto max-w-2xl">
+          <div className="flex justify-center mb-8">
+            <div className="relative">
+              <div className="absolute inset-0 bg-red-500/30 blur-2xl rounded-full w-32 h-32 mx-auto animate-pulse" />
+              <AlertTriangle className="w-20 h-20 text-red-400 relative z-10" />
+            </div>
+          </div>
+          <div className="text-center mb-8">
+            <h1 className="text-3xl font-black text-white mb-2">Time ran out, and it didn&apos;t save</h1>
+            <p className="text-slate-400">
+              The clock hit zero, but the answer couldn&apos;t be recorded.
+              Retry the submission, or exit to end this round.
+            </p>
+          </div>
+          <button
+            onClick={retryTimedOutSubmit}
+            disabled={submitting}
+            className="w-full group relative overflow-hidden rounded-2xl bg-gradient-to-r from-orange-500 to-red-600 p-1 shadow-xl hover:shadow-2xl transition-all duration-300 disabled:opacity-60 mb-4"
+          >
+            <div className="relative bg-gradient-to-r from-orange-500/95 to-red-600/95 rounded-xl px-6 py-4">
+              <p className="font-black text-white text-center text-lg">{submitting ? 'Retrying…' : 'Retry Submit'}</p>
+            </div>
+          </button>
+          <button
+            onClick={exit}
+            className="w-full px-6 py-3 rounded-xl bg-slate-800/50 border border-slate-700/50 text-slate-300 font-semibold hover:bg-slate-700/50 transition-colors"
+          >
+            Exit to Dashboard
+          </button>
+        </div>
+      </main>
+    )
   }
 
-  const progress = ((index + 1) / total) * 100
+  if (phase === 'duplicateAnswer') {
+    return (
+      <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
+        <div className="mx-auto max-w-2xl">
+          <div className="flex justify-center mb-8">
+            <div className="relative">
+              <div className="absolute inset-0 bg-amber-500/30 blur-2xl rounded-full w-32 h-32 mx-auto animate-pulse" />
+              <AlertTriangle className="w-20 h-20 text-amber-400 relative z-10" />
+            </div>
+          </div>
+          <div className="text-center mb-8">
+            <h1 className="text-3xl font-black text-white mb-2">That one already went through</h1>
+            <p className="text-slate-400">
+              The submission landed after the original answer was already recorded. Moving on picks up where the round left off.
+            </p>
+          </div>
+          <button
+            onClick={continueAfterDuplicate}
+            className="w-full group relative overflow-hidden rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 p-1 shadow-xl hover:shadow-2xl transition-all duration-300 mb-4"
+          >
+            <div className="relative bg-gradient-to-r from-emerald-500 to-teal-600 rounded-xl px-6 py-4">
+              <p className="font-black text-white text-center text-lg">Continue</p>
+            </div>
+          </button>
+          <button
+            onClick={exit}
+            className="w-full px-6 py-3 rounded-xl bg-slate-800/50 border border-slate-700/50 text-slate-300 font-semibold hover:bg-slate-700/50 transition-colors"
+          >
+            Exit to Dashboard
+          </button>
+        </div>
+      </main>
+    )
+  }
+
+  if (!config || !q || phase === 'loading') {
+    return <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 grid place-items-center"><p className="text-slate-500">Preparing question…</p></main>
+  }
+
+  const questionNo = Math.min(round.answered + 1, total)
+  const progress = (questionNo / total) * 100
 
   return (
     <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
@@ -356,16 +409,6 @@ export default function Quiz() {
               <p className="text-slate-400 text-xs uppercase font-semibold">Score</p>
               <p className={`text-2xl font-black ${round.net < 0 ? 'text-red-300' : 'text-emerald-300'}`}>{round.net}</p>
             </div>
-            {/* This branch is presentation, not a difficulty/time DECISION -- it only
-                chooses which stat to display (clock vs. level); the values shown
-                (timeLeft, leverState.difficulty) already came from the resolver
-                above. Exempt from the Change 1 routing requirement for that reason.
-                The Level badge is further gated on difficultyHonored -- leverState.
-                difficulty ramps regardless, but pickQuestion (lib/game/questions.ts)
-                only actually rank-picks by it once enough calibrated MCQs exist, so
-                showing "Level N" otherwise would tell the student an adaptivity
-                signal changed what they were served when it did not. Hidden rather
-                than shown-but-wrong when not honoured, mirroring app/games/word/page.tsx. */}
             {isTime ? (
               <div className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-all ${timeLeft <= 3 ? 'bg-red-500/20 border border-red-500/40' : 'bg-slate-800/50 border border-slate-700/50'}`}>
                 <Clock className={`w-4 h-4 ${timeLeft <= 3 ? 'text-red-400 animate-pulse' : 'text-slate-400'}`} />
@@ -383,7 +426,7 @@ export default function Quiz() {
         {/* Progress */}
         <div className="mb-8">
           <div className="flex justify-between items-center mb-2">
-            <p className="text-slate-400 text-xs uppercase font-semibold">Question {index + 1} of {total}</p>
+            <p className="text-slate-400 text-xs uppercase font-semibold">Question {questionNo} of {total}</p>
             <p className="text-slate-400 text-xs">{Math.round(progress)}%</p>
           </div>
           <div className="h-2 bg-slate-800 rounded-full overflow-hidden border border-slate-700/50">
@@ -401,8 +444,6 @@ export default function Quiz() {
         <div className="space-y-3 mb-8">
           {q.options.map((option, i) => {
             const isSelected = picked === i
-            // Only known once /api/answer replies -- safe to reveal AFTER the
-            // answer is committed, never before (package Q1).
             const isCorrect = i === correctIndex
             let cls = 'bg-slate-800/50 border-slate-700/50 hover:border-slate-600/50 text-slate-200'
             if (feedback !== 'none') {
@@ -414,7 +455,7 @@ export default function Quiz() {
               <button
                 key={i}
                 onClick={() => handleAnswer(i)}
-                disabled={feedback !== 'none' || submitting}
+                disabled={feedback !== 'none' || submitting || phase !== 'playing'}
                 className={`w-full rounded-xl border p-4 transition-all duration-300 ${cls} ${feedback === 'none' ? 'cursor-pointer hover:shadow-lg' : 'cursor-default'}`}
               >
                 <div className="flex items-center gap-4">
@@ -433,8 +474,6 @@ export default function Quiz() {
           <div className="space-y-4">
             <div className={`rounded-xl p-4 border text-center ${feedback === 'correct' ? 'bg-emerald-600/20 border-emerald-500/40' : 'bg-red-600/20 border-red-500/40'}`}>
               <p className={`font-black text-lg ${feedback === 'correct' ? 'text-emerald-300' : 'text-red-300'}`}>
-                {/* lastDelta is what /api/answer actually recorded -- rendered verbatim
-                    rather than re-derived from an imported constant (package Q1). */}
                 {feedback === 'correct'
                   ? `🎉 Correct! +${lastDelta}`
                   : (picked === -1 ? `⏱ Time up! ${lastDelta < 0 ? `−${Math.abs(lastDelta)}` : lastDelta}` : `❌ Wrong ${lastDelta < 0 ? `−${Math.abs(lastDelta)}` : lastDelta}`)}
@@ -443,7 +482,7 @@ export default function Quiz() {
             <button onClick={next} className="w-full group relative overflow-hidden rounded-xl bg-gradient-to-r from-blue-600 to-cyan-600 p-1 shadow-lg hover:shadow-2xl transition-all duration-300">
               <div className="absolute inset-0 bg-gradient-to-r from-blue-500 to-cyan-500 opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
               <div className="relative bg-gradient-to-r from-blue-600 to-cyan-600 rounded-lg px-6 py-3">
-                <p className="font-black text-white text-center">{index === total - 1 ? 'See Results' : 'Next Question'}</p>
+                <p className="font-black text-white text-center">{round.answered >= total ? 'See Results' : 'Next Question'}</p>
               </div>
             </button>
           </div>

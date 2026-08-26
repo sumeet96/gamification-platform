@@ -67,16 +67,10 @@ test('word/question: the per-round "already answered" exclusion no longer filter
   assert.ok(block.includes("game_type = 'choose-word'"), 'must still scope to this game')
 })
 
-// Quiz only (app/api/answer/route.ts) -- UNCHANGED by package 1: its insert
-// must still carry a `where not exists` guard, scoped to (session_id, round,
-// content_item_id) with no student_id component, so a prior commit under ANY
-// student_id (including null) blocks a second commit for the same item in
-// the same round -- defence in depth alongside (not a replacement for)
-// db/034's draft index widening. app/api/word/answer/route.ts is covered
-// separately below -- it no longer has a NOT EXISTS guard at all.
-const ANSWER_COMMIT_ROUTES = [
-  { rel: 'app/api/answer/route.ts', gameTypeLiteral: '${gameId}' },
-]
+// Package 2: quiz (app/api/answer/route.ts) has now also migrated to
+// db/035's events_answer_nonce_uidx (covered in tests/quiz-token-anchor.test.ts),
+// so neither route retains the legacy NOT EXISTS guard.
+const ANSWER_COMMIT_ROUTES: Array<{ rel: string; gameTypeLiteral: string }> = []
 
 for (const { rel, gameTypeLiteral } of ANSWER_COMMIT_ROUTES) {
   test(`${rel}: the answer-commit insert carries a session+round+item NOT EXISTS guard with no student_id component`, () => {

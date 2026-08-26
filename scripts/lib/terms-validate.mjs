@@ -246,10 +246,15 @@ function checkSourceLeak(item) {
 
 // Mirrors questions-validate.mjs's checkProvenance. Unlike the MCQ validator, `page` is always a
 // required field here (the generator schema demands it), so the check always runs.
-function checkProvenance(item, ignorePages) {
+function checkProvenance(item, ignorePages = new Set()) {
+  const ignore = ignorePages instanceof Set ? ignorePages : new Set(ignorePages)
+  if (item.locator && typeof item.locator === 'string' && item.locator.trim().length > 0) {
+    // If it carries a locator, provenance is satisfied and pages don't apply.
+    return null
+  }
   const value = item.page
-  if (!Number.isInteger(value) || value <= 0) return { rule: 'provenance', quote: `page=${JSON.stringify(value)}` }
-  if (ignorePages.has(value)) return { rule: 'provenance', quote: `page ${value} is in ignorePages` }
+  if (!Number.isInteger(value) || value <= 0) return { rule: 'provenance', quote: `page=${JSON.stringify(value)} and locator is absent` }
+  if (ignore.has(value)) return { rule: 'provenance', quote: `page ${value} is in ignorePages` }
   return null
 }
 

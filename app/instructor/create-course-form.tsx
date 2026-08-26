@@ -1,7 +1,7 @@
 'use client'
 
-import { useState } from 'react'
-import { useFormState, useFormStatus } from 'react-dom'
+import { useState, useActionState } from 'react'
+import { useFormStatus } from 'react-dom'
 import { createCourse } from './actions'
 import { Plus, Users, KeyRound } from 'lucide-react'
 import GlassPanel from '@/components/GlassPanel'
@@ -21,7 +21,7 @@ function SubmitButton() {
 }
 
 export default function CreateCourseForm() {
-  const [state, formAction] = useFormState(createCourse, null)
+  const [state, formAction] = useActionState(createCourse, null)
   const [isOpen, setIsOpen] = useState(false)
 
   if (!isOpen) {
