@@ -2,7 +2,8 @@
 
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { User, Mail, Lock, Phone, Calendar, Award, ArrowRight, ChevronLeft, KeyRound } from 'lucide-react'
+import Link from 'next/link'
+import { User, Mail, Lock, Phone, Calendar, Award, ArrowRight, ChevronLeft, KeyRound, Info } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
 
 export default function Signup() {
@@ -125,6 +126,25 @@ export default function Signup() {
               {role === 'student' ? 'Join your course and start earning points' : 'Manage your courses and content'}
             </p>
           </div>
+        </div>
+
+        {/* Why the join code and roll number below are not optional. A student
+            who is refused here otherwise has no way to tell a bug from a closed
+            door, and no address to ask at. /about is public to signed-out and
+            signed-in readers alike (lib/site/public-routes.ts). */}
+        <div className="rounded-xl bg-slate-800/40 border border-slate-700/50 px-4 py-3 mb-8 flex gap-3">
+          <Info className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <p className="text-sm text-slate-400 leading-relaxed">
+            Accounts are limited to students enrolled in the course, so you will need the join code
+            and a roll number that is on your instructor&apos;s class list.{' '}
+            <Link
+              href="/about#access"
+              className="text-emerald-400 hover:text-emerald-300 transition-colors font-semibold"
+            >
+              Why this is restricted, and how to reach me
+            </Link>
+            .
+          </p>
         </div>
 
         {/* Form */}
@@ -458,13 +478,21 @@ export default function Signup() {
               />
               <span className="text-slate-400 text-sm leading-relaxed">
                 I agree to the{' '}
-                <a href="#" className="text-emerald-400 hover:text-emerald-300 transition-colors">
-                  Terms of Service
-                </a>
-                {' '}and{' '}
-                <a href="#" className="text-emerald-400 hover:text-emerald-300 transition-colors">
-                  Privacy Policy
-                </a>
+                <Link
+                  href="/about#terms"
+                  target="_blank"
+                  className="text-emerald-400 hover:text-emerald-300 transition-colors"
+                >
+                  terms of use
+                </Link>
+                {' '}and I have read{' '}
+                <Link
+                  href="/about#data"
+                  target="_blank"
+                  className="text-emerald-400 hover:text-emerald-300 transition-colors"
+                >
+                  what data this study collects
+                </Link>
               </span>
             </label>
 
@@ -479,7 +507,14 @@ export default function Signup() {
                   required
                 />
                 <span className="text-slate-400 text-sm leading-relaxed">
-                  I agree that my gameplay data may be used in anonymized research.
+                  I agree that my gameplay data may be used in anonymized research.{' '}
+                  <Link
+                    href="/about#data"
+                    target="_blank"
+                    className="text-emerald-400 hover:text-emerald-300 transition-colors"
+                  >
+                    What this means
+                  </Link>
                 </span>
               </label>
             )}

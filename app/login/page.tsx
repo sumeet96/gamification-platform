@@ -2,7 +2,8 @@
 
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { Mail, Lock, ArrowRight } from 'lucide-react'
+import Link from 'next/link'
+import { Mail, Lock, ArrowRight, Info } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
 
 export default function Login() {
@@ -57,6 +58,27 @@ export default function Login() {
           </p>
         </div>
 
+        {/* Restricted-access notice. /login is the ONLY page an unauthenticated
+            visitor ever reaches -- proxy.ts redirects everything else here -- so
+            without this the entire public face of the project was a sign-in form
+            captioned "Welcome Back", telling a stranger nothing about what this
+            is or why they cannot get in. The full explanation lives on /about,
+            which is public to signed-in and signed-out readers alike. */}
+        <div className="rounded-xl bg-slate-800/40 border border-slate-700/50 px-4 py-3 mb-6 flex gap-3">
+          <Info className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <p className="text-sm text-slate-400 leading-relaxed">
+            This is a closed research pilot, open only to students enrolled in the course.
+            Signing up needs a join code and a roll number from your instructor.{' '}
+            <Link
+              href="/about"
+              className="text-emerald-400 hover:text-emerald-300 transition-colors font-semibold"
+            >
+              Read why, or get in touch
+            </Link>
+            .
+          </p>
+        </div>
+
         {/* Form */}
         <form onSubmit={handleSubmit} className="space-y-4 mb-6">
           {/* Error */}
@@ -108,9 +130,15 @@ export default function Login() {
               <input type="checkbox" className="w-4 h-4 rounded accent-emerald-500" />
               <span className="text-slate-400">Remember me</span>
             </label>
-            <a href="#" className="text-emerald-400 hover:text-emerald-300 transition-colors">
+            {/* There is no self-serve password reset -- resets are done by hand.
+                This used to be href="#", which looks like a working link and is
+                not one. It now goes to the contact block on /about. */}
+            <Link
+              href="/about#contact"
+              className="text-emerald-400 hover:text-emerald-300 transition-colors"
+            >
               Forgot password?
-            </a>
+            </Link>
           </div>
 
           {/* Sign In Button */}
@@ -150,14 +178,15 @@ export default function Login() {
 
         {/* Footer */}
         <p className="text-center text-slate-500 text-xs mt-8">
-          By signing in, you agree to our{' '}
-          <a href="#" className="text-emerald-400 hover:text-emerald-300 transition-colors">
-            Terms of Service
-          </a>
+          By signing in, you agree to the{' '}
+          <Link href="/about#terms" className="text-emerald-400 hover:text-emerald-300 transition-colors">
+            terms of use
+          </Link>
           {' '}and{' '}
-          <a href="#" className="text-emerald-400 hover:text-emerald-300 transition-colors">
-            Privacy Policy
-          </a>
+          <Link href="/about#data" className="text-emerald-400 hover:text-emerald-300 transition-colors">
+            how this study uses your data
+          </Link>
+          .
         </p>
       </div>
     </main>

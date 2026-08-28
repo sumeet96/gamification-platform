@@ -2,6 +2,7 @@
 
 import { getSql } from '@/lib/db/client'
 import { getCurrentInstructor } from '@/lib/auth/current-instructor'
+import { TEST_PUPIL_NAME, TEST_PUPIL_ROLL } from '@/lib/identity/test-pupil'
 import { revalidatePath } from 'next/cache'
 
 export async function createCourse(prevState: any, formData: FormData) {
@@ -25,10 +26,32 @@ export async function createCourse(prevState: any, formData: FormData) {
   }
 
   try {
-    await sql`
+    const [created] = await sql`
       insert into courses (instructor_id, name, join_code)
       values (${instructor.id}, ${name}, ${joinCode})
+      returning id
     `
+
+    // Seed the reserved test pupil onto the new course's roster. db/037 does
+    // this for courses that already existed; this covers every course made
+    // after it. Without it, a fresh course cannot be tested end-to-end without
+    // hand-inserting a throwaway roster row -- which is how the pilot database
+    // ended up with three unmarked dummy students.
+    //
+    // Deliberately NOT inside the same statement as the course insert, and
+    // deliberately swallowing its own failure: a course that exists without its
+    // test row is a minor inconvenience to me, whereas an instructor whose
+    // course creation fails because of a testing convenience is a real problem
+    // during the pilot. The row can always be added later by re-running db/037.
+    try {
+      await sql`
+        insert into course_roster (course_id, roll_number, full_name, added_by)
+        values (${created.id}, ${TEST_PUPIL_ROLL}, ${TEST_PUPIL_NAME}, null)
+        on conflict (course_id, roll_number) do nothing
+      `
+    } catch {
+      // Intentionally ignored -- see above. The course itself is committed.
+    }
   } catch (err: any) {
     if (err.code === '23505') {
       return { error: 'That join code is already in use by another course.' }
