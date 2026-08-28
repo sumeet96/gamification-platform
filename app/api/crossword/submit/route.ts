@@ -1,7 +1,7 @@
 import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
 import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
-import { getCurrentStudent, getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArm, resolveActiveCourseIdUncached, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever } from '@/lib/game/experimental-arm'
 import {
   readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS,
@@ -611,18 +611,12 @@ export async function POST(req: Request) {
           session_id: sessionId,
           board_id: tokenPayload.boardId,
         })
-        let retryCourseId: string | null = null
-        try {
-          const retryRows = (await sql`
-            select course_id from course_enrollments
-            where student_id = ${studentIdForInsert}
-            order by enrolled_at asc
-            limit 1
-          `) as Array<{ course_id: number | string }>
-          retryCourseId = retryRows.length > 0 ? String(retryRows[0].course_id) : null
-        } catch (retryErr) {
-          console.error('crossword/submit: abandon-path course-resolution retry failed', retryErr)
-        }
+        // Was an inlined copy of the resolver's own SELECT. It is now a call
+        // into the same module, because the ordering that picks a student's
+        // ACTIVE course (rather than their oldest) must have exactly one
+        // definition -- a second copy drifts silently and attributes the event
+        // to a course the student was not playing.
+        const retryCourseId = await resolveActiveCourseIdUncached(studentIdForInsert)
         if (retryCourseId) {
           courseId = retryCourseId
         } else {

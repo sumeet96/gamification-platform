@@ -36,6 +36,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 
 const ROUTE = 'app/api/crossword/submit/route.ts'
 const src = readFileSync(ROUTE, 'utf8')
@@ -67,11 +68,39 @@ test('the abandon-path retry is an independent query, not a second call to the c
   const block = src.match(/if \(courseResult\.reason === 'error' && isAbandonComplete\) \{([\s\S]*?)\n      \} else \{/)
   assert.ok(block)
   const body = block![1]
-  assert.match(body, /select course_id from course_enrollments/,
-    'the retry must run its own course_enrollments lookup')
+  // This used to assert the retry contained a literal `select course_id from
+  // course_enrollments` -- an inlined copy of the resolver's own SELECT. That
+  // copy was deliberately removed: the ordering that picks a student's ACTIVE
+  // course (rather than merely their oldest) must have exactly one definition,
+  // or the retry silently attributes the event to a course the student was not
+  // playing. The invariant was never "inline the SQL"; it was "run a real
+  // second query instead of replaying a memoized rejection".
+  assert.match(body, /resolveActiveCourseIdUncached\(/,
+    'the retry must go through the uncached resolver, which runs a genuine second query')
   assert.doesNotMatch(body, /resolveCurrentStudentCourseId\(\)/,
     'resolveCurrentStudentCourseId is wrapped in React cache() (lib/auth/current-student.ts) -- calling ' +
     'it again in the same request replays the SAME cached rejection instantly, it is not a real retry')
+})
+
+test('resolveActiveCourseIdUncached really is uncached, or the retry above is not a retry', () => {
+  // The whole abandon-path fallback rests on this. If someone later wraps this
+  // export in cache() for consistency with its neighbours, the retry silently
+  // becomes a no-op replaying the first failure, and board_complete rows start
+  // losing attribution again -- with every other test here still green.
+  const resolverSrc = readFileSync(
+    fileURLToPath(new URL('../lib/auth/current-student.ts', import.meta.url)),
+    'utf8'
+  )
+  const decl = resolverSrc.match(/export async function resolveActiveCourseIdUncached[\s\S]*?\n\}/)
+  assert.ok(decl, 'lib/auth/current-student.ts must export resolveActiveCourseIdUncached')
+  assert.doesNotMatch(decl![0], /\bcache\(/,
+    'resolveActiveCourseIdUncached must NOT be wrapped in React cache() -- being uncached is its whole purpose')
+  // And it must honour the active-course preference exactly like the cached
+  // path, or the two disagree about which course is active.
+  assert.ok(
+    decl![0].includes('order by (course_id::text = ${requested}) desc, enrolled_at asc'),
+    'the uncached resolver must use the same active-course ordering as resolveActiveEnrollment'
+  )
 })
 
 test('a still-failed abandon-path retry nulls student_id, never leaving student_id set with course_id null', () => {

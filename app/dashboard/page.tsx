@@ -3,6 +3,7 @@ import GlassPanel from '@/components/GlassPanel'
 import StatCard from '@/components/StatCard'
 import GameTile from '@/components/GameTile'
 import LogoutButton from '@/components/LogoutButton'
+import CourseSwitcher, { type EnrolledCourse } from '@/components/CourseSwitcher'
 import { GAME_REGISTRY, type GameEntry } from '@/lib/games/registry'
 // Server Component reading straight from the route handlers' own exported GET
 // functions — not fetch('/api/stats') over HTTP. Both handlers already derive
@@ -13,7 +14,7 @@ import { GAME_REGISTRY, type GameEntry } from '@/lib/games/registry'
 import { GET as getStats } from '@/app/api/stats/route'
 import { GET as getMe } from '@/app/api/auth/me/route'
 import { getSql } from '@/lib/db/client'
-import { BookOpen } from 'lucide-react'
+import { getCurrentStudentCourseId } from '@/lib/auth/current-student'
 
 interface StatsOk {
   ok: true
@@ -176,25 +177,38 @@ export default async function DashboardPage() {
   // was kept, and the gap between them is what negative marking actually cost.
   const gap = stats.gross - stats.net
 
-  // Fetch the enrolled course
+  // Every course this student is enrolled in -- no longer `limit 1`. A student
+  // at XLRI takes several electives, and the platform now lets one account hold
+  // all of them (app/api/courses/join/route.ts).
+  //
+  // Which one is ACTIVE is not decided here. resolveCurrentStudentCourseId()
+  // (lib/auth/current-student.ts) is the single authority, reading the
+  // active-course cookie and validating it against these same rows; this page
+  // asks it rather than re-deriving, so the switcher can never show a different
+  // course from the one the game routes are actually serving.
   const sql = getSql()
-  let courseName = 'Your Course'
-  let courseCode = ''
+  let courses: EnrolledCourse[] = []
+  let activeCourseId: string | null = null
   if (sql && meData.ok) {
     try {
       const enrollRes = await sql`
-        select c.name, c.join_code
+        select c.id, c.name, c.join_code
         from course_enrollments ce
         join courses c on c.id = ce.course_id
         where ce.student_id = ${meData.id}
-        limit 1
+        order by ce.enrolled_at asc
       `
-      if (enrollRes.length > 0) {
-        courseName = enrollRes[0].name
-        courseCode = enrollRes[0].join_code
-      }
+      // The Neon driver types rows as Record<string, any>, so the shape is
+      // asserted here rather than in the callback parameter.
+      courses = (enrollRes as Array<{ id: number | string; name: string; join_code: string }>).map((r) => ({
+        id: String(r.id),
+        name: r.name,
+        joinCode: r.join_code,
+      }))
+      activeCourseId = await getCurrentStudentCourseId()
     } catch (e) {
-      // Ignore if DB fails
+      // Ignore if DB fails -- the switcher simply renders nothing, and every
+      // game route fails closed on its own course resolution anyway.
     }
   }
 
@@ -210,12 +224,7 @@ export default async function DashboardPage() {
       <div className="mx-auto max-w-5xl">
         <div className="mb-8">
           <div className="flex justify-between items-center mb-4">
-            {courseCode ? (
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-sm font-semibold">
-                <BookOpen className="w-4 h-4" />
-                {courseName} <span className="opacity-60">({courseCode})</span>
-              </div>
-            ) : <div />}
+            <CourseSwitcher courses={courses} activeCourseId={activeCourseId} />
             <LogoutButton />
           </div>
           <div className="text-center">

@@ -83,8 +83,17 @@ test('deriveGamesState - building >= 10m is games_stalled', () => {
 })
 
 test('deriveGamesState - building just under the 10m boundary', () => {
-  const started = Date.now() - (10 * 60 * 1000 - 1)
-  assert.equal(deriveGamesState('building', new Date(started).toISOString(), Date.now()), 'building')
+  // `now` is read ONCE and passed to both sides. It used to call Date.now()
+  // twice -- once to build `started` at 1ms under the boundary, once as the
+  // comparison instant -- so any millisecond of scheduling jitter between the
+  // two pushed the elapsed time to exactly 10m and the assertion flipped to
+  // 'games_stalled'. It passed in isolation and failed intermittently under the
+  // full parallel suite, which is the worst possible failure mode: a red run
+  // that looks like a real defect and vanishes on re-run. The 1ms boundary is
+  // the point of the test, so the fix is to freeze the clock, not to widen it.
+  const now = Date.now()
+  const started = now - (10 * 60 * 1000 - 1)
+  assert.equal(deriveGamesState('building', new Date(started).toISOString(), now), 'building')
 })
 
 // HIGH 1b (review fix): 'pending' must share 'building's staleness branch, or a dead self-trigger

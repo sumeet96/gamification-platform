@@ -5,6 +5,7 @@
 import { cache } from 'react'
 import { cookies } from 'next/headers'
 import { readSession, SESSION_COOKIE } from './session'
+import { ACTIVE_COURSE_COOKIE, activeCourseSqlParam, parseActiveCourseCookie } from './active-course'
 import { getSql } from '@/lib/db/client'
 import { normalizeArm, type ExperimentalArm } from '@/lib/game/experimental-arm'
 
@@ -25,54 +26,104 @@ export const getCurrentStudent = cache(async (): Promise<{ id: string } | null> 
   return session ? { id: session.id } : null
 })
 
-/** The signed-in student's randomised experimental arm, read straight from
- *  course_enrollments.experimental_arm (db/022_add_instructors_and_courses.sql)
- *  -- never a cookie claim, never a request body. The arm lives on the
- *  enrollment row, not on `students` (there is no such column there; the
- *  table maps a student to a course AND their assigned lever together), so
- *  this joins through student id the same way app/dashboard/page.tsx's course
- *  lookup does.
+/** The signed-in student's ACTIVE enrollment: which course they are currently
+ *  playing, and the experimental arm drawn for that enrollment.
  *
- *  `order by enrolled_at asc` is load-bearing, not cosmetic: `limit 1` with no
- *  ordering returns an arbitrary row, so a student enrolled in two courses
- *  would get a NON-DETERMINISTIC arm between calls -- fine today with one
- *  course per student, silently wrong the moment that stops being true, and
- *  the kind of thing that corrupts a dataset without ever failing.
+ *  ONE QUERY, RETURNING BOTH, ON PURPOSE.
  *
- *  Assigned once at signup (lib/game/experimental-arm.server.ts) and never
- *  re-drawn; this is the only server-authoritative read path for it, so every
- *  caller that needs a student's arm goes through here instead of trusting
- *  anything the client claims. Returns null on no session, no DB, no
- *  enrollment row, a query error, or an unrecognised value -- callers must
- *  treat null as "not assigned", never silently default to a lever.
+ *  These used to be two independent lookups, each doing
+ *  `order by enrolled_at asc limit 1`, and both carried a comment saying a
+ *  student in two courses would be silently wrong. Now that a student CAN be in
+ *  two courses and can switch between them, separate lookups are not merely
+ *  imprecise, they are a correctness bug: the two queries could return a course
+ *  from one enrollment and an arm from another, so a round would be served from
+ *  one course's content and scored under a different course's time dose. The
+ *  arm and the course are one fact about one enrollment row, so they are read
+ *  as one row, once.
  *
- *  The query is wrapped because callers depend on this returning rather than
- *  throwing: app/api/crossword/board/route.ts awaits it inside a handler whose
- *  own contract is that it "fails open to the base window, never blocks
- *  serving the board". An unguarded throw here would break that promise and
- *  take the whole board fetch down on a transient Neon error. */
-export const getCurrentStudentArm = cache(async (): Promise<ExperimentalArm | null> => {
-  const current = await getCurrentStudent()
-  if (!current) return null
+ *  HOW THE ACTIVE COURSE IS CHOSEN
+ *
+ *  The `active_course` cookie expresses a preference; this query decides
+ *  whether it is true. The ordering puts the requested course first IF the
+ *  student is actually enrolled in it, and otherwise falls back to their oldest
+ *  enrollment -- which is exactly the pre-multi-course behaviour, so a student
+ *  with no cookie, a stale cookie, or a forged one is served precisely what
+ *  they were served before this existed. The cookie is never used as anything
+ *  but a sort key over rows already filtered by `student_id = <session id>`;
+ *  see lib/auth/active-course.ts for why it is deliberately unsigned.
+ *
+ *  Returns null on no session, no DB, no enrollment, or a query error. Callers
+ *  must fail closed on null and never fall back to an unscoped serve. */
+const resolveActiveEnrollment = cache(
+  async (): Promise<
+    | { ok: true; courseId: string; arm: ExperimentalArm | null }
+    | { ok: false; reason: 'no-session' | 'no-enrollment' | 'error' }
+  > => {
+    const current = await getCurrentStudent()
+    if (!current) return { ok: false, reason: 'no-session' }
 
-  const sql = getSql()
-  if (!sql) return null
+    const sql = getSql()
+    if (!sql) {
+      console.error('resolveActiveEnrollment: no DB configured, refusing to resolve a course')
+      return { ok: false, reason: 'error' }
+    }
 
-  try {
-    const rows = (await sql`
-      select experimental_arm from course_enrollments
-      where student_id = ${current.id}
-      order by enrolled_at asc
-      limit 1
-    `) as Array<{ experimental_arm: string }>
+    const jar = await cookies()
+    const requested = activeCourseSqlParam(parseActiveCourseCookie(jar.get(ACTIVE_COURSE_COOKIE)?.value))
 
-    return normalizeArm(rows[0]?.experimental_arm)
-  } catch (err) {
-    // Loud, not silent: a lookup failure means this round is logged as
-    // unassigned, which is a data-quality event an analyst needs to know about.
-    console.error('getCurrentStudentArm: enrollment lookup failed, treating as unassigned', err)
-    return null
+    try {
+      const rows = (await sql`
+        select course_id, experimental_arm
+          from course_enrollments
+         where student_id = ${current.id}
+         order by (course_id::text = ${requested}) desc, enrolled_at asc
+         limit 1
+      `) as Array<{ course_id: number | string; experimental_arm: string }>
+
+      if (rows.length === 0) {
+        console.warn('resolveActiveEnrollment: student has no enrollment, refusing to resolve a course', {
+          student_id: current.id,
+        })
+        return { ok: false, reason: 'no-enrollment' }
+      }
+
+      return {
+        ok: true,
+        courseId: String(rows[0].course_id),
+        arm: normalizeArm(rows[0].experimental_arm),
+      }
+    } catch (err) {
+      // Loud, not silent -- a lookup failure must never be mistaken for
+      // "resolved to nothing to filter on"; it has to read as an actual failure
+      // that callers refuse on.
+      console.error('resolveActiveEnrollment: enrollment lookup failed', err)
+      return { ok: false, reason: 'error' }
+    }
   }
+)
+
+/** The signed-in student's randomised experimental arm for the course they are
+ *  currently playing -- read straight from course_enrollments.experimental_arm,
+ *  never a cookie claim, never a request body.
+ *
+ *  The arm lives on the enrollment, not on `students` (there is no such column
+ *  there), so a student in two courses has two independent draws and this
+ *  returns the one belonging to their ACTIVE course. That is why it delegates
+ *  to resolveActiveEnrollment rather than running its own query -- see there.
+ *
+ *  Assigned once per enrollment and never re-drawn; this is the only
+ *  server-authoritative read path, so every caller that needs a student's arm
+ *  goes through here instead of trusting anything the client claims. Returns
+ *  null on no session, no DB, no enrollment row, a query error, or an
+ *  unrecognised value -- callers must treat null as "not assigned", never
+ *  silently default to a lever.
+ *
+ *  Returns rather than throws, because callers depend on that:
+ *  app/api/crossword/board/route.ts awaits it inside a handler whose contract
+ *  is that it "fails open to the base window, never blocks serving the board". */
+export const getCurrentStudentArm = cache(async (): Promise<ExperimentalArm | null> => {
+  const result = await resolveActiveEnrollment()
+  return result.ok ? result.arm : null
 })
 
 /** The signed-in student's enrolled course id, resolved server-side from
@@ -136,37 +187,44 @@ export const getCurrentStudentCourseId = cache(async (): Promise<string | null> 
  *  same entry, not a second query. */
 export const resolveCurrentStudentCourseId = cache(
   async (): Promise<{ ok: true; courseId: string } | { ok: false; reason: 'no-session' | 'no-enrollment' | 'error' }> => {
-    const current = await getCurrentStudent()
-    if (!current) return { ok: false, reason: 'no-session' }
-
-    const sql = getSql()
-    if (!sql) {
-      console.error('resolveCurrentStudentCourseId: no DB configured, refusing to resolve a course')
-      return { ok: false, reason: 'error' }
-    }
-
-    try {
-      const rows = (await sql`
-        select course_id from course_enrollments
-        where student_id = ${current.id}
-        order by enrolled_at asc
-        limit 1
-      `) as Array<{ course_id: number | string }>
-
-      if (rows.length === 0) {
-        console.warn('resolveCurrentStudentCourseId: student has no enrollment, refusing to resolve a course', {
-          student_id: current.id,
-        })
-        return { ok: false, reason: 'no-enrollment' }
-      }
-
-      return { ok: true, courseId: String(rows[0].course_id) }
-    } catch (err) {
-      // Loud, not silent -- same reasoning as getCurrentStudentArm's catch: a
-      // lookup failure here must never be mistaken for "resolved to nothing to
-      // filter on", it has to read as an actual failure a caller refuses on.
-      console.error('resolveCurrentStudentCourseId: enrollment lookup failed, refusing to resolve a course', err)
-      return { ok: false, reason: 'error' }
-    }
+    const result = await resolveActiveEnrollment()
+    return result.ok ? { ok: true, courseId: result.courseId } : result
   }
 )
+
+/** The active course id, resolved WITHOUT React's per-request cache.
+ *
+ *  Exists for exactly one caller: app/api/crossword/submit/route.ts's abandon
+ *  path, which needs a genuine second attempt after a transient Neon failure.
+ *  Every cached export above would hand that retry the SAME memoized rejection
+ *  instantly, so it has to run its own query.
+ *
+ *  It lives here rather than being inlined at that call site -- which is what it
+ *  used to be -- because the ordering below is what decides which of a student's
+ *  courses is active. A copy of that ordering somewhere else is a copy that can
+ *  drift, and the drift is silent and specific: the retry would resolve the
+ *  student's OLDEST course while the rest of the request used their ACTIVE one,
+ *  writing an event attributed to a course the student was not playing.
+ *
+ *  Returns null on no DB, no enrollment, or a query error. The caller
+ *  distinguishes those itself; here they are all "could not resolve". */
+export async function resolveActiveCourseIdUncached(studentId: string): Promise<string | null> {
+  const sql = getSql()
+  if (!sql) return null
+
+  const jar = await cookies()
+  const requested = activeCourseSqlParam(parseActiveCourseCookie(jar.get(ACTIVE_COURSE_COOKIE)?.value))
+
+  try {
+    const rows = (await sql`
+      select course_id from course_enrollments
+       where student_id = ${studentId}
+       order by (course_id::text = ${requested}) desc, enrolled_at asc
+       limit 1
+    `) as Array<{ course_id: number | string }>
+    return rows.length > 0 ? String(rows[0].course_id) : null
+  } catch (err) {
+    console.error('resolveActiveCourseIdUncached: lookup failed', err)
+    return null
+  }
+}
