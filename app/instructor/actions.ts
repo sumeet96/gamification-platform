@@ -2,7 +2,7 @@
 
 import { getSql } from '@/lib/db/client'
 import { getCurrentInstructor } from '@/lib/auth/current-instructor'
-import { TEST_PUPIL_NAME, TEST_PUPIL_ROLL } from '@/lib/identity/test-pupil'
+import { testPupilName, testPupilRoll } from '@/lib/identity/test-pupil'
 import { revalidatePath } from 'next/cache'
 
 export async function createCourse(prevState: any, formData: FormData) {
@@ -32,9 +32,11 @@ export async function createCourse(prevState: any, formData: FormData) {
       returning id
     `
 
-    // Seed the reserved test pupil onto the new course's roster. db/037 does
-    // this for courses that already existed; this covers every course made
-    // after it. Without it, a fresh course cannot be tested end-to-end without
+    // Seed this course's reserved test pupil onto its roster. db/038 does this
+    // for courses that already existed; this covers every course made after it.
+    // The roll number embeds the course id because roll numbers are globally
+    // unique -- one shared value could only ever be claimed on one course. See
+    // lib/identity/test-pupil.ts. Without it, a fresh course cannot be tested end-to-end without
     // hand-inserting a throwaway roster row -- which is how the pilot database
     // ended up with three unmarked dummy students.
     //
@@ -46,7 +48,7 @@ export async function createCourse(prevState: any, formData: FormData) {
     try {
       await sql`
         insert into course_roster (course_id, roll_number, full_name, added_by)
-        values (${created.id}, ${TEST_PUPIL_ROLL}, ${TEST_PUPIL_NAME}, null)
+        values (${created.id}, ${testPupilRoll(created.id)}, ${testPupilName(created.id)}, null)
         on conflict (course_id, roll_number) do nothing
       `
     } catch {

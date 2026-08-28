@@ -152,6 +152,21 @@ export default function About() {
                 </em>
               </li>
               <li>
+                {/* The one place students are treated differently from each other, and
+                    therefore the one thing a consent summary cannot omit. The coin flip
+                    is app/api/auth/signup/route.ts -> assignExperimentalArm(); the 2x is
+                    GENEROUS_TIME_DOSE vs TIGHT_TIME_DOSE in lib/game/engine.ts. Worded
+                    without naming the arms, because the internal labels
+                    ('time-tight'/'time-generous') would invite students to compare
+                    which one they got. */}
+                <strong className="text-slate-100">Which version you get:</strong>{' '}
+                on the games that are timed, there are two settings — one gives about
+                twice as long to answer as the other. Which one you get is decided by
+                chance when you sign up, is not chosen by anyone, and does not change
+                afterwards. Comparing those two settings is what the study is for. It
+                has no bearing on your course grade.
+              </li>
+              <li>
                 <strong className="text-slate-100">In the analysis:</strong>{' '}
                 those records are keyed
                 to an internal identifier, not to your name or email, and results are reported in
