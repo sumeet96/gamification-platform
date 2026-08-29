@@ -188,6 +188,13 @@ async function processSource(sourceId: string, requestUrl: string) {
     throw new Error(`Source ${sourceId} is not in processing state`)
   }
 
+  // TEMP DIAGNOSTIC (29 Aug 2026): stage markers. A stall here is otherwise invisible --
+  // no throw, no log we can read, and the source just sits in 'processing' forever.
+  const stage = async (m: string) => {
+    try { await pool.query(`UPDATE sources SET processing_message = $2, processing_updated_at = NOW() WHERE id = $1`, [sourceId, 'STAGE:' + m]) } catch {}
+  }
+  await stage('guard-passed')
+
   const extension = source.kind === 'vault_snapshot' ? 'zip' : 'pdf'
   const objectKey = `${source.subject}/${sourceId}.${extension}`
 
@@ -196,8 +203,10 @@ async function processSource(sourceId: string, requestUrl: string) {
   const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner')
   const getUrl = await getSignedUrl(s3Client, new GetObjectCommand({ Bucket: 'lectures', Key: objectKey }), { expiresIn: 300 })
   
-  const s3Res = await fetch(getUrl)
+  await stage('s3-fetching')
+  const s3Res = await fetch(getUrl, { signal: AbortSignal.timeout(60000) })
   if (!s3Res.ok) throw new Error(`Failed to fetch from S3: ${s3Res.status} ${s3Res.statusText}`)
+  await stage('s3-ok')
   
   const arrBuffer = await s3Res.arrayBuffer()
   console.log(`Downloaded ${arrBuffer.byteLength} bytes.`)
@@ -224,7 +233,9 @@ async function processSource(sourceId: string, requestUrl: string) {
       console.warn(`Found ${lintWarnings.length} broken links in the vault!`)
       await pool.query(`UPDATE sources SET lint_warnings = $1 WHERE id = $2`, [JSON.stringify(lintWarnings), sourceId])
     }
+    await stage('graph-built')
     const clusters = partitionGraphIntoClusters(vaultGraph)
+    await stage('clustered-' + clusters.length)
     
     await pool.query(`UPDATE sources SET processing_message = 'Found ' || $1 || ' clusters. Generating...', processing_updated_at = NOW() WHERE id = $2`, [clusters.length.toString(), sourceId])
 
@@ -246,9 +257,11 @@ async function processSource(sourceId: string, requestUrl: string) {
     // changing the key itself; the keys already encode any clustering-config change.
     const fingerprint = computePlanFingerprint(
       workItems.map(w => w.key), { mcqsPerCluster: MCQS_PER_CLUSTER })
+    await stage('planning')
     const { pending, alreadyDone } = await planRun(poolQuery, {
       sourceId, keys: workItems.map(w => w.key), fingerprint,
     })
+    await stage('planned-pending-' + pending.length)
     if (alreadyDone.length > 0) {
       console.log(`Resuming: ${alreadyDone.length} cluster(s) already done, ${pending.length} to go.`)
     }
@@ -269,13 +282,35 @@ async function processSource(sourceId: string, requestUrl: string) {
       // Each concurrent cluster needs its OWN connection: BEGIN/INSERT/COMMIT issued through
       // pool.query could land on different connections, which would silently break the
       // transaction boundary this whole design rests on.
-      const clusterClient = await pool.connect()
-      const clusterQuery = (sql: string, params?: unknown[]) => clusterClient.query(sql, params as any[])
+      let clusterClient: any = null
       try {
-        const res = await model.generateContent({
-          contents: [{ role: 'user', parts: [{ text: mergedPrompt }] }],
-          generationConfig: { responseMimeType: 'application/json' }
-        })
+        // Transient upstream failures are common and must not burn a work item: a verification
+        // run on 29 Aug 2026 lost all 39 clusters to `503 This model is currently experiencing
+        // high demand`, one attempt each. Retry 5xx/429/timeouts with exponential backoff and
+        // jitter; a 4xx that is not 429 is our fault and is not worth retrying.
+        const generateWithRetry = async () => {
+          const MAX_ATTEMPTS = 4
+          let lastErr: any
+          for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            try {
+              return await model.generateContent({
+                contents: [{ role: 'user', parts: [{ text: mergedPrompt }] }],
+                generationConfig: { responseMimeType: 'application/json' }
+              })
+            } catch (err: any) {
+              lastErr = err
+              const msg = String(err?.message ?? err)
+              const transient = /(429|500|502|503|504)/.test(msg)
+                || /timeout|aborted|ECONNRESET|fetch failed|high demand|overloaded/i.test(msg)
+              if (!transient || attempt === MAX_ATTEMPTS) throw err
+              const backoff = Math.min(30000, 2000 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 1000)
+              console.warn(`Cluster ${cluster.hubLocator}: attempt ${attempt} failed (${msg.slice(0, 80)}), retrying in ${backoff}ms`)
+              await new Promise(r => setTimeout(r, backoff))
+            }
+          }
+          throw lastErr
+        }
+        const res = await generateWithRetry()
         const out = parseClusterOutput(res.response.text(), cluster)
         for (const w of out.warnings) console.warn(w)
 
@@ -297,6 +332,11 @@ async function processSource(sourceId: string, requestUrl: string) {
           for (const r of rejected) console.warn(`  [${r.index}] ${r.rule}: ${r.quote}`)
         }
 
+        // Acquire the connection ONLY for the commit. pool has max: 5 (see `new Pool` above),
+        // so holding one across a multi-second LLM call would starve the other 38 clusters and
+        // every progress UPDATE with them.
+        clusterClient = await pool.connect()
+        const clusterQuery = (sql: string, params?: unknown[]) => clusterClient.query(sql, params as any[])
         await commitWorkItem(clusterQuery, {
           sourceId, itemKey,
           write: async () => {
@@ -334,7 +374,7 @@ async function processSource(sourceId: string, requestUrl: string) {
         console.error('Cluster failed:', cluster.hubLocator, e?.message ?? e)
         await failWorkItem(poolQuery, { sourceId, itemKey, error: String(e?.message ?? e) })
       } finally {
-        clusterClient.release()
+        if (clusterClient) clusterClient.release()
       }
     }))
   } else {
