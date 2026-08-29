@@ -88,9 +88,15 @@ app.post('/process', async (c) => {
     return c.json({ error: 'Unauthorized' }, 401)
   }
 
-  const { sourceId } = await c.req.json<{ sourceId: string }>()
-  
+  const { sourceId, strategy: rawStrategy } = await c.req.json<{ sourceId: string; strategy?: string }>()
+
   if (!sourceId) return c.json({ error: 'sourceId required' }, 400)
+  // 'sync' answers now; 'batch' submits a job and lets POST /sync reconcile it later. Default is
+  // sync because it is the proven path -- batch must be asked for explicitly.
+  if (rawStrategy && rawStrategy !== 'sync' && rawStrategy !== 'batch') {
+    return c.json({ error: `unknown strategy "${rawStrategy}" (expected sync or batch)` }, 400)
+  }
+  const strategy: 'sync' | 'batch' = rawStrategy === 'batch' ? 'batch' : 'sync'
 
   // We do not await this function! We return immediately to the client and let the processing happen in the background.
   // Neon compute functions support this out of the box because the process stays alive.
@@ -98,7 +104,7 @@ app.post('/process', async (c) => {
   // self-trigger URL for POST /boards without a new env var (the function does not reliably know
   // CONTENTPROCESSOR_URL; see upload-actions.ts's own CONTENTPROCESSOR_URL fallback for why that
   // variable is not a dependable source here either).
-  processSource(sourceId, c.req.url).catch(async (err) => {
+  processSource(sourceId, c.req.url, strategy).catch(async (err) => {
     console.error('Background processing failed for source:', sourceId, err)
     try {
       await pool.query(
@@ -111,6 +117,166 @@ app.post('/process', async (c) => {
   })
 
   return c.json({ success: true, message: 'Processing started in background' })
+})
+
+// --- shared helpers for the batch path ------------------------------------------------------
+
+/** Rebuild a source's clusters, keyed by hubLocator. Clustering is deterministic given the same
+ *  zip and config, so a batch result that comes back hours later maps onto exactly the cluster
+ *  that produced it -- which is what lets locators be validated against the chunks actually sent.
+ *  Memoised by the caller: one zip download per source per sweep, not one per result. */
+async function rebuildClusters(sourceId: string): Promise<Map<string, any>> {
+  const { rows } = await pool.query(`SELECT subject, kind FROM sources WHERE id = $1`, [sourceId])
+  if (rows.length === 0) throw new Error(`source ${sourceId} not found`)
+  if (rows[0].kind !== 'vault_snapshot') throw new Error(`source ${sourceId} is not a vault snapshot`)
+
+  const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner')
+  const url = await getSignedUrl(
+    s3Client,
+    new GetObjectCommand({ Bucket: 'lectures', Key: `${rows[0].subject}/${sourceId}.zip` }),
+    { expiresIn: 300 }
+  )
+  const res = await fetch(url, { signal: AbortSignal.timeout(60000) })
+  if (!res.ok) throw new Error(`S3 fetch for ${sourceId}: ${res.status}`)
+
+  const graph = await loadVaultSnapshot(await res.arrayBuffer(), sourceId, {
+    frontmatter: { field: 'corpus', allow: ['book'], missingPolicy: 'exclude' },
+    excludeFolders: EXCLUDE_FOLDERS,
+  })
+  return new Map(partitionGraphIntoClusters(graph).map(c => [c.hubLocator, c]))
+}
+
+/** Insert one cluster's parsed output and return the ids written. Shared by the synchronous path
+ *  and the sweep so the two cannot drift -- the gloss/clue defect that made every term insert
+ *  fail existed because two call sites duplicated this logic. Runs inside the caller's
+ *  transaction; throwing rolls the work item back and leaves it resumable. */
+async function insertClusterOutput(client: any, sourceId: string, out: { questions: any[]; terms: any[] }): Promise<string[]> {
+  const { rows } = await pool.query(`SELECT subject FROM sources WHERE id = $1`, [sourceId])
+  const subject = rows[0]?.subject
+  const ids: string[] = []
+
+  for (const q of out.questions) {
+    if (q && typeof q === 'object' && 'page' in q) {
+      const n = normalizePage((q as any).page)
+      if (n === undefined) delete (q as any).page
+      else (q as any).page = n
+    }
+  }
+  const { passed, rejected } = validateQuestions(out.questions) as {
+    passed: any[]; rejected: { index: number; rule: string; quote: string }[]
+  }
+  for (const r of rejected) console.warn(`  rejected [${r.index}] ${r.rule}: ${r.quote}`)
+
+  for (const q of passed) {
+    const id = 'itm_' + randomBytes(8).toString('hex')
+    await client.query(
+      `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, locator, source_excerpt, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
+      [id, sourceId, subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(),
+       normalizePage(q.page) ?? null,
+       typeof q.locator === 'string' && q.locator.trim() ? q.locator : null,
+       typeof q.source_excerpt === 'string' && q.source_excerpt.trim() ? q.source_excerpt : null]
+    )
+    ids.push(id)
+  }
+  for (const t of out.terms) {
+    const id = 'itm_' + randomBytes(8).toString('hex')
+    await client.query(
+      `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
+      [id, sourceId, subject, 'term_definition', t.term, t.clue ?? t.gloss, t.example_sentence,
+       JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level,
+       normalizePage(t.page) ?? null,
+       typeof t.locator === 'string' && t.locator.trim() ? t.locator : null,
+       typeof t.source_excerpt === 'string' && t.source_excerpt.trim() ? t.source_excerpt : null]
+    )
+    ids.push(id)
+  }
+  return ids
+}
+
+// --- POST /sweep: reconcile submitted batch jobs -------------------------------------------
+// Deliberately a route on THIS function rather than a separate one. The previous batch attempt
+// put its resolver in neon-functions/batch-resolver.ts, which was never added to neon.ts's
+// functions map -- so it had never executed once. A route here inherits the registration and the
+// auth that already work.
+//
+// Takes NO sourceId: a cron has no way to know which sources are outstanding. That is why the old
+// /sync-batch, which required one, could never have been driven by a timer.
+app.post('/sweep', async (c) => {
+  const expected = process.env.CONTENTPROCESSOR_TOKEN || ''
+  if (expected.length === 0 || c.req.header('authorization') !== `Bearer ${expected}`) {
+    return c.json({ error: 'Unauthorized' }, 401)
+  }
+
+  const { createGeminiBatchProvider } = await import('../lib/batch/gemini.ts')
+  const { sweepBatchJobs } = await import('../lib/batch/sweep.ts')
+  const { parseClusterOutput } = await import('../lib/vault-generation.ts')
+
+  const provider = createGeminiBatchProvider({
+    apiKey: process.env.GEMINI_API_KEY!,
+    model: process.env.GEMINI_MODEL || 'gemini-3.7-flash',
+    displayNamePrefix: 'vault',
+  })
+
+  // ONE dedicated connection for the whole sweep. commitWorkItem issues BEGIN/COMMIT through
+  // this function, and pool.query would spread them across different connections -- silently
+  // breaking the transaction boundary the durability design rests on. The sweep is sequential,
+  // so a single client is both sufficient and simplest.
+  const sweepClient = await pool.connect()
+  const sweepQuery = (sql: string, params?: unknown[]) => sweepClient.query(sql, params as any[])
+  const clusterCache = new Map<string, Map<string, any>>()
+
+  try {
+  const report = await sweepBatchJobs({
+    query: sweepQuery,
+    provider,
+    log: (m) => console.log('[sweep]', m),
+    ingest: async ({ sourceId, itemKey, text }) => {
+      // Rebuild the cluster this result belongs to so locators can be validated against the
+      // exact chunks that were sent -- the same provenance rule the synchronous path applies.
+      let byKey = clusterCache.get(sourceId)
+      if (!byKey) { byKey = await rebuildClusters(sourceId); clusterCache.set(sourceId, byKey) }
+      const cluster = byKey.get(itemKey)
+      if (!cluster) throw new Error(`cannot rebuild cluster ${itemKey} for ${sourceId}`)
+      const out = parseClusterOutput(text, cluster)
+      for (const w of out.warnings) console.warn('[sweep]', w)
+      return insertClusterOutput(sweepClient, sourceId, out)
+    },
+  })
+
+  // Finalise any source whose last item just landed. Without this a batch run never leaves
+  // 'processing': the synchronous path sets the final status inline, but a batch result arrives
+  // in a different request entirely, so nobody else is left to do it.
+  const finalised: string[] = []
+  for (const sourceId of new Set(clusterCache.keys())) {
+    const t = await sweepQuery(
+      `select status, count(*)::int n from generation_work_items where source_id = $1 group by status`,
+      [sourceId]
+    )
+    const counts: Record<string, number> = {}
+    for (const r of t.rows) counts[r.status] = r.n
+    if ((counts.pending ?? 0) > 0 || (counts.submitted ?? 0) > 0) continue   // still in flight
+
+    const items = await sweepQuery(
+      `select count(*)::int n from content_items where source_id = $1 and retired_at is null`, [sourceId])
+    const n = items.rows[0].n
+    const failed = counts.failed ?? 0
+    const done = counts.done ?? 0
+    const msg = `${n} item(s); clusters done ${done}, failed ${failed}`
+    await sweepQuery(
+      `update sources set status = $2, processing_message = $3, processing_updated_at = NOW() where id = $1`,
+      [sourceId, n === 0 || failed > 0 ? 'failed' : 'ready', msg]
+    )
+    finalised.push(`${sourceId}:${n === 0 || failed > 0 ? 'failed' : 'ready'}`)
+  }
+  if (finalised.length) console.log('[sweep] finalised', finalised.join(' '))
+
+  console.log('[sweep] report', JSON.stringify(report))
+  return c.json({ ...report, finalised })
+  } finally {
+    sweepClient.release()
+  }
 })
 
 // --- POST /boards: increment 5's second route -- builds the crossword board and Connections draft
@@ -172,7 +338,7 @@ app.post('/boards', async (c) => {
   return c.json({ success: true, message: 'Board building started in background' })
 })
 
-async function processSource(sourceId: string, requestUrl: string) {
+async function processSource(sourceId: string, requestUrl: string, strategy: 'sync' | 'batch' = 'sync') {
   console.log(`Starting processing for source: ${sourceId}`)
 
   // 1. Fetch source details from DB
@@ -266,6 +432,32 @@ async function processSource(sourceId: string, requestUrl: string) {
     if (alreadyDone.length > 0) {
       console.log(`Resuming: ${alreadyDone.length} cluster(s) already done, ${pending.length} to go.`)
     }
+    if (strategy === 'batch') {
+      // Submit and stop. The work items stay 'submitted' against the job ref until POST /sweep
+      // reconciles them, so nothing here depends on this process outliving the request -- which
+      // is the whole reason the batch path exists for long corpora.
+      if (pending.length === 0) {
+        console.log('Batch: nothing pending, all clusters already done.')
+      } else {
+        const { createGeminiBatchProvider } = await import('../lib/batch/gemini.ts')
+        const { markSubmitted } = await import('../lib/batch/store.ts')
+        const provider = createGeminiBatchProvider({
+          apiKey: process.env.GEMINI_API_KEY!,
+          model: process.env.GEMINI_MODEL || 'gemini-3.7-flash',
+          displayNamePrefix: `vault-${sourceId}`,
+        })
+        const toSubmit = workItems.filter(w => pending.includes(w.key))
+        const ref = await provider.submit(toSubmit)
+        await markSubmitted(poolQuery, { sourceId, itemKeys: toSubmit.map(w => w.key), jobRef: ref.id })
+        await pool.query(
+          `UPDATE sources SET batch_job_id = $2, processing_message = $3, processing_updated_at = NOW() WHERE id = $1`,
+          [sourceId, ref.id, `Batch submitted: ${toSubmit.length} cluster(s), awaiting results`]
+        )
+        console.log(`Batch submitted ${toSubmit.length} item(s) as ${ref.id}`)
+      }
+      return
+    }
+
     const byKey = new Map(clusters.map(c => [c.hubLocator, c]))
     let completed = 0
 
