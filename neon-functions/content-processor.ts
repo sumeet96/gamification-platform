@@ -1,4 +1,5 @@
 import { Hono } from 'hono'
+import { MCQS_PER_CLUSTER, EXCLUDE_FOLDERS } from '../lib/vault-config.ts'
 import { Pool } from 'pg'
 import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3'
 import { GoogleGenerativeAI } from '@google/generative-ai'
@@ -221,129 +222,80 @@ async function processSource(sourceId: string, requestUrl: string) {
     if (source.is_turbo) {
       await pool.query(`UPDATE sources SET processing_message = 'Found ' || $1 || ' clusters. Starting TURBO generation...', processing_updated_at = NOW() WHERE id = $2`, [clusters.length.toString(), sourceId])
 
-      let clusterIndex = 0;
-      for (const cluster of clusters) {
-        clusterIndex++;
+      const { RateLimiter } = await import('../lib/rate-limiter.ts');
+      const rateLimiter = new RateLimiter(14, 900000);
+
+      await Promise.all(clusters.map(async (cluster, clusterIndex) => {
+        const clusterContent = cluster.chunks.map((c: any) => `--- [Locator: ${c.locator}] ---\n${c.content}\n`).join('\n')
         
-        // RATE LIMIT SLEEP: Wait 3 seconds between clusters to respect Tier 1 RPM limits
-        if (clusterIndex > 1) {
-          await new Promise(resolve => setTimeout(resolve, 3000));
-        }
-
-        await pool.query(`UPDATE sources SET processing_message = 'Generating questions (Cluster ' || $1 || ' of ' || $2 || ')...', processing_updated_at = NOW() WHERE id = $3`, [clusterIndex.toString(), clusters.length.toString(), sourceId])
-        console.log(`Processing vault cluster: ${cluster.hubLocator} (size: ${cluster.chunks.length})`)
-      
-      // Combine all chunks in the cluster into one large text for the LLM
-      const clusterContent = cluster.chunks.map((c: any) => `--- [Locator: ${c.locator}] ---\n${c.content}\n`).join('\n')
-      
-      const mcqPrompt = `
+        const mergedPrompt = `
 Analyze the following cluster of interconnected concepts from a knowledge graph.
-Generate up to 3 cognitively demanding, scenario-based multiple-choice questions. 
-Do NOT ask for literal definitions. Instead, take two or more concepts from this cluster and describe a practical business situation where a student must apply the teachings of one concept under the constraints of another.
-Each question must stand alone. NEVER ask about chapter titles, section headings, or document structure.
+Perform TWO tasks:
+1. Generate up to ${MCQS_PER_CLUSTER} cognitively demanding, scenario-based multiple-choice questions. Focus on synthesis and application, not recall.
+2. Build a CONCEPT GLOSSARY extracting key definitions from the text.
 
-For each question, also report:
-- "locator": the locator string of the primary source chunk used (must be exactly one of the locators provided in the text headers).
-- "source_excerpt": the words transcribed verbatim that inspired the scenario.
-Output as JSON array matching this schema:
-[
-  {
-    "topic": "The general topic",
-    "difficulty": 3,
-    "prompt": "The question text",
-    "options": ["Option A", "Option B", "Option C", "Option D"],
-    "answer": 0,
-    "why_this_difficulty": "Why this is a 3",
-    "locator": "...",
-    "source_excerpt": "..."
-  }
-]
-
-Source Material:
-${clusterContent}
-`
-      try {
-        const mcqRes = await model.generateContent({
-          contents: [{ role: 'user', parts: [{ text: mcqPrompt }] }],
-          generationConfig: { responseMimeType: 'application/json' }
-        })
-        const parsed = JSON.parse(mcqRes.response.text())
-        if (Array.isArray(parsed)) questions.push(...parsed)
-      } catch (e) {
-        console.error('Failed to parse MCQ for cluster:', cluster.hubLocator)
-      }
-      
-      const glossaryPrompt = `You are building a CONCEPT GLOSSARY from a cluster of interconnected notes in a knowledge graph.
-Extract a unified, deduplicated list of core concepts. Because you are seeing multiple related notes at once, synthesize a single canonical definition for each concept, even if it appears in multiple notes.
-A concept is something with a definition that stands on its own — independent of any particular number, company, country, or year — that a student could be asked about in a context this material never showed.
-
-Explicitly EXCLUDE: chart titles, exhibit captions, data points, company names, country names, and section headings.
-For each concept, also report:
-- "locator": the locator string of the primary chunk it came from (must be exactly one of the locators provided in the text headers).
-- "source_excerpt": the words transcribed verbatim.
-Output JSON array matching this schema:
-[
-  { "term": "The concept name", "gloss": "The definition", "locator": "...", "source_excerpt": "..." }
-]
+Output strictly as a JSON object matching this schema:
+{
+  "questions": [
+    {
+      "topic": "The general topic",
+      "difficulty": 3,
+      "prompt": "The question text",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "answer": 0,
+      "why_this_difficulty": "Why this is a 3",
+      "locator": "...",
+      "source_excerpt": "..."
+    }
+  ],
+  "terms": [
+    {
+      "term": "...",
+      "gloss": "...",
+      "locator": "...",
+      "source_excerpt": "..."
+    }
+  ]
+}
 
 Source Material:
 ${clusterContent}
 `
-      let concepts = []
-      try {
-        const glosRes = await model.generateContent({
-          contents: [{ role: 'user', parts: [{ text: glossaryPrompt }] }],
-          generationConfig: { responseMimeType: 'application/json' }
-        })
-        concepts = JSON.parse(glosRes.response.text())
-      } catch (e) {
-        console.error('Failed to parse glossary for cluster:', cluster.hubLocator)
-      }
+        const estimatedTokens = Math.ceil(mergedPrompt.length / 4);
+        await rateLimiter.wait(estimatedTokens);
 
-      if (Array.isArray(concepts) && concepts.length > 0) {
-        const conceptList = concepts.map((c, i) => `${i + 1}. "${c.term}" — ${c.gloss} (Locator: ${c.locator})`).join('\n')
-        const itemPrompt = `You previously helped build a concept glossary for this material. Now write a full study item for EACH of the following concept(s):
+        await pool.query(`UPDATE sources SET processing_message = 'Generating questions (Cluster ' || $1 || ' of ' || $2 || ')...', processing_updated_at = NOW() WHERE id = $3`, [(clusterIndex+1).toString(), clusters.length.toString(), sourceId])
+        console.log(`Processing vault cluster: ${cluster.hubLocator} (size: ${cluster.chunks.length})`)
 
-${conceptList}
-
-- "term": copy verbatim from the list above.
-- "clue": a definition or description of the term. It must NOT contain the term itself, or any obvious variant of it.
-- "example_sentence": a sentence from or faithful to the source material that CONTAINS the term verbatim.
-- "variants": other acceptable answers for the term — abbreviations, plurals, common alternate spellings. Empty array if none.
-- "distractors": exactly 3 wrong-answer options. Each must be plausible but WRONG — a near miss, never a synonym of the term. Where the term has a natural head noun, SHARE it across the distractor set rather than avoiding it. Never reuse the term itself as a distractor.
-- "cognitive_level": "recall", "apply", "discriminate", "deduce", or "transfer".
-- "locator": copy verbatim from the (Locator: ...) listed above for each concept.
-- "source_excerpt": the words transcribed verbatim.
-
-Output as JSON array matching this schema:
-[
-  {
-    "term": "string",
-    "clue": "string",
-    "example_sentence": "string",
-    "variants": ["string"],
-    "distractors": ["string", "string", "string"],
-    "cognitive_level": "string",
-    "locator": "string",
-    "source_excerpt": "string"
-  }
-]
-
-Source Material:
-${clusterContent}
-`
         try {
-          const itemsRes = await model.generateContent({
-            contents: [{ role: 'user', parts: [{ text: itemPrompt }] }],
+          const res = await model.generateContent({
+            contents: [{ role: 'user', parts: [{ text: mergedPrompt }] }],
             generationConfig: { responseMimeType: 'application/json' }
           })
-          const parsedTerms = JSON.parse(itemsRes.response.text())
-          if (Array.isArray(parsedTerms)) terms.push(...parsedTerms)
+          const text = res.response.text();
+          const parsed = JSON.parse(text);
+          const validLocators = new Set(cluster.chunks.map((c: any) => c.locator))
+          
+          if (parsed.questions && Array.isArray(parsed.questions)) {
+            for (const item of parsed.questions) {
+              if (!validLocators.has(item.locator)) {
+                item.locator = null
+              }
+              questions.push({ ...item, clusterIndex });
+            }
+          }
+          if (parsed.terms && Array.isArray(parsed.terms)) {
+            for (const item of parsed.terms) {
+              if (!validLocators.has(item.locator)) {
+                item.locator = null
+              }
+              terms.push({ ...item, clusterIndex });
+            }
+          }
         } catch (e) {
-          console.error('Failed to parse Terms for cluster:', cluster.hubLocator)
+          console.error('Failed to parse merged response for cluster:', cluster.hubLocator, e)
         }
-      }
-      }
+      }))
     } else {
       // Track A (Batch Setup)
       await pool.query(`UPDATE sources SET processing_message = 'Packaging ' || $1 || ' clusters for Google Batch API...', processing_updated_at = NOW() WHERE id = $2`, [clusters.length.toString(), sourceId])
@@ -1495,10 +1447,17 @@ async function buildConnectionsStage(sourceId: string, leaseId: string | null, o
     // Graph-Based Deterministic Connections
     console.log('Using graph-based deterministic connections generation...')
     try {
-      const s3Res = await fetch(process.env.S3_ENDPOINT + '/' + process.env.S3_BUCKET + '/' + filename)
+      const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner');
+      const { GetObjectCommand } = await import('@aws-sdk/client-s3');
+      const getUrl = await getSignedUrl(s3Client, new GetObjectCommand({ Bucket: 'lectures', Key: `${subject}/${sourceId}.zip` }), { expiresIn: 300 });
+      const s3Res = await fetch(getUrl);
+      if (!s3Res.ok) throw new Error(`Failed to fetch from S3 for Connections board: ${s3Res.status} ${s3Res.statusText}`);
       if (s3Res.ok) {
-        const arrBuffer = await s3Res.arrayBuffer()
-        const vaultGraph = await loadVaultSnapshot(arrBuffer, sourceId)
+        const arrBuffer = await s3Res.arrayBuffer();
+        const vaultGraph = await loadVaultSnapshot(arrBuffer, sourceId, {
+          frontmatter: { field: 'corpus', allow: ['book'], missingPolicy: 'exclude' },
+          excludeFolders: EXCLUDE_FOLDERS
+        });
         // Find hubs with inDegree >= 4
         for (const [hubLocator, inDegree] of vaultGraph.inDegrees.entries()) {
           if (inDegree < 4) continue

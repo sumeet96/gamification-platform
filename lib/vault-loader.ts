@@ -1,4 +1,5 @@
 import JSZip from 'jszip'
+import { extractFrontmatterField } from './yaml-parser.ts'
 
 export type VaultChunk = {
   type: 'vault_note'
@@ -111,22 +112,66 @@ export type VaultGraph = {
   inDegrees: Map<string, number>
 }
 
-export async function loadVaultSnapshot(zipBuffer: Buffer | ArrayBuffer, sourceId?: string): Promise<VaultGraph> {
+export type VaultLoaderConfig = {
+  excludeFolders: string[]
+  frontmatter?: { field: string; allow: string[]; missingPolicy: 'exclude' | 'include' }
+  maxEntries?: number
+  maxDecompressedBytes?: number
+}
+
+const DEFAULT_LOADER_CONFIG: VaultLoaderConfig = {
+  excludeFolders: ['.obsidian', '.smart-env', 'pdfs', 'copilot', 'literature', 'references', 'templates', 'inbox', 'x'],
+  maxEntries: 10000,
+  maxDecompressedBytes: 20 * 1024 * 1024 // 20 MB
+}
+
+export async function loadVaultSnapshot(zipBuffer: Buffer | ArrayBuffer, sourceId?: string, config: Partial<VaultLoaderConfig> = {}): Promise<VaultGraph> {
+  const conf = { ...DEFAULT_LOADER_CONFIG, ...config }
   const zip = await JSZip.loadAsync(zipBuffer)
   const chunks = new Map<string, VaultChunk>()
   const adjacency = new Map<string, string[]>()
   const inDegrees = new Map<string, number>()
 
+  const noteToFirstChunk = new Map<string, string>()
+  const basenameToTitle = new Map<string, string>()
+
+  let totalDecompressedBytes = 0
+  let entryCount = 0
+
   for (const [path, file] of Object.entries(zip.files)) {
+    entryCount++
+    if (conf.maxEntries && entryCount > conf.maxEntries) {
+      throw new Error(`Vault exceeded maximum entry count of ${conf.maxEntries}.`)
+    }
+
     if (file.dir || !path.endsWith('.md')) continue
+    if (conf.excludeFolders && path.split('/').some(p => conf.excludeFolders.includes(p))) continue
 
     const textContent = await file.async('text')
+    totalDecompressedBytes += Buffer.byteLength(textContent, 'utf8')
+    if (conf.maxDecompressedBytes && totalDecompressedBytes > conf.maxDecompressedBytes) {
+      throw new Error(`Vault decompression exceeded ${conf.maxDecompressedBytes} bytes.`)
+    }
     
-    // Extract title from filename
-    const titleMatch = path.match(/([^/]+)\.md$/)
-    const title = titleMatch ? titleMatch[1] : path
+    if (conf.frontmatter) {
+      const values = extractFrontmatterField(textContent, conf.frontmatter.field)
+      if (!values) {
+        if (conf.frontmatter.missingPolicy === 'exclude') continue
+      } else {
+        const allowed = values.some(v => conf.frontmatter!.allow.includes(v))
+        if (!allowed) continue
+      }
+    }
+
+    const title = path.replace(/\.md$/, '')
+    const basename = title.split('/').pop() || title
+    basenameToTitle.set(basename, title)
 
     const fileChunks = parseMarkdownChunks(textContent, title, sourceId)
+    if (fileChunks.length > 0) {
+      noteToFirstChunk.set(title, fileChunks[0].locator)
+    }
+
     for (const chunk of fileChunks) {
       chunks.set(chunk.locator, chunk)
       adjacency.set(chunk.locator, [])
@@ -139,24 +184,29 @@ export async function loadVaultSnapshot(zipBuffer: Buffer | ArrayBuffer, sourceI
   // Second pass: resolve wikilinks to locators and build adjacency/inDegrees
   for (const [locator, chunk] of chunks.entries()) {
     for (const link of chunk.outgoingLinks) {
-      // Wikilinks often just reference the note title, e.g. [[Game Mechanics]]. 
-      // We need to resolve this to the chunk locator. For simplicity, we link to the root chunk (heading === '').
-      const targetLocator = formatVaultLocator(sourceId || '', link, '')
-      if (chunks.has(targetLocator)) {
+      let targetNote = link.trim();
+      let targetHeading = '';
+      if (targetNote.includes('#')) {
+        const parts = targetNote.split('#');
+        targetNote = parts[0].trim();
+        targetHeading = parts.slice(1).join('#').trim();
+      }
+
+      // Resolve basename to full title if needed
+      const resolvedTitle = basenameToTitle.get(targetNote) || targetNote;
+      let targetLocator: string | undefined;
+
+      if (targetHeading) {
+        // Link to a specific heading
+        targetLocator = formatVaultLocator(sourceId || '', resolvedTitle, targetHeading);
+      } else {
+        // Link to the note itself -> resolve to first chunk
+        targetLocator = noteToFirstChunk.get(resolvedTitle);
+      }
+
+      if (targetLocator && chunks.has(targetLocator)) {
         adjacency.get(locator)?.push(targetLocator)
         inDegrees.set(targetLocator, (inDegrees.get(targetLocator) || 0) + 1)
-      } else {
-        // If the linked note wasn't found as a root chunk, maybe it links to a heading directly?
-        // Let's try to find a partial match or just skip. For now, strict match.
-        // E.g., [[Note Title#Heading]]
-        if (link.includes('#')) {
-          const [note, heading] = link.split('#')
-          const targetHeadingLocator = formatVaultLocator(sourceId || '', note, heading)
-          if (chunks.has(targetHeadingLocator)) {
-             adjacency.get(locator)?.push(targetHeadingLocator)
-             inDegrees.set(targetHeadingLocator, (inDegrees.get(targetHeadingLocator) || 0) + 1)
-          }
-        }
       }
     }
   }
@@ -168,18 +218,11 @@ export function lintVaultGraph(graph: VaultGraph): string[] {
   const warnings: string[] = []
   for (const [locator, chunk] of graph.chunks.entries()) {
     for (const link of chunk.outgoingLinks) {
-      // Re-resolve link to check if it exists in the graph
-      // Note: We don't have the sourceId easily here, but we just check if it mapped to any target in adjacency
-      const targets = graph.adjacency.get(locator) || []
-      // The loader parses [[Link]], we check if ANY target in adjacency was successfully resolved from this link
-      // Actually, it's easier: just check if the outgoing link resolves to a known chunk.
-      // Since adjacency only stores successful resolutions in loadVaultSnapshot, if outgoingLinks.length > adjacency.length, some are broken.
-      // But we want to know WHICH ones.
-      // Let's re-implement the simple check:
       let found = false;
       const strippedLink = link.split('#')[0].trim();
       for (const knownChunk of graph.chunks.values()) {
-        if (knownChunk.title === strippedLink || knownChunk.title === link) {
+        const basename = knownChunk.title.split('/').pop() || knownChunk.title;
+        if (knownChunk.title === strippedLink || basename === strippedLink) {
           found = true;
           break;
         }
