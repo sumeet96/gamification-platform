@@ -30,9 +30,11 @@ Transformation, and course 8 `DT-2026` plus all its content still exists and sti
 Singh supervises, ~110 students, from mid-Sept 2026, unchanged. The corpus is what changed, not the
 artifact: content comes from **two source kinds combined** — Prof. Singh's own PDF decks, and the
 user's Obsidian vault built from *Business Gamification for Dummies* (the book itself cannot be
-uploaded). **No knowledge-repository ingestion path exists yet** — everything today assumes one
-uploaded PDF per source. PDF stays as the fallback: a vault can always be compiled to PDF.
-See `HANDOFF.md` §39. Budget is ~400–450 hours over six months and near-zero cash. Resist scope creep.
+uploaded). **Vault ingestion works on `feat/vault-ingestion` as of 29 Aug 2026** — zip → wikilink
+graph → clustered generation, filtered on a `corpus:` frontmatter field. **The vault is 73% research
+papers and only ~7% book, so the corpus filter is load-bearing, not a nicety**, and the book itself is
+~15% written. PDF stays as the fallback. See `HANDOFF.md` §39, §46.
+Budget is ~400–450 hours over six months and near-zero cash. Resist scope creep.
 
 Stack: Next.js 16 / React 19 / Tailwind v4, Neon serverless Postgres, Vercel Hobby. Auth is real
 email+password; the whole app is gated deny-by-default in `proxy.ts`, and `events.student_id` comes
@@ -56,8 +58,8 @@ Topic detail, read when the work touches it: generation and validator methodolog
 `docs/architecture/generator-spec.md`; game selection and content findings in
 `docs/architecture/games-and-content-findings.md`; difficulty calibration in
 `docs/experiments/2026-08-02_term-item-calibration.md`; **vault / knowledge-repository ingestion in
-`docs/architecture/vault-ingestion-design.md` (a build spec, nothing built — read it before touching
-`content_items.page` or any generator)**; local models and ingestion in
+`docs/architecture/vault-ingestion-design.md` (the spec; built on `feat/vault-ingestion`, so read
+`docs/CURRENT_STATE.md` for what is actually true)**; local models and ingestion in
 `docs/architecture/local-models-and-ingestion.md`; the data layer in
 `docs/architecture/data-layer.md`.
 

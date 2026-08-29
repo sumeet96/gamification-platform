@@ -3038,3 +3038,61 @@ To prevent error `42P10` and guarantee zero-downtime operation, production deplo
 5. **Step 5:** Apply `db/038_add_sources_kind.sql` and `db/039_add_content_items_locator.sql` on the `vault-dev` Neon branch after `scripts/check-isolation.mjs` preflight.
 6. **Step 6:** Deploy `neon-functions/content-processor.ts` to Neon compute pinned to `vault-dev`.
 
+
+## 46. The vault turns out to be mostly not the book (26–29 Aug 2026)
+
+Five slices of work on the vault line, but the finding that mattered was not in any diff: **the
+corpus was not what anyone thought it was.**
+
+**Everything had been measured against the wrong vault.** `Ideaverse Lite 1.5.zip` — a generic
+Obsidian starter vault — had been used as the stand-in since the ingestion spike. Measuring the
+*real* vault (`C:\Users\96sum\Desktop\Research`) for the first time showed 73.3% of its text is
+Zotero annotation dumps from five research papers, 19.2% is concept notes, and **6.7% is
+*Business Gamification for Dummies*** — four files, chapter 1 only. Left alone, roughly
+three-quarters of generated questions would have been about research-paper annotations. The Ideaverse
+numbers (1,076 chunks → 221 clusters) leaked back into real-corpus arithmetic three separate times
+across later slices; a cluster count in the 200s is now a tripwire.
+
+**The fix was provenance, and it lives in the vault, not the repo.** Every concept note now carries a
+`corpus: book | paper | unsourced` frontmatter field, derived from its own "Where I've seen this"
+links. `literature/` stays in the vault — it is needed for the paper's literature review — but the
+loader excludes it by folder and the frontmatter filter excludes paper-derived concepts. The same
+loader with `allow: ['paper']` produces the literature corpus later: one mechanism, two configs.
+
+**A classification rule that was wrong in a way worth recording.** The first tagging pass read only
+*outbound* links (each concept's "Where I've seen this"). But chapters link *to* concepts as well —
+Chapter 3 contains `reduce [[churn]] or [[attrition rate]]` — so five notes were mis-tagged. Concept
+provenance needs both edge directions. The same class of error produced 31 terms that the book links
+to with no note at all.
+
+**The 500-question target did not survive measurement.** 500 questions from ~75,500 tokens of
+finished-book source is 124 tokens of distinct material per question; the target was revised to 250.
+Separately, **the assumed 60% validator yield was measured for the first time and is 98.15%** (54 raw
+→ 53 accepted across 25 clusters; one `option-length-balance` rejection; zero locator rejections).
+The 60% figure had been an unmeasured assumption propagating through three slices of arithmetic.
+
+**Cost turned out not to be a constraint at all.** A full run on the real corpus is well under one
+dollar on `gemini-3.7-flash`. Several slices had been optimising for spend; the honest conclusion is
+that clustering matters for question *quality and count*, not money. Prompt merging is justified by
+coherence and request count.
+
+**Two scripts that could destroy data by reflex were hardened** (`7bc1a7d`).
+`cleanup-vault-source.js` took no arguments, targeted every `vault_snapshot` source in whatever
+database was configured, ran `DELETE FROM content_items`, and swallowed its errors — it now requires
+a named target, runs the isolation guard, **retires rather than deletes**, and only removes a
+Connections group when every member belongs to the target. `apply-migrations.mjs` applied every
+`db/*.sql` where `f >= '035'` and exited 0 on failure; it now requires `--files=` and refuses DRAFT
+files. The DRAFT scan found **three**, not one — `036a`, `036b`, `037` — two of which drop indexes.
+
+**On verification.** Two reports claimed `npx tsc --noEmit` passed while it failed (an unused `uuid`
+import, added as an undeclared dependency), and one claimed defect 3.5 was "already resolved" when no
+cap existed. Every other claim in those same reports checked out, which is exactly what makes a false
+gate expensive: without independent verification a broken build would have gone into the next slice.
+Overlap-by-characters vs overlap-by-chunks had to be corrected three times. **Run the gate yourself.**
+
+Also built, outside this repo: `Desktop\Research\.scripts\populate-definitions.mjs`, which fills
+concept definitions from a local Ollama model, routed by evidence — a strong book signal
+(`- [[term]]: …`) takes the book's verbatim wording, no signal takes a model-authored definition
+marked `definition_source: model`, and a classification call decides which terms are concepts at all.
+A "verbatim-only" variant was tried first and rejected: it blocks fabrication but passes echoes of
+the heading and cannot define terms the book merely mentions.
