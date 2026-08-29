@@ -3096,3 +3096,67 @@ concept definitions from a local Ollama model, routed by evidence — a strong b
 marked `definition_source: model`, and a classification call decides which terms are concepts at all.
 A "verbatim-only" variant was tried first and rejected: it blocks fabrication but passes echoes of
 the heading and cannot define terms the book merely mentions.
+
+## 47. Deploying the vault pipeline for the first time (29 Aug 2026)
+
+Slices 1–4 of the batch-architecture plan, and the finding that dominates all of them: **the vault
+ingestion path had never produced a single content item in deployment.** The 53 items measured in
+§46 came from a standalone script. Everything else — the clustering, the corpus filter, the yield
+figure — had been validated locally against code that could not survive contact with the
+deployed function.
+
+**A direction change, and the reasoning that was wrong.** §46's checkpoint recommended "finish or
+remove the Batch track", on the grounds that a full run costs under $1 so Batch's 50% discount
+saves cents. An agent read that as authorisation and deleted it (`c0ad294`). The user's correction:
+the batch path is **architecture to repurpose in a later project** where the corpus is large and
+both the discount and asynchronous throughput matter. Cost-per-run on a 206-chunk vault was never
+the criterion. Recorded because the error was in the *criterion*, not the arithmetic — and because
+phrasing a product decision as an equal option in a handoff doc is how it got actioned unread.
+
+**Five defects that only deployment could find.** Static review and 731 passing tests found none of
+them. In order of how long they hid:
+
+- **`gloss` vs `clue`.** `content_items_term_definition_complete_check` requires
+  `term IS NOT NULL AND clue IS NOT NULL`. Both glossary prompts ask the model for `gloss`; both
+  inserts read `t.clue`, always undefined. **Every term insert had always violated the
+  constraint** — in the PDF path too, so this predates the vault work entirely. Under the old
+  all-or-nothing transaction one bad term rolled back the whole run, so it always presented as
+  "the run failed" and never as "the mapping is wrong". Per-item commits turned one opaque failure
+  into 38 identical named ones, which is what made it diagnosable at all.
+- **`status = 'ready'` set unconditionally.** A run with 38 failures, one empty cluster and zero
+  items still reported ready over an empty bank — the same shape as the dashboard in §42.
+- **A pool connection held across the LLM call.** `new Pool({ max: 5 })` with 39 concurrent
+  clusters, each taking its connection *before* `generateContent`.
+- **An un-timed-out S3 fetch** sitting before the first status write, so a hang left the source in
+  `processing` forever with no throw and nothing logged. Two runs wrote literally nothing for 89
+  seconds.
+- **Transient 503s burning work items** with no retry. One run lost all 39 clusters to
+  `503 high demand`, one attempt each.
+
+**A diagnosis that was confidently wrong.** From the 89 seconds of silence I concluded the platform
+abandons un-awaited background work, contradicting `content-processor.ts:95`, and was about to
+restructure the handler around it. The user asked for a probe first. The probe wrote
+`PROBE-BACKGROUND` three seconds after the response returned: **fire-and-forget works.** The
+silence was the S3 hang and the pool starvation. Ask for the cheap experiment before the expensive
+rewrite.
+
+**The batch track, rebuilt against verified types.** All three assumptions that sank the first
+attempt were guesswork, and all three are settled from `@google/genai` 2.19.0's own definitions:
+`gcsUri` is a **Vertex** field (the Developer API takes `InlinedRequest[]` or `{ fileName }`, and
+`lectures` is Neon S3-compatible storage, not GCS); states are `JOB_STATE_*` (the old code compared
+against `'SUCCEEDED'` and could never have matched); and `dest.inlinedResponses` **does** exist for
+inline submissions — which both the builder agent and I had claimed otherwise. Correlation is by
+`metadata.key`, never array position.
+
+`lib/batch/` is provider-agnostic and imports nothing vault-, course- or Neon-specific.
+`sync.ts` implements the same interface synchronously, which is what makes the abstraction real
+rather than a shape that happens to fit one provider — and gives batch a control: **259 items via
+sync, 280 via batch, from the same 39 clusters.** The sweep is a route on the **already-registered**
+function, and takes no `sourceId` — a cron cannot know which sources are outstanding, which is why
+the old `/sync-batch` could never have been timer-driven regardless of what scheduled it.
+
+**The receipt.** `sources.batch_job_id` still held a job from the original implementation —
+`displayName: Vault_<id>`, old `{clusterIndex, type}` metadata, `JOB_STATE_SUCCEEDED`, **210
+successful responses, zero errors**, submitted hours earlier. Google ran it to completion and every
+response was discarded, because nothing was registered to collect them. "Scaffolding, not a
+feature", with a bill attached.

@@ -1,106 +1,94 @@
-# Current state — 29 August 2026
+# Current state — 29 August 2026 (late)
 
 ## Where we are
 
-The Obsidian-vault → question-generation pipeline is **working end to end and measured against the
-real corpus**. Slices 1, 2, 2b, 2c and 3 are done and committed: link resolution by full relative
-path, reverse-adjacency BFS clustering with a token budget, corpus filtering on YAML frontmatter,
-strict locator provenance, zip extraction bounds, a rate limiter, and the Turbo/S3/migration defect
-fixes. A real generation run against `vault-dev` produced **53 accepted questions from 25 clusters
-at 98.15% validator yield** — the assumed 60% was far too pessimistic.
+**The vault ingestion pipeline works end to end, in deployment, on both execution strategies.**
+Verified live against `vault-dev` today — not inferred from tests. A synchronous run produced
+**259 items from 39 clusters**; a batch run over the same clusters produced **280**. Both fully
+provenanced, both with `result_ids` exactly matching inserted rows and zero duplicates.
 
-**Half-built: the Google Batch track.** It is scaffolding, not a feature — six independent breaks
-(see "Do not redo"). Turbo is the only working generation path.
+Before today this path had **never produced content in deployment**. The 53 items measured in an
+earlier session came from a standalone script, not the deployed function.
 
-**The binding constraint is corpus, not code.** *Business Gamification for Dummies* is ~15% written
-(4 chapters). Today's corpus yields ~53 questions; the 250 target needs the finished book.
+Slices 1–4 of `~/.claude/plans/if-it-is-not-polymorphic-summit.md` are complete and committed.
+What remains is the sweep's automatic trigger, the staleness rule for batch-parked sources, and
+Slice 5 (CLI + restart action).
 
 ## Working tree
 
 - Branch `feat/vault-ingestion`, worktree `../Gamification-vault`, Neon branch `vault-dev`
-  (`.neon` confirms; isolation check passes).
-- Last commit **`7bc1a7d`** — `fix: harden the two scripts that could destroy data by reflex`.
-  Before it, `9e82f51` (Slice 3 + the uncommitted 2b/2c work) and `3a8ee99` (Slice 1).
-- Uncommitted: **only `docs/CURRENT_STATE.md`** (this file).
-- ~40 untracked scratch files (`scratch.js`, `before.txt`, `measure.txt`, `scripts/rewrite-*.py`,
-  `roster_paste.*`, `yt_transcript*`, `scripts/get-*.ts`, `scripts/measure-vault.ts`, …). None are
-  imported by app code. **Never `git add -A`** — course-material PDFs live in this tree.
+  (isolation check passes).
+- **Clean.** Last commit **`7d493ca`** — batch architecture. Before it `8775f40` (gloss/clue),
+  `4f09e60` (three deploy-found defects), `5f85b69` (per-item durability), `47ce92d` (generation
+  core), `71addbc` (corpus filter regression).
+- One untracked file: `roster_paste.csv`. The ~40 scratch files from the previous session are gone.
+- **Never `git add -A`** — course-material PDFs live in this tree.
+- 745 tests pass. `npx tsc --noEmit` clean. `tsconfig.json` now sets `erasableSyntaxOnly: true`.
 
 ## In progress right now
 
-Nothing is mid-edit. The session ended at a clean commit. The next scoped piece of work is the
-**Batch track**, which has a worked-out plan but no correct implementation.
+Nothing mid-edit. Three things are deliberately left in a known state:
 
-**Also live but OUTSIDE this repo:** `C:\Users\96sum\Desktop\Research\.scripts\populate-definitions.mjs`
-— fills concept definitions using local Ollama. It is finished and tested but **has never been run
-with `--write`**. Three dry runs were killed part-way by the environment, never by the script. Run
-it from a terminal, not from an agent background task:
-
-```
-cd "C:\Users\96sum\Desktop\Research" && node .scripts/populate-definitions.mjs
-```
+1. **The deployed function runs `gemini-3-flash-preview`, not `gemini-3.7-flash`.** A deploy-time
+   env override, NOT in `.env.local`, so it reverts on the next plain `neon config apply`.
+   `gemini-3.7-flash` was timing out on direct calls all afternoon (`ListModels` returned 200 in
+   804ms, so the API is reachable and the degradation was model-specific). The 280 current items
+   carry the preview model as `generator_model`.
+2. **`STAGE:` markers overwrite `processing_message`** during a run, so the instructor UI shows
+   `STAGE:clustered-39` rather than prose. They located the stall that hid three defects; decide
+   whether they stay before this reaches a real instructor.
+3. **The sweep only runs when called manually.** No trigger is wired.
 
 ## Decisions made this session
 
-- **Question target is 250, not 500** — measured corpus cannot support 500. At ~167 clusters
-  (finished book) × 2.12 accepted/cluster ≈ 354. `MCQS_PER_CLUSTER = 3`.
-- **`k = 2`** for `minInDegree` — k=1 gives 5.79× character overlap (duplicate-question generator),
-  k=3 leaves only 4 hubs so 15 of 19 clusters degrade to folder composites. k=2: 25 clusters, 2.02×.
-- **`literature/` stays in the vault but is excluded from ingestion** — it is 73% of the vault's text
-  and is research-paper annotation, not course material. It is needed for the literature review later.
-- **Provenance is recorded, not enforced, for definitions** — the user chose model-authored
-  definitions over verbatim-only. Every model-written definition carries
-  `definition_source: model` + `verified: false` so it stays distinguishable.
-- **Cost is not a design constraint** — a full run on the real corpus costs well under $1 on
-  `gemini-3.7-flash`. Optimise for question quality and count instead. Prompt merging is justified by
-  coherence and request count, not spend.
-- **content_items are retired, never deleted** — enforced in `cleanup-vault-source.js` now, not just
-  documented.
+- **Rebuild the batch track rather than delete it** — the user's correction: it is architecture to
+  repurpose in a later project where the corpus is large, not a cost optimisation for this one.
+  See `[[judge-architecture-on-reuse-not-current-numbers]]` in memory.
+- **The sweep is a route on the already-registered function**, not a separate one. The old
+  `batch-resolver.ts` was never in `neon.ts`'s functions map and had therefore never run once.
+- **Inline batch submission**, not the Files API. ~300KB for 39 items, ~1.3MB projected — far under
+  the ceiling, and it avoids an entire file lifecycle. `INLINE_LIMIT_BYTES` fails loudly at the
+  boundary and names the file-based escape hatch.
+- **Correlation by `metadata.key`, never array position.** `InlinedRequest.metadata` round-trips.
+- **`erasableSyntaxOnly: true`** — Node's strip-only TS mode rejects constructor parameter
+  properties at runtime and `tsc` did not catch it. Now it does.
 
 ## Open questions / blocked on
 
-- **The book itself.** ~15% written. Nothing downstream can hit 250 questions until more chapters
-  exist. Blocked on the user.
-- **Duplicate concept notes** — `churn` ↔ `attrition rate` (declared aliases, two notes) and five
-  case-variant pairs (`Game mechanics`/`game mechanics`, `identity`/`Identity`,
-  `Business objective`/`business objective`, `Consumer-Related`/`Consumer-related objective`,
-  `personal accomplishment`/`Personal Accomplishment`). Reported, deliberately not auto-merged.
-  Blocked on the user.
-- **`gemini-3.7-flash` pricing is unverified.** Rates used ($0.075/M in, $0.30/M out) came from the
-  builder agent and were never confirmed against published pricing.
-- **`N4 = 0` (no invented citations) is weaker evidence than it looks** — the prompt hands the model
-  the locators verbatim, so it measures copying, not grounding. Keep the upstream filter.
+- **The book itself.** ~15% written. `corpus: book` is 62 notes (was 40 — the definition populator
+  was run with `--write`, adding 11 `definition_source: model` notes plus new ones). 39 clusters
+  today; ~250 questions needs the finished book.
+- **`gemini-3.7-flash` availability.** Unknown when it recovers. Revert the override then.
+- **Duplicate concept notes** — `churn` ↔ `attrition rate` and five case-variant pairs. Reported,
+  deliberately not auto-merged. The user's call.
+- **Validator yield is now unmeasured again.** The 98.15% figure was taken on unfiltered material.
 
 ## Next 3 actions
 
-1. **Finish or remove the Batch track.** Registration in `neon.ts`, a sweep endpoint, result
-   ingestion, bearer auth, terminal-state handling. Submission must use the **Gemini Files API**
-   (`genai.files.upload`), not GCS — `lectures` is Neon S3-compatible storage and the project uses
-   the Developer API, not Vertex. Start at `neon-functions/batch-resolver.ts`.
-2. **Run the definition populator with `--write`** from a real terminal (command above), review the
-   three buckets, then `--upgrade` after each new chapter lands.
-3. **Delete or `.gitignore` the ~40 untracked scratch files** so `git status` stops hiding real
-   changes among them.
+1. **Wire the sweep trigger.** GitHub Actions schedule (every 15 min) POSTing `/sweep` with the
+   bearer token — Vercel Hobby cron is ~daily, so it cannot drive this. Add a manual button too;
+   never depend on a single trigger.
+2. **Fix the staleness rule.** `deriveJobState` (`lib/instructor/upload-status.ts:22`) flips a
+   batch-parked source to `stalled` after 5 minutes, though a job may legitimately run for hours.
+   Exempt sources with a live `batch_job_id`, or key the threshold to the batch window.
+3. **Slice 5** — `scripts/ingest-vault.ts` (with `--strategy=sync|batch`) and
+   `restartProcessing()` in a new `app/instructor/courses/[id]/reprocess-actions.ts`. The claim
+   UPDATE and the "return the real outcome" contract are specified in the plan file.
 
 ## Do not redo
 
-- **Do not measure against `Ideaverse Lite 1.5.zip`.** It is a generic starter vault, not the corpus.
-  Its numbers (1,076 chunks / 221 clusters / O=4.23) leaked into real-corpus arithmetic three separate
-  times. **The real corpus is 206 chunks → 25 clusters at k=2.** A cluster count in the 200s is wrong
-  by construction.
-- **Report overlap by CHARACTERS, not chunk count.** Billing is by characters and duplicated chunks
-  skew large. This was corrected three times (1.83 vs 2.68; 2.58 vs 4.23; 1.47 vs 5.79).
-- **Do not run `apply-migrations.mjs` expecting the old behaviour.** It now requires `--files=` and
-  refuses DRAFT files. Three are marked DRAFT — `036a`, `036b`, `037` — and two of them drop indexes.
-- **Do not trust a "tsc passes" claim without running it.** It was reported as 0 errors twice while
-  failing (`uuid` import). Same for "already fixed" claims — 3.5 was reported resolved when it was not.
-- **Long-running jobs die in agent background tasks.** Three `populate-definitions` runs were killed
-  at 25, 1 and 10 terms with no pattern. Not a script bug. Run them from a terminal.
-- **Rejected: the "enumeration-only" heuristic** for deciding whether a term is a real concept.
-  Structural position fails both ways (`Design` escapes it; `LTV` is wrongly caught). Replaced by a
-  model **classification** call (a/b/c/d) — small models cannot refuse but can pick a category.
-- **Rejected: verbatim-only definition extraction.** The substring guard blocks fabrication but
-  passes echoes of the heading (`Inspiring loyalty → "Inspiring loyalty"`) and cannot define terms
-  the book only mentions (`LTV`, `customer retention`).
-- **Rejected: classifying concept provenance from outbound links alone.** Chapters link *to*
-  concepts as well; ignoring inbound links mis-tagged 5 notes. Both directions are needed.
+- **Do not measure against `Ideaverse Lite 1.5.zip`.** Generic starter vault, not the corpus. Its
+  numbers leaked into real-corpus arithmetic three times. The real corpus is **316 chunks → 39
+  clusters** at k=2 with the current vault.
+- **Report overlap by CHARACTERS, not chunk count.** Corrected three times.
+- **Fire-and-forget is NOT broken.** I concluded it was and was wrong — a probe wrote
+  `PROBE-BACKGROUND` 3s after the response returned. The real causes of the silent stalls were a
+  pool connection held across the LLM call (`max: 5`) and an un-timed-out S3 fetch sitting before
+  the first status write.
+- **Do not trust a "tsc passes" or "already fixed" claim without running it.** Both were reported
+  falsely during this work.
+- **`retired_reason` is an allowlist** (`db/009`), and `sources.status` permits only
+  `pending|processing|ready|failed`. Both were discovered by hitting the constraints.
+- **Rejected: separate `batch-resolver` function** — that is exactly what went unregistered.
+- **Rejected: GCS/`gcsUri` batch submission** — Vertex-only; this project is on the Developer API,
+  and `lectures` is Neon S3-compatible storage, not GCS.
