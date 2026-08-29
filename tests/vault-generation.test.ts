@@ -58,7 +58,7 @@ test('parseClusterOutput nulls a REAL locator belonging to a different cluster',
   // not part of THIS cluster's prompt, so the model could not have read it here.
   const c = cluster('hub', ['note/one'])
   const out = parseClusterOutput(
-    JSON.stringify({ terms: [{ term: 't', locator: 'other/note' }] }), c)
+    JSON.stringify({ terms: [{ term: 't', gloss: 'a definition', locator: 'other/note' }] }), c)
   assert.equal(out.terms[0].locator, null)
 })
 
@@ -100,4 +100,31 @@ test('computePlanFingerprint is order-independent but config-sensitive', () => {
     computePlanFingerprint(['a', 'b'], cfg),
     computePlanFingerprint(['a', 'b', 'c'], cfg),
     'a changed cluster set must invalidate a resume')
+})
+
+test('parseClusterOutput maps gloss -> clue, which the DB constraint requires', () => {
+  // content_items_term_definition_complete_check enforces term IS NOT NULL AND clue IS NOT NULL.
+  // Both glossary prompts ask the model for `gloss`, and the insert reads `clue` -- so without
+  // this normalisation every single term insert violated the constraint. It took a real
+  // deployment run to surface: 38 of 39 clusters failed on exactly this.
+  const c = cluster('hub', ['note/one'])
+  const out = parseClusterOutput(
+    JSON.stringify({ terms: [{ term: 'Gamification', gloss: 'use of game mechanics', locator: 'note/one' }] }), c)
+  assert.equal(out.terms.length, 1)
+  assert.equal(out.terms[0].clue, 'use of game mechanics')
+  assert.equal(out.terms[0].locator, 'note/one')
+})
+
+test('parseClusterOutput prefers an explicit clue over gloss', () => {
+  const c = cluster('hub', ['note/one'])
+  const out = parseClusterOutput(
+    JSON.stringify({ terms: [{ term: 'T', clue: 'explicit', gloss: 'fallback' }] }), c)
+  assert.equal(out.terms[0].clue, 'explicit')
+})
+
+test('parseClusterOutput skips a term with neither clue nor gloss rather than failing the insert', () => {
+  const c = cluster('hub', ['note/one'])
+  const out = parseClusterOutput(JSON.stringify({ terms: [{ term: 'Orphan' }] }), c)
+  assert.deepEqual(out.terms, [], 'an undefinable term must not reach the DB')
+  assert.ok(out.warnings[0].includes('no clue/gloss'))
 })

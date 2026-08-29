@@ -214,6 +214,7 @@ async function processSource(sourceId: string, requestUrl: string) {
   let questions: any[] = []
   let terms: any[] = []
   let vaultGraph: any = null
+  let vaultOutcome: { done: number; failed: number; pending: number; items: number } | null = null
 
   const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-3.7-flash' })
 
@@ -361,7 +362,7 @@ async function processSource(sourceId: string, requestUrl: string) {
               await clusterClient.query(
                 `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
-                [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, locator, sourceExcerpt]
+                [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue ?? t.gloss, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, locator, sourceExcerpt]
               )
               ids.push(contentId)
             }
@@ -377,6 +378,24 @@ async function processSource(sourceId: string, requestUrl: string) {
         if (clusterClient) clusterClient.release()
       }
     }))
+
+    // The run's real outcome. status='ready' was previously set unconditionally further down,
+    // so a run in which every cluster failed still reported ready with an empty bank -- which is
+    // exactly what happened on 29 Aug 2026 (38 failed, 1 empty, 0 items, status 'ready').
+    const tally = await pool.query(
+      `select status, count(*)::int n from generation_work_items where source_id = $1 group by status`,
+      [sourceId]
+    )
+    const counts: Record<string, number> = {}
+    for (const r of tally.rows) counts[r.status] = r.n
+    const inserted = await pool.query(
+      `select count(*)::int n from content_items where source_id = $1 and retired_at is null`, [sourceId])
+    vaultOutcome = {
+      done: counts.done ?? 0,
+      failed: counts.failed ?? 0,
+      pending: counts.pending ?? 0,
+      items: inserted.rows[0].n,
+    }
   } else {
     // 3. Upload to Google AI File Manager
     console.log(`Uploading to Google AI File Manager...`)
@@ -608,7 +627,7 @@ Output as JSON array matching this schema:
       await client.query(
         `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
-        [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, locator, sourceExcerpt]
+        [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue ?? t.gloss, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, locator, sourceExcerpt]
       )
     }
 
@@ -651,10 +670,21 @@ Output as JSON array matching this schema:
       await client.query(`UPDATE sources SET knowledge_index = $1 WHERE id = $2`, [indexMd, sourceId])
     }
     
-    await client.query(
-      `UPDATE sources SET status = 'ready' WHERE id = $1`,
-      [sourceId]
-    )
+    // A vault run that produced nothing, or left work unfinished, is not 'ready'. Marking it
+    // failed is what makes it visible in the UI and restartable rather than silently empty.
+    if (vaultOutcome && (vaultOutcome.items === 0 || vaultOutcome.failed > 0 || vaultOutcome.pending > 0)) {
+      const msg = `${vaultOutcome.items} item(s); clusters done ${vaultOutcome.done}, failed ${vaultOutcome.failed}, pending ${vaultOutcome.pending}`
+      console.error(`Source ${sourceId} did not complete cleanly: ${msg}`)
+      await client.query(
+        `UPDATE sources SET status = 'failed', processing_message = $2, processing_updated_at = NOW() WHERE id = $1`,
+        [sourceId, msg]
+      )
+    } else {
+      await client.query(
+        `UPDATE sources SET status = 'ready', processing_message = $2, processing_updated_at = NOW() WHERE id = $1`,
+        [sourceId, vaultOutcome ? `${vaultOutcome.items} items from ${vaultOutcome.done} clusters` : 'ready']
+      )
+    }
     
     await client.query('COMMIT')
     console.log(`Source ${sourceId} processing complete!`)

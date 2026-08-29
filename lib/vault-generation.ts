@@ -31,6 +31,10 @@ export type GeneratedQuestion = {
 
 export type GeneratedTerm = {
   term?: string
+  /** The definition line. Both glossary prompts ask the model for `gloss`, but the column is
+   *  `clue` and content_items_term_definition_complete_check requires it NOT NULL -- so a term
+   *  with only `gloss` set fails the insert. Normalised here so neither caller has to remember. */
+  clue?: string
   gloss?: string
   locator: string | null
   source_excerpt?: string
@@ -136,7 +140,13 @@ export function parseClusterOutput(text: string, cluster: VaultCluster): Cluster
   if (Array.isArray(parsed.terms)) {
     for (const item of parsed.terms) {
       if (!item || typeof item !== 'object') continue
-      out.terms.push({ ...item, locator: scrub(item.locator), clusterKey })
+      // `gloss` is what the prompt asks for; `clue` is what the column is called and what the
+      // NOT NULL check constraint enforces. Without this every term insert violates
+      // content_items_term_definition_complete_check.
+      const clue = typeof item.clue === 'string' && item.clue.trim() ? item.clue
+                 : (typeof item.gloss === 'string' && item.gloss.trim() ? item.gloss : undefined)
+      if (!clue) { out.warnings.push(`cluster ${clusterKey}: term "${item.term}" has no clue/gloss, skipped`); continue }
+      out.terms.push({ ...item, clue, locator: scrub(item.locator), clusterKey })
     }
   } else if ('terms' in parsed) {
     out.warnings.push(`cluster ${clusterKey}: "terms" was present but not an array`)
