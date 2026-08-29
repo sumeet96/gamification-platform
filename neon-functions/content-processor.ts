@@ -35,7 +35,6 @@ import {
 import { createClient } from '../scripts/lib/llm-client.mjs'
 import { loadVaultSnapshot, lintVaultGraph } from '../lib/vault-loader'
 import { partitionGraphIntoClusters } from '../lib/vault-cluster'
-import { GoogleGenAI } from '@google/genai'
 
 // The one shape a `page` value must have to reach the DB or the validator: a positive integer
 // that fits Postgres `int4`. Gemini is prompted for a page number but nothing enforces its type,
@@ -177,7 +176,7 @@ async function processSource(sourceId: string, requestUrl: string) {
 
   // 1. Fetch source details from DB
   const { rows } = await pool.query(
-    `SELECT subject, filename, status, kind, is_turbo FROM sources WHERE id = $1`,
+    `SELECT subject, filename, status, kind FROM sources WHERE id = $1`,
     [sourceId]
   )
   if (rows.length === 0) {
@@ -211,7 +210,14 @@ async function processSource(sourceId: string, requestUrl: string) {
   if (source.kind === 'vault_snapshot') {
     await pool.query(`UPDATE sources SET processing_message = 'Unpacking vault and building graph...', processing_updated_at = NOW() WHERE id = $1`, [sourceId])
     console.log(`Extracting Vault Snapshot...`)
-    vaultGraph = await loadVaultSnapshot(arrBuffer, sourceId)
+    // The corpus filter is load-bearing, not a nicety: without it this reads ~1,123 chunks of which
+    // ~172 concept notes are `corpus: paper` (research-paper derived), instead of the ~206 chunks of
+    // actual book material. It was wired here in Slice 2c, lost when Slice 3 (9e82f51) rewrote this
+    // file, and restored on 29 Aug 2026. Both call sites must pass it -- see the boards path below.
+    vaultGraph = await loadVaultSnapshot(arrBuffer, sourceId, {
+      frontmatter: { field: 'corpus', allow: ['book'], missingPolicy: 'exclude' },
+      excludeFolders: EXCLUDE_FOLDERS
+    })
     const lintWarnings = lintVaultGraph(vaultGraph)
     if (lintWarnings.length > 0) {
       console.warn(`Found ${lintWarnings.length} broken links in the vault!`)
@@ -219,7 +225,7 @@ async function processSource(sourceId: string, requestUrl: string) {
     }
     const clusters = partitionGraphIntoClusters(vaultGraph)
     
-    await pool.query(`UPDATE sources SET processing_message = 'Found ' || $1 || ' clusters. Starting TURBO generation...', processing_updated_at = NOW() WHERE id = $2`, [clusters.length.toString(), sourceId])
+    await pool.query(`UPDATE sources SET processing_message = 'Found ' || $1 || ' clusters. Generating...', processing_updated_at = NOW() WHERE id = $2`, [clusters.length.toString(), sourceId])
 
     const { RateLimiter } = await import('../lib/rate-limiter.ts');
     const rateLimiter = new RateLimiter(14, 900000);

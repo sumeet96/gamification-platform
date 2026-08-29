@@ -37,7 +37,11 @@ const has = name => argv.includes(`--${name}`)
 const sourceId = arg('source-id')
 const allVault = has('all-vault')
 const confirm = has('confirm')
-const reason = arg('reason') || 'vault source cleanup'
+// db/009 keeps retired_reason a small allowlist, not free text, so the column stays
+// analyzable in SQL (`group by retired_reason`) for the paper. Validate here rather than
+// letting the DB check constraint fail at COMMIT after all the work is done.
+const RETIRED_REASONS = ['chart-title-term', 'superseded', 'under-determined', 'trivia', 'pre-pilot-reset', 'corrected']
+const reason = arg('reason') || 'superseded'
 
 function usage(msg) {
   console.error(`\n${msg}\n`)
@@ -50,6 +54,9 @@ function usage(msg) {
 
 if (!sourceId && !allVault) usage('Refusing to run: no target. Pass --source-id=<uuid> or --all-vault.')
 if (sourceId && allVault) usage('Pass either --source-id or --all-vault, not both.')
+if (!RETIRED_REASONS.includes(reason)) {
+  usage(`--reason must be one of: ${RETIRED_REASONS.join(', ')} (db/009 allowlist). Got "${reason}".`)
+}
 
 // ---- 1. isolation guard, before anything touches the database --------------
 try {
@@ -118,7 +125,7 @@ async function run() {
       console.log(`  connection groups with members from OTHER sources: ${mixed.length}  -> LEFT ALONE`)
       for (const g of mixed) console.log(`      ${g.group_id}  (${g.mine}/${g.total} members are ours)`)
     }
-    console.log(`  sources          ${ids.length}  -> marked retired, row kept`)
+    console.log(`  sources          ${ids.length}  -> row kept as-is, content retired`)
 
     if (!confirm) {
       console.log('\nDry run. Nothing was written. Re-run with --confirm to apply.')
@@ -144,12 +151,16 @@ async function run() {
       `update content_items set retired_at = now(), retired_reason = $2
         where source_id = any($1) and retired_at is null`, [ids, reason])
 
+    // sources.status is constrained to pending|processing|ready|failed (no 'retired'), and
+    // there is no retired_at on sources. The row is kept as-is so historical events stay
+    // resolvable; only its content is retired. Record why in processing_message.
     await client.query(
-      `update sources set status = 'retired', processing_message = $2 where id = any($1)`, [ids, reason])
+      `update sources set processing_message = $2 where id = any($1)`,
+      [ids, `content retired (${reason})`])
 
     await client.query('COMMIT')
     console.log(`\nDone. Retired ${retired.rowCount} content_items, removed ${whollyMine.length} connection group(s), ${cw.n} crossword board(s).`)
-    console.log('Source rows kept (retired), so historical events stay resolvable.')
+    console.log('Source rows kept unchanged, so historical events stay resolvable.')
   } catch (e) {
     try { await client.query('ROLLBACK') } catch {}
     console.error('\nFAILED, rolled back:', e.message)
