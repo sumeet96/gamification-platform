@@ -231,27 +231,110 @@ async function processSource(sourceId: string, requestUrl: string) {
     const { RateLimiter } = await import('../lib/rate-limiter.ts');
     const rateLimiter = new RateLimiter(14, 900000);
 
-    await Promise.all(clusters.map(async (cluster, clusterIndex) => {
+    // Per-cluster durability. Each cluster's content_items rows and its `done` row commit in
+    // ONE transaction, so an abrupt death loses at most the cluster in flight and the rest is
+    // resumable. Before this, every cluster accumulated in memory and landed in a single
+    // transaction AFTER this Promise.all -- a death at cluster 150 of 167 lost all 150, and the
+    // source could not be restarted (status stuck at 'processing', confirmUpload requires
+    // 'pending', nothing else calls /process). Re-uploading the zip was the only recovery.
+    const { planRun, commitWorkItem, failWorkItem } = await import('../lib/batch/store.ts')
+    const { clustersToWorkItems, computePlanFingerprint } = await import('../lib/vault-generation.ts')
+
+    const poolQuery = (sql: string, params?: unknown[]) => pool.query(sql, params as any[])
+    const workItems = clustersToWorkItems(clusters)
+    // MCQS_PER_CLUSTER is in the fingerprint because it changes what a key MEANS without
+    // changing the key itself; the keys already encode any clustering-config change.
+    const fingerprint = computePlanFingerprint(
+      workItems.map(w => w.key), { mcqsPerCluster: MCQS_PER_CLUSTER })
+    const { pending, alreadyDone } = await planRun(poolQuery, {
+      sourceId, keys: workItems.map(w => w.key), fingerprint,
+    })
+    if (alreadyDone.length > 0) {
+      console.log(`Resuming: ${alreadyDone.length} cluster(s) already done, ${pending.length} to go.`)
+    }
+    const byKey = new Map(clusters.map(c => [c.hubLocator, c]))
+    let completed = 0
+
+    await Promise.all(pending.map(async (itemKey) => {
+      const cluster = byKey.get(itemKey)
+      if (!cluster) return
       const mergedPrompt = buildClusterPrompt(cluster)
 
       const estimatedTokens = Math.ceil(mergedPrompt.length / 4);
       await rateLimiter.wait(estimatedTokens);
 
-      await pool.query(`UPDATE sources SET processing_message = 'Generating questions (Cluster ' || $1 || ' of ' || $2 || ')...', processing_updated_at = NOW() WHERE id = $3`, [(clusterIndex+1).toString(), clusters.length.toString(), sourceId])
+      await pool.query(`UPDATE sources SET processing_message = 'Generating questions (Cluster ' || $1 || ' of ' || $2 || ')...', processing_updated_at = NOW() WHERE id = $3`, [(++completed).toString(), pending.length.toString(), sourceId])
       console.log(`Processing vault cluster: ${cluster.hubLocator} (size: ${cluster.chunks.length})`)
 
+      // Each concurrent cluster needs its OWN connection: BEGIN/INSERT/COMMIT issued through
+      // pool.query could land on different connections, which would silently break the
+      // transaction boundary this whole design rests on.
+      const clusterClient = await pool.connect()
+      const clusterQuery = (sql: string, params?: unknown[]) => clusterClient.query(sql, params as any[])
       try {
         const res = await model.generateContent({
           contents: [{ role: 'user', parts: [{ text: mergedPrompt }] }],
           generationConfig: { responseMimeType: 'application/json' }
         })
-        const text = res.response.text();
-        const out = parseClusterOutput(text, cluster)
+        const out = parseClusterOutput(res.response.text(), cluster)
         for (const w of out.warnings) console.warn(w)
-        for (const q of out.questions) questions.push({ ...q, clusterIndex })
-        for (const t of out.terms) terms.push({ ...t, clusterIndex })
-      } catch (e) {
-        console.error('Failed to parse merged response for cluster:', cluster.hubLocator, e)
+
+        // Same page-normalisation and validation the PDF path applies, but scoped to this
+        // cluster so a rejection here cannot take the rest of the run down.
+        for (const q of out.questions as any[]) {
+          if (q && typeof q === 'object' && 'page' in q) {
+            const n = normalizePage((q as any).page)
+            if (n === undefined) delete (q as any).page
+            else (q as any).page = n
+          }
+        }
+        const { passed: clusterQuestions, rejected } = validateQuestions(out.questions) as {
+          passed: any[]
+          rejected: { index: number; rule: string; quote: string }[]
+        }
+        if (rejected.length > 0) {
+          console.warn(`Cluster ${cluster.hubLocator}: rejected ${rejected.length} of ${out.questions.length} MCQs`)
+          for (const r of rejected) console.warn(`  [${r.index}] ${r.rule}: ${r.quote}`)
+        }
+
+        await commitWorkItem(clusterQuery, {
+          sourceId, itemKey,
+          write: async () => {
+            const ids: string[] = []
+            for (const q of clusterQuestions) {
+              const contentId = 'itm_' + randomBytes(8).toString('hex')
+              const page = normalizePage(q.page) ?? null
+              const locator = typeof q.locator === 'string' && q.locator.trim() ? q.locator : null
+              const sourceExcerpt = typeof q.source_excerpt === 'string' && q.source_excerpt.trim() ? q.source_excerpt : null
+              await clusterClient.query(
+                `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, locator, source_excerpt, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
+                [contentId, sourceId, source.subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(), page, locator, sourceExcerpt]
+              )
+              ids.push(contentId)
+            }
+            for (const t of out.terms as any[]) {
+              const contentId = 'itm_' + randomBytes(8).toString('hex')
+              const page = normalizePage(t.page) ?? null
+              const locator = typeof t.locator === 'string' && t.locator.trim() ? t.locator : null
+              const sourceExcerpt = typeof t.source_excerpt === 'string' && t.source_excerpt.trim() ? t.source_excerpt : null
+              await clusterClient.query(
+                `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
+                [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, locator, sourceExcerpt]
+              )
+              ids.push(contentId)
+            }
+            return ids
+          },
+        })
+      } catch (e: any) {
+        // One cluster failing is not fatal: the others still commit, and this one is retried
+        // on the next resume rather than taking down a 167-cluster run.
+        console.error('Cluster failed:', cluster.hubLocator, e?.message ?? e)
+        await failWorkItem(poolQuery, { sourceId, itemKey, error: String(e?.message ?? e) })
+      } finally {
+        clusterClient.release()
       }
     }))
   } else {
