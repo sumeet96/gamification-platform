@@ -35,6 +35,7 @@ import {
 import { createClient } from '../scripts/lib/llm-client.mjs'
 import { loadVaultSnapshot, lintVaultGraph } from '../lib/vault-loader'
 import { partitionGraphIntoClusters } from '../lib/vault-cluster'
+import { buildClusterPrompt, parseClusterOutput } from '../lib/vault-generation.ts'
 
 // The one shape a `page` value must have to reach the DB or the validator: a positive integer
 // that fits Postgres `int4`. Gemini is prompted for a page number but nothing enforces its type,
@@ -231,41 +232,8 @@ async function processSource(sourceId: string, requestUrl: string) {
     const rateLimiter = new RateLimiter(14, 900000);
 
     await Promise.all(clusters.map(async (cluster, clusterIndex) => {
-      const clusterContent = cluster.chunks.map((c: any) => `--- [Locator: ${c.locator}] ---\n${c.content}\n`).join('\n')
-      
-      const mergedPrompt = `
-Analyze the following cluster of interconnected concepts from a knowledge graph.
-Perform TWO tasks:
-1. Generate up to ${MCQS_PER_CLUSTER} cognitively demanding, scenario-based multiple-choice questions. Focus on synthesis and application, not recall.
-2. Build a CONCEPT GLOSSARY extracting key definitions from the text.
+      const mergedPrompt = buildClusterPrompt(cluster)
 
-Output strictly as a JSON object matching this schema:
-{
-"questions": [
-  {
-    "topic": "The general topic",
-    "difficulty": 3,
-    "prompt": "The question text",
-    "options": ["Option A", "Option B", "Option C", "Option D"],
-    "answer": 0,
-    "why_this_difficulty": "Why this is a 3",
-    "locator": "...",
-    "source_excerpt": "..."
-  }
-],
-"terms": [
-  {
-    "term": "...",
-    "gloss": "...",
-    "locator": "...",
-    "source_excerpt": "..."
-  }
-]
-}
-
-Source Material:
-${clusterContent}
-`
       const estimatedTokens = Math.ceil(mergedPrompt.length / 4);
       await rateLimiter.wait(estimatedTokens);
 
@@ -278,25 +246,10 @@ ${clusterContent}
           generationConfig: { responseMimeType: 'application/json' }
         })
         const text = res.response.text();
-        const parsed = JSON.parse(text);
-        const validLocators = new Set(cluster.chunks.map((c: any) => c.locator))
-        
-        if (parsed.questions && Array.isArray(parsed.questions)) {
-          for (const item of parsed.questions) {
-            if (!validLocators.has(item.locator)) {
-              item.locator = null
-            }
-            questions.push({ ...item, clusterIndex });
-          }
-        }
-        if (parsed.terms && Array.isArray(parsed.terms)) {
-          for (const item of parsed.terms) {
-            if (!validLocators.has(item.locator)) {
-              item.locator = null
-            }
-            terms.push({ ...item, clusterIndex });
-          }
-        }
+        const out = parseClusterOutput(text, cluster)
+        for (const w of out.warnings) console.warn(w)
+        for (const q of out.questions) questions.push({ ...q, clusterIndex })
+        for (const t of out.terms) terms.push({ ...t, clusterIndex })
       } catch (e) {
         console.error('Failed to parse merged response for cluster:', cluster.hubLocator, e)
       }
