@@ -16,7 +16,7 @@ export const CONTACT = {
   /** Shown as the person behind the artifact. */
   name: 'Sumeet Mohanty',
   /** One line under the name. Adjust to your actual designation. */
-  role: 'General Management — Researcher',
+  role: 'General Management - Researcher',
   /** Institution, shown beside the role. */
   institution: 'XLRI Jamshedpur',
   /** Institutional address. Preferred channel — it signals supervised academic work. */

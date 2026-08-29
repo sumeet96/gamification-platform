@@ -14,7 +14,7 @@ import { CONTACT, isConfigured, splitEmail } from '@/lib/site/contact'
 // from the signup consent checkboxes, so renaming an id breaks those links.
 
 export const metadata: Metadata = {
-  title: 'About this study — Adaptive Learning Game',
+  title: 'About this study | Adaptive Learning Game',
   description:
     'A closed research pilot at XLRI Jamshedpur. What this platform is, why access is restricted to enrolled students, what data the study collects, and how to get in touch.',
 }
@@ -70,86 +70,70 @@ export default function About() {
           </div>
           <h1 className="text-3xl font-black text-white mb-3">About this study</h1>
           <p className="text-slate-400 leading-relaxed">
-            This is a research platform, not a public product. It is open only to students
-            enrolled in one elective, and only for the duration of that course.
+            This is a research platform rather than a public product. Only students enrolled in
+            one elective can use it, and only while that course is running.
           </p>
         </header>
 
         <div className="space-y-10">
           <Section id="what" title="What this is">
             <p>
-              A gamified adaptive-learning platform built as a research artifact: a dashboard of
-              short games — quizzes, word and matching puzzles, a crossword — generated from the
-              material of a single course. It exists to study how students engage with gamified
-              practice and how that engagement relates to what they learn.
+              A gamified adaptive-learning platform, built as a research artifact. It is a
+              dashboard of short games (quizzes, word and matching puzzles, a crossword) generated
+              from the material of a single course. The study looks at how students engage with
+              gamified practice, and how that engagement relates to what they learn.
             </p>
             <p>
-              It is being developed and run at {CONTACT.institution} under academic supervision,
-              and piloted with one elective cohort.
+              I develop and run it at {CONTACT.institution} under academic supervision, and it is
+              being piloted with one elective cohort.
             </p>
           </Section>
 
           <Section id="access" title="Why you can't sign in">
             <p>
-              Access is deliberately closed. Creating an account needs two things you can only get
-              from the course instructor: a <strong className="text-slate-100">join code</strong>{' '}
-              for the course, and a <strong className="text-slate-100">roll number</strong>{' '}
-              that
-              already appears on that course&apos;s class list. One roll number can claim exactly
-              one account, so nobody can hold two.
+              Access is closed on purpose. Creating an account takes two things, and both of them
+              come from the course instructor: a{' '}
+              <strong className="text-slate-100">join code</strong>, and a{' '}
+              <strong className="text-slate-100">roll number</strong> that already appears on that
+              course&apos;s class list. A roll number can claim exactly one account, so nobody can
+              hold two.
             </p>
-            <p>There are three reasons for that, and none of them is that the work is secret:</p>
-            <ul className="list-disc pl-5 space-y-2 marker:text-emerald-500/60">
-              <li>
-                <strong className="text-slate-100">The data has to stay clean.</strong>{' '}
-                Every
-                question attempt is a row in the research dataset. Accounts from outside the cohort
-                would put records in it that belong to no participant and no consent.
-              </li>
-              <li>
-                <strong className="text-slate-100">The content is not mine to publish.</strong>{' '}
-                The
-                games are generated from a specific instructor&apos;s course material.
-              </li>
-              <li>
-                <strong className="text-slate-100">The answers are in there.</strong>{' '}
-                Scoring runs
-                on the server precisely so the answer key never reaches a browser. A public account
-                would be a way around that.
-              </li>
-            </ul>
             <p>
-              The source repository is private for the same reasons — it holds the study design, the
-              generated question bank and its answer keys.
+              None of that is about secrecy. The dataset has to stay clean, and every question
+              attempt becomes a row in it, so an account from outside the cohort would leave behind
+              records belonging to no participant and covered by no consent. The content is not
+              mine to publish either, since the games are generated from one instructor&apos;s
+              course material. And the answer keys live in the system. Scoring runs on the server
+              so that no answer key ever reaches a browser, which a public account would undermine.
+            </p>
+            <p>
+              The source repository is private for those same reasons. It holds the study design,
+              the generated question bank, and the answer keys.
             </p>
             <p className="text-slate-400">
-              There is no waiting list and no general sign-up. If you are on the course and the
-              sign-up form is refusing your roll number, that is worth an email — see{' '}
+              There is no waiting list, and no general sign-up. If you are on the course and the
+              sign-up form keeps refusing your roll number, that is worth an email. My address is{' '}
               <a href="#contact" className="text-emerald-400 hover:text-emerald-300 transition-colors">
-                below
+                further down this page
               </a>
               .
             </p>
           </Section>
 
           <Section id="data" title="What this collects, if you take part">
-            <p>This is the plain-language version of what you agree to at sign-up.</p>
+            <p>In plain language, here is what you agree to when you sign up.</p>
             <ul className="list-disc pl-5 space-y-2 marker:text-emerald-500/60">
               <li>
-                <strong className="text-slate-100">When you register:</strong>{' '}
-                your name, email
-                address and roll number, plus optional profile details you can leave blank (phone,
-                date of birth, gender, education level, learning goals). Your password is never
-                stored — only a cryptographic hash of it.
+                When you register I store your name, email address and roll number, plus whichever
+                optional details you choose to fill in (phone, date of birth, gender, education
+                level, learning goals). Your password itself is never stored, only a cryptographic
+                hash of it.
               </li>
               <li>
-                <strong className="text-slate-100">While you play:</strong>{' '}
-                one record per question
-                — which item you saw, whether you got it right, how long you took, the points
-                awarded, and which round and session it belonged to.{' '}
-                <em className="text-slate-400">
-                  This log is the study. It is the reason the platform exists.
-                </em>
+                While you play, every question produces one record: which item you saw, whether you
+                got it right, how long you took, the points awarded, and the round and session it
+                belonged to. That log is what the research is made of, and collecting it is why the
+                platform exists.
               </li>
               <li>
                 {/* The one place students are treated differently from each other, and
@@ -159,76 +143,68 @@ export default function About() {
                     without naming the arms, because the internal labels
                     ('time-tight'/'time-generous') would invite students to compare
                     which one they got. */}
-                <strong className="text-slate-100">Which version you get:</strong>{' '}
-                on the games that are timed, there are two settings — one gives about
-                twice as long to answer as the other. Which one you get is decided by
-                chance when you sign up, is not chosen by anyone, and does not change
-                afterwards. Comparing those two settings is what the study is for. It
-                has no bearing on your course grade.
+                The games that are timed come in two settings, one of which gives you roughly twice
+                as long to answer as the other. Which setting you get is decided by chance when you
+                sign up. Nobody picks it, and it does not change later. Comparing those two
+                settings is the point of the study. It has no bearing on your course grade.
               </li>
               <li>
-                <strong className="text-slate-100">In the analysis:</strong>{' '}
-                those records are keyed
-                to an internal identifier, not to your name or email, and results are reported in
-                aggregate. No individual student is identified in anything published.
+                In the analysis, those records are keyed to an internal identifier rather than to
+                your name or email, and results are reported in aggregate. Nothing published
+                identifies an individual student.
               </li>
               <li>
-                <strong className="text-slate-100">Signing in:</strong>{' '}
-                a single signed cookie that
-                expires after 24 hours. Signing out clears it. No third-party tracking or
-                advertising cookies are used.
+                Signing in uses a single signed cookie that expires after 24 hours, and signing out
+                clears it. There are no third-party tracking or advertising cookies.
               </li>
               <li>
-                <strong className="text-slate-100">Infrastructure:</strong>{' '}
-                the app is hosted on
-                Vercel and its database on Neon, and Vercel&apos;s aggregate page analytics is
-                enabled. Your data is not sold, and is not shared with anyone outside the research
-                and the course instructor.
+                The app is hosted on Vercel, its database runs on Neon, and Vercel&apos;s aggregate
+                page analytics is switched on. Your data is not sold, and nobody outside the
+                research and your course instructor sees it.
               </li>
             </ul>
             <p>
-              Taking part is voluntary. Your scores are not a course grade, and choosing not to play
-              does not affect your standing on the course. If you want to withdraw, email me and I
-              will close your account and exclude your records from the analysis.
+              Taking part is voluntary. Your scores are not a course grade, and deciding not to play
+              will not affect your standing on the course. If you want to withdraw, email me and I
+              will close your account and take your records out of the analysis.
             </p>
           </Section>
 
           <Section id="terms" title="Terms of use">
             <p>
-              Short version, because a pilot this size does not need a long one. By using the
-              platform you agree that:
+              A pilot this size does not need a long agreement. By using the platform you accept
+              that:
             </p>
             <ul className="list-disc pl-5 space-y-2 marker:text-emerald-500/60">
               <li>
-                It is provided as it is, for the pilot, with no guarantee of availability. It may
-                change or go offline while the study runs, and it will be taken down after the
-                course ends.
+                It comes as it is, for the pilot, with no promise about availability. It may change
+                or go offline while the study runs, and it comes down once the course ends.
               </li>
               <li>
                 The account is yours alone. Do not share your credentials or play on someone
-                else&apos;s behalf — a second person on one account corrupts that person&apos;s
-                data.
+                else&apos;s behalf, because a second person on one account corrupts that
+                person&apos;s data.
               </li>
               <li>
                 You will not try to extract answer keys, tamper with scoring, or reach another
-                participant&apos;s data. Genuine bugs are welcome and I would much rather hear about
-                them than not; deliberate attacks on the study are a different thing.
+                participant&apos;s data. I would far rather hear about a genuine bug than not.
+                Deliberate attacks on the study are a different matter.
               </li>
               <li>
-                The course material behind the games belongs to its author and is not yours to
+                The course material behind the games belongs to its author, and is not yours to
                 redistribute.
               </li>
             </ul>
             <p className="text-slate-400">
-              Questions about any of this, before or after you sign up, go to the same address below.
+              Questions about any of this, before or after you sign up, go to the address below.
             </p>
           </Section>
 
           <Section id="contact" title="Getting in touch">
             <p>
-              Whether you are a student who cannot sign in, a researcher or instructor curious about
-              the artifact, or someone who found this page by accident — write to me directly. Real
-              messages get a real reply.
+              Write to me directly. That goes for students who cannot sign in, for researchers or
+              instructors curious about the artifact, and for anyone who landed on this page by
+              accident. I read what arrives, and I answer it.
             </p>
 
             <div className="rounded-2xl bg-slate-800/40 border border-slate-700/50 p-5 mt-4">
@@ -245,7 +221,7 @@ export default function About() {
                 {hasEmail && (
                   <a
                     href={`mailto:${CONTACT.email}?subject=${encodeURIComponent(
-                      'Adaptive Learning Game — enquiry'
+                      'Adaptive Learning Game enquiry'
                     )}`}
                     className="flex items-center gap-3 text-emerald-400 hover:text-emerald-300 transition-colors break-all"
                   >
@@ -274,8 +250,8 @@ export default function About() {
 
                 {!hasEmail && !hasLinkedin && (
                   <p className="text-slate-400 text-sm">
-                    Contact details are being finalised — please reach out through the course
-                    instructor in the meantime.
+                    My contact details are still being finalised. In the meantime, please go
+                    through the course instructor.
                   </p>
                 )}
               </div>
@@ -283,7 +259,7 @@ export default function About() {
 
             <p className="text-slate-400 text-sm">
               If you are on the course and stuck at sign-up, include your roll number and the exact
-              message you saw. That is usually enough to fix it in one reply.
+              message you saw. That is usually enough for me to fix it in one reply.
             </p>
           </Section>
         </div>
