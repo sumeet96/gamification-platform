@@ -31,7 +31,13 @@ create table if not exists students (
   password_hash  text not null,             -- scrypt output, format "salt:hash" as hex
   name           text,
   phone          text,
-  dob            date,                      -- age covariate for the research
+  -- Age covariate for the research. MANDATORY at signup since 29 Aug 2026
+  -- (lib/identity/student-profile.ts enforces it in both the form and the route).
+  -- The column stays NULLABLE on purpose: rows created before that date, and the
+  -- pre-pilot test students, legitimately have no value, and migrations here are
+  -- additive only -- a NOT NULL would fail against them. Absence therefore means
+  -- "enrolled before the field was required", not "declined to answer".
+  dob            date,
   gender         text,
   education      text,
   learning_goals text,

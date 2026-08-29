@@ -6,6 +6,7 @@ import { generateStudentId, generateInstructorId, signSession, sessionCookieOpti
 import { verifyInviteSecret } from '@/lib/auth/invite-secret'
 import { assignExperimentalArm } from '@/lib/game/experimental-arm.server'
 import { normaliseRollNumber, isPlausibleRollNumber } from '@/lib/identity/roll-number'
+import { profileErrorMessage, validateDob, validateGender } from '@/lib/identity/student-profile'
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
@@ -40,6 +41,35 @@ export async function POST(req: Request) {
           error:
             'Provide a name, a valid email, a password of at least 8 characters, a valid course join code, a roll number, and confirm the research consent.',
         },
+        { status: 400 }
+      )
+    }
+
+    // Date of birth and gender are MANDATORY for students as of 29 Aug 2026, and
+    // this is the enforcing check -- the form's matching validation is a courtesy
+    // that tells the student which field is wrong, not the gate. Both run the
+    // same validator (lib/identity/student-profile.ts) so they cannot drift.
+    //
+    // Checked here, before scrypt, for the same reason the roll number is: this
+    // route is unauthenticated and hashing is expensive.
+    //
+    // dob is also the only field whose shape Postgres would otherwise enforce
+    // for us, by throwing on an unparseable `date` -- a 500 where the student
+    // deserves a 400 that names the field.
+    const dobRaw = typeof body.dob === 'string' ? body.dob : ''
+    const genderRaw = typeof body.gender === 'string' ? body.gender : ''
+
+    const dobError = validateDob(dobRaw)
+    if (dobError) {
+      return NextResponse.json(
+        { ok: false, field: 'dob', error: `Date of birth: ${profileErrorMessage(dobError)}` },
+        { status: 400 }
+      )
+    }
+    const genderError = validateGender(genderRaw)
+    if (genderError) {
+      return NextResponse.json(
+        { ok: false, field: 'gender', error: `Gender: ${profileErrorMessage(genderError)}` },
         { status: 400 }
       )
     }
@@ -101,8 +131,10 @@ export async function POST(req: Request) {
     const id = generateStudentId()
     const passwordHash = await hashPassword(password)
     const phone = typeof body.phone === 'string' && body.phone ? body.phone : null
-    const dob = typeof body.dob === 'string' && body.dob ? body.dob : null
-    const gender = typeof body.gender === 'string' && body.gender ? body.gender : null
+    // Validated above, so these are known-good rather than coerced-to-null. Kept
+    // as separate consts because the insert reads them by name.
+    const dob = dobRaw.trim()
+    const gender = genderRaw.trim()
     const education = typeof body.education === 'string' && body.education ? body.education : null
     const learningGoals = typeof body.learningGoals === 'string' && body.learningGoals ? body.learningGoals : null
 

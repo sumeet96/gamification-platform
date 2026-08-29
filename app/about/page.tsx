@@ -124,10 +124,13 @@ export default function About() {
             <p>In plain language, here is what you agree to when you sign up.</p>
             <ul className="list-disc pl-5 space-y-2 marker:text-emerald-500/60">
               <li>
-                When you register I store your name, email address and roll number, plus whichever
-                optional details you choose to fill in (phone, date of birth, gender, education
-                level, learning goals). Your password itself is never stored, only a cryptographic
-                hash of it.
+                When you register I store your name, email address, roll number, date of birth
+                and gender. Those last two are required because age and gender are background
+                variables in the analysis, and there is no way to add them to your record
+                afterwards. Gender includes a &quot;prefer not to say&quot; option, which counts
+                as an answer. Your phone number, education level and learning goals are optional,
+                so leave them blank if you would rather. Your password itself is never stored,
+                only a cryptographic hash of it.
               </li>
               <li>
                 While you play, every question produces one record: which item you saw, whether you

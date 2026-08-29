@@ -5,6 +5,17 @@ import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { User, Mail, Lock, Phone, Calendar, Award, ArrowRight, ChevronLeft, KeyRound, Info } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
+import { GENDER_OPTIONS, profileErrorMessage, validateDob, validateGender } from '@/lib/identity/student-profile'
+
+// Display text for each allowlisted gender value. Keyed off GENDER_OPTIONS so a
+// value added there without a label here is a TypeScript error rather than a
+// blank <option>.
+const GENDER_LABELS: Record<(typeof GENDER_OPTIONS)[number], string> = {
+  male: 'Male',
+  female: 'Female',
+  'non-binary': 'Non-binary',
+  'prefer-not-to-say': 'Prefer not to say',
+}
 
 export default function Signup() {
   const router = useRouter()
@@ -36,6 +47,12 @@ export default function Signup() {
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState('')
   const [confirmPasswordError, setConfirmPasswordError] = useState('')
+  // Per-field, not a single banner. The banner sits at the top of a long form
+  // and these two controls are halfway down it, so a form-level message for
+  // them scrolls out of sight and reads as "nothing happened" -- which is the
+  // exact failure this validation replaced (see the note beside the fields).
+  const [dobError, setDobError] = useState('')
+  const [genderError, setGenderError] = useState('')
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target
@@ -46,6 +63,8 @@ export default function Signup() {
     e.preventDefault()
     setError('')
     setConfirmPasswordError('')
+    setDobError('')
+    setGenderError('')
 
     if (formData.password.length < 8) {
       setConfirmPasswordError('Password must be at least 8 characters.')
@@ -62,6 +81,27 @@ export default function Signup() {
     if (role === 'student' && !consent) {
       setError('Please agree to the research consent to continue.')
       return
+    }
+
+    // Date of birth and gender are mandatory for students (29 Aug 2026). This
+    // is deliberately real validation with a visible message rather than a
+    // native `required` attribute: a bare `required` on these same controls is
+    // what made this form silently unsubmittable until 20 Aug 2026, and the
+    // note beside the fields below explains why it must never come back.
+    //
+    // Both checks run lib/identity/student-profile.ts, the same module
+    // /api/auth/signup runs, so the form can never disagree with the server.
+    if (role === 'student') {
+      const dobProblem = validateDob(formData.dateOfBirth)
+      const genderProblem = validateGender(formData.gender)
+      if (dobProblem) setDobError(profileErrorMessage(dobProblem))
+      if (genderProblem) setGenderError(profileErrorMessage(genderProblem))
+      if (dobProblem || genderProblem) {
+        // Both are reported in one pass so the student fixes them together
+        // rather than discovering the second only after resubmitting.
+        setError('Please complete the highlighted fields.')
+        return
+      }
     }
 
     setIsLoading(true)
@@ -300,34 +340,31 @@ export default function Signup() {
 
           {/* Student-Only Extended Profile */}
           {/*
-            All four controls below (phone, date of birth, gender, education level) are
-            OPTIONAL, and carried a native `required` attribute until 20 Aug 2026 that said
-            otherwise. Nothing else agreed with it: /api/auth/signup coerces each to null when
-            absent, handleSubmit above validates none of them, and no downstream query reads
-            them. The attribute was the only thing making them mandatory -- a cousin of the
-            attribute-only-validation trap the terms checkbox fell into (see its note above),
-            but the opposite failure: there the attribute was the only check of a rule that
-            DID exist, here it was enforcing a rule that existed nowhere else.
+            DATE OF BIRTH and GENDER are MANDATORY (29 Aug 2026). Phone and education
+            level remain optional.
 
-            Found by browser walkthrough, not by review: a signup with these left blank never
-            reaches the network, so no error banner renders and every server-side test still
-            passes. Static checks are structurally blind to it.
+            THE ONE THING THAT MUST NOT COME BACK: a native `required` attribute on these
+            controls. All four carried one until 20 Aug 2026 and nothing else agreed with
+            it -- the route coerced each to null when absent and handleSubmit validated
+            none of them -- so the attribute was the only thing enforcing a rule that
+            existed nowhere else. The effect was that a signup with any of them blank
+            never reached the network: no error banner, no request, and every server-side
+            test still passing. It was found by browser walkthrough, not by review,
+            because static checks are structurally blind to it.
 
-            DOB IS NOT SETTLED, and this comment does not settle it. `db/schema.sql:34` and
-            `db/001_add_students.sql:28` both annotate the column `-- age covariate for the
-            research`, so the research intent to collect it is on record even though nothing
-            reads it yet and the column has always been nullable. Making the field optional is
-            therefore a real trade, not a free correction: there is no profile or account route
-            anywhere in `app/`, so a student who skips DOB at signup can NEVER supply it later,
-            and with ~110 students enrolling from mid-Sept a sparse age covariate would be
-            unrecoverable.
+            So mandatory is implemented the way that note prescribed: real validation in
+            handleSubmit with a visible per-field message, backed by the SAME check in
+            /api/auth/signup, both importing lib/identity/student-profile.ts so they
+            cannot drift. The server is the gate; the form is the courtesy that says
+            which field is wrong.
 
-            Optional is the deliberate INTERIM default, on the grounds that a silently
-            unsubmittable form is the worse failure and that compelling a date of birth and a
-            gender to enrol needs consent justification rather than a form attribute. If Prof.
-            Singh wants age as a covariate, the fix is real client-side validation with a
-            visible error message plus a superseding note on the schema annotation -- not
-            restoring a bare `required`. Tracked as an open question, not as done.
+            Why these two and not the other two: `db/schema.sql` and
+            `db/001_add_students.sql` both annotate dob as the research age covariate, and
+            there is still no profile or account route anywhere in app/, so a student who
+            skips it at signup can never supply it later. With ~110 students enrolling
+            from mid-Sept, a sparse covariate is unrecoverable. Gender is collected on the
+            same footing and 'prefer-not-to-say' is a real option, which is what keeps a
+            mandatory field from being compelled disclosure.
           */}
           {role === 'student' && (
             <>
@@ -352,18 +389,26 @@ export default function Signup() {
 
                 <div>
                   <label className="block text-sm font-semibold text-slate-300 mb-2">
-                    Date of Birth<span className="ml-2 font-normal text-slate-500">(optional)</span>
+                    Date of Birth
                   </label>
                   <div className="relative">
                     <Calendar className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
+                    {/* NO `required` attribute, deliberately -- see the note above. The
+                        gate is validateDob() in handleSubmit, which renders the message
+                        below. aria-invalid carries the state to a screen reader, which a
+                        coloured border alone does not. */}
                     <input
                       type="date"
                       name="dateOfBirth"
                       value={formData.dateOfBirth}
                       onChange={handleChange}
-                      className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
+                      aria-invalid={dobError ? true : undefined}
+                      className={`w-full bg-slate-800/50 border rounded-xl pl-12 pr-4 py-3 text-white placeholder-slate-500 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300 ${
+                        dobError ? 'border-red-500/60' : 'border-slate-700/50 focus:border-emerald-500/50'
+                      }`}
                     />
                   </div>
+                  {dobError && <p className="mt-2 text-sm text-red-300">{dobError}</p>}
                 </div>
               </div>
 
@@ -371,20 +416,29 @@ export default function Signup() {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="block text-sm font-semibold text-slate-300 mb-2">
-                    Gender<span className="ml-2 font-normal text-slate-500">(optional)</span>
+                    Gender
                   </label>
+                  {/* "Prefer not to say" is what makes this defensible as a mandatory
+                      field: nobody has to disclose a gender, only to answer the question
+                      rather than skip it. The options are rendered from GENDER_OPTIONS so
+                      the form and the server's allowlist cannot drift apart. */}
                   <select
                     name="gender"
                     value={formData.gender}
                     onChange={handleChange}
-                    className="w-full bg-slate-800/50 border border-slate-700/50 rounded-xl px-4 py-3 text-white focus:border-emerald-500/50 focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300"
+                    aria-invalid={genderError ? true : undefined}
+                    className={`w-full bg-slate-800/50 border rounded-xl px-4 py-3 text-white focus:bg-slate-800/80 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all duration-300 ${
+                      genderError ? 'border-red-500/60' : 'border-slate-700/50 focus:border-emerald-500/50'
+                    }`}
                   >
                     <option value="">Select gender</option>
-                    <option value="male">Male</option>
-                    <option value="female">Female</option>
-                    <option value="non-binary">Non-binary</option>
-                    <option value="prefer-not-to-say">Prefer not to say</option>
+                    {GENDER_OPTIONS.map((g) => (
+                      <option key={g} value={g}>
+                        {GENDER_LABELS[g]}
+                      </option>
+                    ))}
                   </select>
+                  {genderError && <p className="mt-2 text-sm text-red-300">{genderError}</p>}
                 </div>
 
                 <div>
