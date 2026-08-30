@@ -4,6 +4,7 @@ import { useState, useRef, useEffect } from 'react'
 import { Upload, FileText, Loader2, X, CheckCircle2, AlertCircle } from 'lucide-react'
 import { createUploadSession, confirmUpload } from './upload-actions'
 import { getSourceStatuses } from './status-actions'
+import { restartProcessing } from './reprocess-actions'
 import {
   JobState,
   deriveJobState,
@@ -41,6 +42,12 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
   
   const [jobs, setJobs] = useState<TrackedJob[]>([])
   const resetTimeoutRef = useRef<NodeJS.Timeout | null>(null)
+
+  // Restart-processing UI state, keyed by sourceId. Separate from `jobs` because it tracks the
+  // restart CALL itself (in flight / its outcome), not the source's derived pipeline state --
+  // `alreadyRunning` in particular is not a job state, it's a note about why the click did nothing.
+  const [restarting, setRestarting] = useState<Record<string, boolean>>({})
+  const [restartNotice, setRestartNotice] = useState<Record<string, string>>({})
 
   // B2/B3 Polling logic
   useEffect(() => {
@@ -156,7 +163,11 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
           if (updated) {
             return {
               ...job,
-              state: deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now()),
+              // Same fourth argument as the poll loop above (:80) -- omitting it made
+              // deriveJobState fall back to createdAt, deriving 'stalled' for any healthy
+              // source created more than 5 minutes ago and revealing a Restart button that
+              // then correctly refused the claim ("Already running", defect 4).
+              state: deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now(), updated.processingUpdatedAt),
               itemCount: updated.itemCount || 0,
               gamesState: deriveGamesState(updated.gamesStatus as any, updated.gamesBuiltAt, Date.now()),
               connectionsDrafted: updated.gamesReport?.connections?.drafted ?? 0
@@ -165,6 +176,38 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
         }
         return job
       }))
+    }
+  }
+
+  // "Restart processing" -- restartProcessing (reprocess-actions.ts) reclaims a 'failed' or
+  // stalled-'processing' source and re-triggers /process. On success, optimistically flip the job
+  // out of its terminal state so the poll loop above (which only polls jobs that are NOT
+  // isPipelineTerminal) picks it back up instead of sitting frozen until the instructor reloads.
+  const handleRestart = async (sourceId: string) => {
+    setRestarting(prev => ({ ...prev, [sourceId]: true }))
+    setRestartNotice(prev => {
+      const next = { ...prev }
+      delete next[sourceId]
+      return next
+    })
+    try {
+      const res = await restartProcessing(sourceId, courseId)
+      if (res.success) {
+        setJobs(prev => prev.map(j => j.sourceId === sourceId
+          ? { ...j, state: 'working', processingMessage: 'Resuming...' }
+          : j))
+      } else if ('notYetClaimable' in res && res.notYetClaimable) {
+        // Distinct from 'alreadyRunning' below on purpose (defect 3/review fix): this source is
+        // NOT running -- it's a fresh pending upload the claim guard won't touch for another few
+        // minutes. Telling the instructor to "leave it be" here would be the opposite of true.
+        setRestartNotice(prev => ({ ...prev, [sourceId]: 'Not old enough to restart yet — try again in a few minutes.' }))
+      } else if ('alreadyRunning' in res && res.alreadyRunning) {
+        setRestartNotice(prev => ({ ...prev, [sourceId]: 'Already running — leave it be.' }))
+      } else {
+        setRestartNotice(prev => ({ ...prev, [sourceId]: res.error || 'Restart failed.' }))
+      }
+    } finally {
+      setRestarting(prev => ({ ...prev, [sourceId]: false }))
     }
   }
 
@@ -368,7 +411,30 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
                       {getJobMessage(job.state, job.itemCount, job.processingMessage)}
                     </span>
                   </div>
-                  
+                  {/* Server-side restart, distinct from "Try again" above -- "Try again" only ever
+                      works while the failed file is still sitting in stagedFiles (an in-browser
+                      upload failure that never reached confirmUpload), which is not true for a
+                      backend failure or a stalled run: by then the file has already been removed
+                      from stagedFiles. restartProcessing (reprocess-actions.ts) is the one path
+                      that can recover those. queued_stale included (defect 3): confirmUpload can
+                      throw after the S3 PUT and leave the row 'pending' forever with no claimant
+                      otherwise -- reprocess-claim.ts's claimSource only accepts a 'pending' row
+                      once it is genuinely old, so a freshly-created upload's own initial /process
+                      trigger can't be stolen out from under it. */}
+                  {(job.state === 'failed' || job.state === 'stalled' || job.state === 'queued_stale') && job.sourceId && (
+                    <div className="flex items-center gap-2.5 text-sm">
+                      <button
+                        onClick={() => handleRestart(job.sourceId!)}
+                        disabled={!!restarting[job.sourceId]}
+                        className="text-blue-400 hover:underline hover:text-blue-300 font-semibold transition-colors disabled:opacity-50"
+                      >
+                        {restarting[job.sourceId] ? 'Restarting…' : 'Restart processing'}
+                      </button>
+                      {restartNotice[job.sourceId] && (
+                        <span className="text-slate-400">{restartNotice[job.sourceId]}</span>
+                      )}
+                    </div>
+                  )}
                 </div>
               {/* Second pipeline stage (board building) -- a separate line, not folded into the
                   message above, because the two stages can disagree: content can be 'ready' while

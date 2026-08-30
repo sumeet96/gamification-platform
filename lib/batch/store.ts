@@ -164,16 +164,28 @@ export async function openJobs(
   return rows.rows.map(r => ({ jobRef: r.job_ref, sourceId: r.source_id, itemKeys: r.item_keys }))
 }
 
-/** Result ids for items being re-run, so a force re-run deletes exactly what it replaces
- *  instead of guessing from source_id. */
+/** Result ids for items being re-run. `itemKeys` is OPTIONAL and, on `--force`, must be omitted:
+ *  a plan change (the vault zip changed so old keys {A,B} become {A,C}) means the NEW plan's keys
+ *  are not the full set of what the OLD plan produced. Scoping this to the new plan's keys only
+ *  retired A's ids and orphaned B's -- B keeps `retired_at is null` and keeps serving to students
+ *  forever, and planRun's `force` branch then deletes B's generation_work_items row (the only
+ *  record of which content_items were B's), so there is no second chance to retire it later.
+ *  Passing no itemKeys returns every result id ever recorded for the source, whatever key
+ *  produced it, which is what a `--force` caller must retire BEFORE calling planRun. */
 export async function resultIdsFor(
   query: Query,
-  args: { sourceId: string; itemKeys: string[] }
+  args: { sourceId: string; itemKeys?: string[] }
 ): Promise<string[]> {
-  const rows = await query(
-    `select result_ids from generation_work_items
-      where source_id = $1 and item_key = any($2)`,
-    [args.sourceId, args.itemKeys]
-  )
+  const rows = args.itemKeys
+    ? await query(
+        `select result_ids from generation_work_items
+          where source_id = $1 and item_key = any($2)`,
+        [args.sourceId, args.itemKeys]
+      )
+    : await query(
+        `select result_ids from generation_work_items
+          where source_id = $1`,
+        [args.sourceId]
+      )
   return rows.rows.flatMap(r => (Array.isArray(r.result_ids) ? r.result_ids : []))
 }

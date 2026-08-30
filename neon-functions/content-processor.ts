@@ -36,25 +36,13 @@ import { createClient } from '../scripts/lib/llm-client.mjs'
 import { loadVaultSnapshot, lintVaultGraph } from '../lib/vault-loader'
 import { partitionGraphIntoClusters } from '../lib/vault-cluster'
 import { buildClusterPrompt, parseClusterOutput } from '../lib/vault-generation.ts'
-
-// The one shape a `page` value must have to reach the DB or the validator: a positive integer
-// that fits Postgres `int4`. Gemini is prompted for a page number but nothing enforces its type,
-// so it can come back as a numeric string, a non-numeric string, a float, zero, negative, or
-// absurdly large -- `Number.isInteger` alone admits 0/negatives and lets an out-of-range value
-// (e.g. 1e12) reach the `page int` column, where Postgres throws 22003 and rolls back the whole
-// batch. Returns `undefined` for anything not usable so the caller can drop the key/fall back to
-// NULL rather than pass a bad value through.
-function normalizePage(value: unknown): number | undefined {
-  let n: number
-  if (typeof value === 'number') {
-    n = value
-  } else if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
-    n = Number(value.trim())
-  } else {
-    return undefined
-  }
-  return Number.isInteger(n) && n > 0 && n <= 2147483647 ? n : undefined
-}
+// normalizePage/insertClusterOutput/generateWithRetry used to be defined here AND, separately,
+// in scripts/ingest-vault.ts (plus a third inline copy of the insert logic further down in this
+// same file's synchronous per-cluster loop) -- three same-shaped copies with no shared source.
+// Now the one definition, imported by both the compute function and the CLI restart path. See
+// lib/vault-generation-io.ts's header for why it is not part of lib/vault-generation.ts (pure)
+// or lib/batch/ (must stay ignorant of vaults/clusters).
+import { normalizePage, insertClusterOutput, generateWithRetry } from '../lib/vault-generation-io.ts'
 
 // Initialize services at module scope
 const connectionString = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL;
@@ -71,6 +59,149 @@ const s3Client = new S3Client({
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY!)
 const fileManager = new GoogleAIFileManager(process.env.GEMINI_API_KEY!)
+
+// --- processing heartbeat --------------------------------------------------------------------
+// `sources.processing_updated_at` is a liveness lease: deriveJobState (lib/instructor/upload-
+// status.ts) reads it stale after 5 minutes and reports 'stalled', which a restart path then
+// treats as claimable. Before this, the only writers were the `STAGE:` markers and the vault
+// path's per-cluster progress updates -- both real work, both gapped by however long a single
+// Gemini call (file upload poll, or three sequential generateContent calls on the PDF path) or
+// the last wave of concurrent vault clusters takes. A perfectly healthy run could sit past that
+// 5-minute line with nothing ever having gone wrong, and a second run would then be claimed
+// against it -- duplicate content_items, duplicate review-queue rows, doubled model spend.
+//
+// HEARTBEAT_INTERVAL_MS: five beats fit inside the 5-minute stalled threshold with room to
+// spare, so one or two missed/slow ticks still keep the row fresh.
+const HEARTBEAT_INTERVAL_MS = 60_000
+
+// HEARTBEAT_CEILING: the inverse failure to the one deriveJobState's 5-minute staleness rule
+// guards against, and the two pull in opposite directions:
+//   - too TIGHT -> a healthy run outlives the ceiling -> the heartbeat stops on its own ->
+//     deriveJobState (lib/instructor/upload-status.ts:22) reads the row 'stalled' 5 minutes
+//     later, while the run is still going -> the Restart button renders -> a second run gets
+//     claimed against the same source (the sync path leaves batch_job_id null, so nothing
+//     blocks the claim) -> duplicate content_items, duplicate review-queue rows, doubled model
+//     spend. This is exactly the bug the heartbeat exists to prevent, just relocated to a later
+//     clock reading.
+//   - too LOOSE -> a genuinely hung run (a stuck Gemini call, an infinite loop) never goes
+//     stale and can never be reclaimed, ever.
+// A single flat constant cannot serve both a 39-cluster corpus and a 500-cluster one: the
+// corpus grows; the number a flat constant implicitly assumes does not. The previous 30-minute
+// constant was sized against a misreading of RateLimiter's constructor -- it takes
+// (maxRpm, maxTpm), and the object's own sliding window is a HARDCODED 60_000ms internal to
+// lib/rate-limiter.ts, independent of either argument. `RateLimiter(14, 900000)` below is 14
+// requests AND 900,000 tokens per 60 SECONDS, not "14 requests per 15-minute window" -- 900000
+// is a token budget, not a window in ms, however suggestive that number looks. Real admission
+// throughput is therefore ~14 clusters/MINUTE. computeVaultHeartbeatCeilingMs derives the
+// ceiling from the actual planned work at that real throughput, with slack for retries; a floor
+// and a hard maximum bound it on both sides regardless of what the formula says.
+const VAULT_RATE_LIMIT_RPM = 14           // MUST track the RateLimiter(...) call below.
+const VAULT_RATE_LIMIT_WINDOW_MS = 60_000 // RateLimiter's real (hardcoded) window -- see above.
+                                            // NOT derived from the constructor's 2nd argument.
+const VAULT_PER_ITEM_GENERATION_BUDGET_MS = 90_000
+  // generateWithRetry's (lib/vault-generation-io.ts) own worst case for one item once admitted:
+  // up to 4 attempts, backoff capped at 30s/attempt (2s, 4s, 8s -- well under 30s each until the
+  // cap), plus the generateContent call itself. 90s comfortably covers that even for the item
+  // admitted last.
+const HEARTBEAT_FLOOR_MS = 45 * 60_000    // Never tighter than this, whatever the corpus size.
+                                            // Vault-only: see computeVaultHeartbeatCeilingMs.
+const HEARTBEAT_MAX_MS = 4 * 60 * 60_000  // Hard cap: past 4 hours a run is reclaimable even if
+  // legitimately still going. Safe because the design is resumable (lib/batch/store.ts's
+  // planRun/commitWorkItem) -- a reclaimed run's restart picks back up rather than losing work.
+
+// PDF_HEARTBEAT_CEILING_MS: the PDF path's own starting ceiling. HEARTBEAT_FLOOR_MS is sized for
+// the vault path's admission-rate math (see computeVaultHeartbeatCeilingMs's docstring) and is
+// wrong for PDF, which does a small FIXED sequence rather than admitting N clusters -- inheriting
+// the 45-minute floor as a default let a wedged PDF run (a `generateContent` call at ~660/~728/
+// ~786 below, none of which carry an AbortSignal) sit undetected for 45 minutes, when recovery
+// used to be available in ~5 (before this heartbeat existed, staleness was whatever gap sat
+// between the last STAGE: write and deriveJobState's own 5-minute rule).
+//
+// Budget for a HEALTHY run: 60s S3 fetch (AbortSignal.timeout-bounded, line ~468) + 2min for the
+// Gemini file upload (course decks here run single-digit MB) + FILE_POLL_TIMEOUT_MS's own 5min
+// bound (line ~651, already an explicit ceiling on the poll) + 3 * 2min for the sequential MCQ/
+// glossary/term-item generateContent calls = 14 minutes. Doubled for the same slack margin the
+// vault formula applies (retries, jitter, a slower-than-usual model response) = 28 minutes --
+// comfortably above every observed real PDF run, and a hung call is now reclaimable in ~28
+// minutes instead of ~50.
+const PDF_HEARTBEAT_CEILING_MS = 28 * 60_000
+
+/**
+ * Derives the vault path's heartbeat ceiling from the actual planned work rather than a
+ * hardcoded constant: `ceil(pendingItemCount / rate) * windowMs`, plus one item's worst-case
+ * generation budget for whichever item is admitted last, doubled for slack (concurrent load,
+ * retries, jitter), then clamped to [HEARTBEAT_FLOOR_MS, HEARTBEAT_MAX_MS].
+ *
+ * `pendingItemCount` is the work THIS invocation still has to do (`pending.length`, not the
+ * total cluster count) -- a resume with most clusters already `done` gets a correspondingly
+ * tighter ceiling, which is the whole point of deriving from planned work instead of guessing.
+ *
+ * Arithmetic (rate=14, windowMs=60_000, budget=90_000):
+ *   39 clusters:  ceil(39/14)=3 rounds * 60_000 + 90_000 = 270_000ms, *2 slack = 540_000ms (9m)
+ *                 -> clamped up to the 45-minute floor.
+ *   100 clusters: ceil(100/14)=8 rounds * 60_000 + 90_000 = 570_000ms, *2 slack = 1_140_000ms
+ *                 (19m) -> clamped up to the 45-minute floor.
+ * The floor dominates both real examples; the formula only starts to bind past roughly 1,000+
+ * pending clusters, which is exactly the "so a hung run still becomes reclaimable eventually"
+ * case the hard maximum exists for.
+ */
+function computeVaultHeartbeatCeilingMs(pendingItemCount: number): number {
+  const admissionRounds = Math.ceil(pendingItemCount / VAULT_RATE_LIMIT_RPM)
+  const raw = admissionRounds * VAULT_RATE_LIMIT_WINDOW_MS + VAULT_PER_ITEM_GENERATION_BUDGET_MS
+  const withSlack = raw * 2
+  return Math.min(HEARTBEAT_MAX_MS, Math.max(HEARTBEAT_FLOOR_MS, withSlack))
+}
+
+/** Pure boundary check, pulled out so the ceiling logic is testable without touching real
+ *  timers or the DB. */
+function heartbeatExpired(elapsedMs: number, ceilingMs: number = PDF_HEARTBEAT_CEILING_MS): boolean {
+  return elapsedMs >= ceilingMs
+}
+
+/** Starts a periodic liveness stamp for `sourceId` and returns a handle to stop it, plus a
+ *  handle to raise its ceiling once the caller knows the actual planned work (the ceiling is
+ *  not known at start time -- see computeVaultHeartbeatCeilingMs). The caller MUST call
+ *  `.stop()` in a `finally` -- an uncleared interval both outlives the run (still writing after
+ *  the response, possibly after the row has moved past 'processing') and keeps the function
+ *  instance's event loop alive.
+ *
+ *  Each tick acquires a connection, writes, and releases immediately via `pool.query` -- never
+ *  held across this or any other call. A connection held across an LLM call (this pool's
+ *  `max: 5`) was one of two real causes of a prior silent-stall incident (docs/CURRENT_STATE.md)
+ *  and the heartbeat must not reintroduce that shape. It writes ONLY processing_updated_at, so
+ *  the `STAGE:` markers in processing_message are never clobbered, and only while
+ *  `status = 'processing'`, so it goes silent (WHERE matches zero rows) the moment the run's
+ *  real status write lands -- no separate coordination needed.
+ *
+ *  Starts at `PDF_HEARTBEAT_CEILING_MS`: the early stages (S3 fetch, graph build, clustering) are
+ *  covered by their own explicit stage() writes regardless of what the heartbeat's ceiling is,
+ *  so it only needs to be right by the time the long generation loop actually starts -- which is
+ *  what setCeiling is for. The PDF path never calls setCeiling, so it keeps this PDF-sized
+ *  starting ceiling for its whole (fixed, short) call sequence; only the vault path raises it,
+ *  once `pending.length` is known -- see computeVaultHeartbeatCeilingMs, which always raises to
+ *  at least HEARTBEAT_FLOOR_MS. */
+function startHeartbeat(sourceId: string): { stop: () => void; setCeiling: (ms: number) => void } {
+  const startedAt = Date.now()
+  let ceilingMs = PDF_HEARTBEAT_CEILING_MS
+  let tickInFlight = false
+  const timer = setInterval(() => {
+    if (heartbeatExpired(Date.now() - startedAt, ceilingMs)) {
+      clearInterval(timer)
+      return
+    }
+    if (tickInFlight) return // previous tick still in flight; skip rather than pile up
+    tickInFlight = true
+    pool.query(
+      `UPDATE sources SET processing_updated_at = NOW() WHERE id = $1 AND status = 'processing'`,
+      [sourceId]
+    )
+      .catch((err) => console.warn(`heartbeat update failed for source ${sourceId}:`, err))
+      .finally(() => { tickInFlight = false })
+  }, HEARTBEAT_INTERVAL_MS)
+  // Never hold the function instance alive on the heartbeat alone.
+  if (typeof (timer as any).unref === 'function') (timer as any).unref()
+  return { stop: () => clearInterval(timer), setCeiling: (ms: number) => { ceilingMs = ms } }
+}
 
 const app = new Hono()
 
@@ -146,53 +277,14 @@ async function rebuildClusters(sourceId: string): Promise<Map<string, any>> {
   return new Map(partitionGraphIntoClusters(graph).map(c => [c.hubLocator, c]))
 }
 
-/** Insert one cluster's parsed output and return the ids written. Shared by the synchronous path
- *  and the sweep so the two cannot drift -- the gloss/clue defect that made every term insert
- *  fail existed because two call sites duplicated this logic. Runs inside the caller's
- *  transaction; throwing rolls the work item back and leaves it resumable. */
-async function insertClusterOutput(client: any, sourceId: string, out: { questions: any[]; terms: any[] }): Promise<string[]> {
+/** `insertClusterOutput` itself now lives in lib/vault-generation-io.ts, shared with
+ *  scripts/ingest-vault.ts. It takes `subject` as a parameter rather than fetching it, so this
+ *  tiny wrapper reproduces the previous per-call fetch (off `pool`, not the transaction client --
+ *  intentional, see the lib module's docstring) that the sweep's callers relied on. */
+async function insertSweepClusterOutput(client: any, sourceId: string, out: { questions: any[]; terms: any[] }): Promise<string[]> {
   const { rows } = await pool.query(`SELECT subject FROM sources WHERE id = $1`, [sourceId])
   const subject = rows[0]?.subject
-  const ids: string[] = []
-
-  for (const q of out.questions) {
-    if (q && typeof q === 'object' && 'page' in q) {
-      const n = normalizePage((q as any).page)
-      if (n === undefined) delete (q as any).page
-      else (q as any).page = n
-    }
-  }
-  const { passed, rejected } = validateQuestions(out.questions) as {
-    passed: any[]; rejected: { index: number; rule: string; quote: string }[]
-  }
-  for (const r of rejected) console.warn(`  rejected [${r.index}] ${r.rule}: ${r.quote}`)
-
-  for (const q of passed) {
-    const id = 'itm_' + randomBytes(8).toString('hex')
-    await client.query(
-      `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, locator, source_excerpt, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
-      [id, sourceId, subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(),
-       normalizePage(q.page) ?? null,
-       typeof q.locator === 'string' && q.locator.trim() ? q.locator : null,
-       typeof q.source_excerpt === 'string' && q.source_excerpt.trim() ? q.source_excerpt : null]
-    )
-    ids.push(id)
-  }
-  for (const t of out.terms) {
-    const id = 'itm_' + randomBytes(8).toString('hex')
-    await client.query(
-      `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
-      [id, sourceId, subject, 'term_definition', t.term, t.clue ?? t.gloss, t.example_sentence,
-       JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level,
-       normalizePage(t.page) ?? null,
-       typeof t.locator === 'string' && t.locator.trim() ? t.locator : null,
-       typeof t.source_excerpt === 'string' && t.source_excerpt.trim() ? t.source_excerpt : null]
-    )
-    ids.push(id)
-  }
-  return ids
+  return insertClusterOutput(client, sourceId, subject, out)
 }
 
 // --- POST /sweep: reconcile submitted batch jobs -------------------------------------------
@@ -241,7 +333,7 @@ app.post('/sweep', async (c) => {
       if (!cluster) throw new Error(`cannot rebuild cluster ${itemKey} for ${sourceId}`)
       const out = parseClusterOutput(text, cluster)
       for (const w of out.warnings) console.warn('[sweep]', w)
-      return insertClusterOutput(sweepClient, sourceId, out)
+      return insertSweepClusterOutput(sweepClient, sourceId, out)
     },
   })
 
@@ -361,6 +453,29 @@ async function processSource(sourceId: string, requestUrl: string, strategy: 'sy
   }
   await stage('guard-passed')
 
+  // Heartbeat covers the rest of this run (both the PDF and vault branches below) so
+  // deriveJobState never reads a healthy-but-slow run as 'stalled' purely because the work
+  // between explicit stage()/progress writes outran 5 minutes. See startHeartbeat's docstring
+  // above for the interval/ceiling and the hazards both are chosen to respect. Starts at the
+  // PDF-sized ceiling -- correct for the PDF path (fixed call sequence, see the vault branch
+  // below for why only the vault path ever raises it) -- and processSourceBody raises it once
+  // the vault path knows how much work it actually has to do.
+  const heartbeat = startHeartbeat(sourceId)
+  try {
+    await processSourceBody(sourceId, requestUrl, strategy, source, stage, heartbeat.setCeiling)
+  } finally {
+    heartbeat.stop()
+  }
+}
+
+async function processSourceBody(
+  sourceId: string,
+  requestUrl: string,
+  strategy: 'sync' | 'batch',
+  source: { subject: string; filename: string; status: string; kind: string },
+  stage: (m: string) => Promise<void>,
+  setHeartbeatCeiling: (ms: number) => void,
+) {
   const extension = source.kind === 'vault_snapshot' ? 'zip' : 'pdf'
   const objectKey = `${source.subject}/${sourceId}.${extension}`
 
@@ -432,6 +547,11 @@ async function processSource(sourceId: string, requestUrl: string, strategy: 'sy
     if (alreadyDone.length > 0) {
       console.log(`Resuming: ${alreadyDone.length} cluster(s) already done, ${pending.length} to go.`)
     }
+    // Now that the actual planned work is known, raise the heartbeat ceiling from its PDF-sized
+    // startup value to whatever this run's real size demands -- see computeVaultHeartbeatCeilingMs
+    // (which always raises to at least HEARTBEAT_FLOOR_MS, so the vault path never ends up with a
+    // ceiling tighter than 45 minutes).
+    setHeartbeatCeiling(computeVaultHeartbeatCeilingMs(pending.length))
     if (strategy === 'batch') {
       // Submit and stop. The work items stay 'submitted' against the job ref until POST /sweep
       // reconciles them, so nothing here depends on this process outliving the request -- which
@@ -481,49 +601,15 @@ async function processSource(sourceId: string, requestUrl: string, strategy: 'sy
         // run on 29 Aug 2026 lost all 39 clusters to `503 This model is currently experiencing
         // high demand`, one attempt each. Retry 5xx/429/timeouts with exponential backoff and
         // jitter; a 4xx that is not 429 is our fault and is not worth retrying.
-        const generateWithRetry = async () => {
-          const MAX_ATTEMPTS = 4
-          let lastErr: any
-          for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            try {
-              return await model.generateContent({
-                contents: [{ role: 'user', parts: [{ text: mergedPrompt }] }],
-                generationConfig: { responseMimeType: 'application/json' }
-              })
-            } catch (err: any) {
-              lastErr = err
-              const msg = String(err?.message ?? err)
-              const transient = /(429|500|502|503|504)/.test(msg)
-                || /timeout|aborted|ECONNRESET|fetch failed|high demand|overloaded/i.test(msg)
-              if (!transient || attempt === MAX_ATTEMPTS) throw err
-              const backoff = Math.min(30000, 2000 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 1000)
-              console.warn(`Cluster ${cluster.hubLocator}: attempt ${attempt} failed (${msg.slice(0, 80)}), retrying in ${backoff}ms`)
-              await new Promise(r => setTimeout(r, backoff))
-            }
-          }
-          throw lastErr
-        }
-        const res = await generateWithRetry()
-        const out = parseClusterOutput(res.response.text(), cluster)
+        const text = await generateWithRetry(
+          () => model.generateContent({
+            contents: [{ role: 'user', parts: [{ text: mergedPrompt }] }],
+            generationConfig: { responseMimeType: 'application/json' }
+          }).then((res: any) => res.response.text()),
+          { label: `Cluster ${cluster.hubLocator}` }
+        )
+        const out = parseClusterOutput(text, cluster)
         for (const w of out.warnings) console.warn(w)
-
-        // Same page-normalisation and validation the PDF path applies, but scoped to this
-        // cluster so a rejection here cannot take the rest of the run down.
-        for (const q of out.questions as any[]) {
-          if (q && typeof q === 'object' && 'page' in q) {
-            const n = normalizePage((q as any).page)
-            if (n === undefined) delete (q as any).page
-            else (q as any).page = n
-          }
-        }
-        const { passed: clusterQuestions, rejected } = validateQuestions(out.questions) as {
-          passed: any[]
-          rejected: { index: number; rule: string; quote: string }[]
-        }
-        if (rejected.length > 0) {
-          console.warn(`Cluster ${cluster.hubLocator}: rejected ${rejected.length} of ${out.questions.length} MCQs`)
-          for (const r of rejected) console.warn(`  [${r.index}] ${r.rule}: ${r.quote}`)
-        }
 
         // Acquire the connection ONLY for the commit. pool has max: 5 (see `new Pool` above),
         // so holding one across a multi-second LLM call would starve the other 38 clusters and
@@ -532,34 +618,11 @@ async function processSource(sourceId: string, requestUrl: string, strategy: 'sy
         const clusterQuery = (sql: string, params?: unknown[]) => clusterClient.query(sql, params as any[])
         await commitWorkItem(clusterQuery, {
           sourceId, itemKey,
-          write: async () => {
-            const ids: string[] = []
-            for (const q of clusterQuestions) {
-              const contentId = 'itm_' + randomBytes(8).toString('hex')
-              const page = normalizePage(q.page) ?? null
-              const locator = typeof q.locator === 'string' && q.locator.trim() ? q.locator : null
-              const sourceExcerpt = typeof q.source_excerpt === 'string' && q.source_excerpt.trim() ? q.source_excerpt : null
-              await clusterClient.query(
-                `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, locator, source_excerpt, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
-                [contentId, sourceId, source.subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(), page, locator, sourceExcerpt]
-              )
-              ids.push(contentId)
-            }
-            for (const t of out.terms as any[]) {
-              const contentId = 'itm_' + randomBytes(8).toString('hex')
-              const page = normalizePage(t.page) ?? null
-              const locator = typeof t.locator === 'string' && t.locator.trim() ? t.locator : null
-              const sourceExcerpt = typeof t.source_excerpt === 'string' && t.source_excerpt.trim() ? t.source_excerpt : null
-              await clusterClient.query(
-                `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
-                [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue ?? t.gloss, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, locator, sourceExcerpt]
-              )
-              ids.push(contentId)
-            }
-            return ids
-          },
+          // insertClusterOutput (lib/vault-generation-io.ts) does the same page-normalisation
+          // and MCQ validation this used to do inline, scoped to this cluster so a rejection
+          // here cannot take the rest of the run down -- same behaviour, one shared definition
+          // instead of a third copy of it.
+          write: () => insertClusterOutput(clusterClient, sourceId, source.subject, out),
         })
       } catch (e: any) {
         // One cluster failing is not fatal: the others still commit, and this one is retried
@@ -602,8 +665,20 @@ async function processSource(sourceId: string, requestUrl: string, strategy: 'sy
     const fileUri = uploadResult.file.uri
     console.log(`Uploaded to Gemini as ${fileUri}`)
 
+    // Bounded: this was an unconditional `while`, its own hang risk independent of the
+    // heartbeat above (the heartbeat keeps the row looking alive; it does not make a wedged
+    // poll ever finish). FILE_POLL_TIMEOUT_MS gives Gemini's file-processing step a wall-clock
+    // ceiling well past any observed real duration, past which we fail explicitly rather than
+    // spin forever.
+    const FILE_POLL_TIMEOUT_MS = 5 * 60_000
+    const pollStartedAt = Date.now()
     let fileState = await fileManager.getFile(uploadResult.file.name)
     while (fileState.state === 'PROCESSING') {
+      if (Date.now() - pollStartedAt >= FILE_POLL_TIMEOUT_MS) {
+        throw new Error(
+          `Gemini file processing did not finish within ${FILE_POLL_TIMEOUT_MS / 1000}s (still PROCESSING)`
+        )
+      }
       await new Promise(r => setTimeout(r, 3000))
       fileState = await fileManager.getFile(uploadResult.file.name)
     }

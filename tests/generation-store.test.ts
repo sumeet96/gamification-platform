@@ -84,9 +84,13 @@ function fakeDb() {
       return { rows: [...grouped.values()] }
     }
     if (q.startsWith('select result_ids from generation_work_items')) {
+      // With itemKeys: scoped to those keys. Without (params[1] undefined, the shape
+      // resultIdsFor's --force caller now uses): every result_ids row for the source, whatever
+      // key produced it -- see resultIdsFor's docstring for why that is the correct shape.
+      const itemKeys = params[1] as string[] | undefined
       return {
         rows: [...items.values()].filter(
-          r => r.source_id === params[0] && (params[1] as string[]).includes(r.item_key)),
+          r => r.source_id === params[0] && (!itemKeys || itemKeys.includes(r.item_key))),
       }
     }
     throw new Error(`fakeDb: unhandled query: ${q}`)
@@ -120,6 +124,33 @@ test('a run that dies partway resumes without redoing completed items', async ()
 
   const ids = await resultIdsFor(db.query, { sourceId: 's1', itemKeys: KEYS })
   assert.deepEqual(ids.sort(), ['itm_1', 'itm_2', 'itm_3'], 'no duplicate result ids after resume')
+})
+
+test('a changed plan: scoping resultIdsFor to the NEW plan keys orphans the dropped key (the HIGH review bug); omitting itemKeys does not', async () => {
+  // Reproduces HIGH review finding 1. The vault zip changes so old keys {hub/a, hub/b} become
+  // {hub/a, hub/c} -- hub/b drops out of the new plan. Before this fix, ingest-vault.ts's --force
+  // branch called `resultIdsFor(query, { sourceId, itemKeys: keys })` where `keys` is the NEW
+  // plan's keys (['hub/a', 'hub/c']) -- hub/b is not among them, so its content_items are never
+  // retired, and planRun's force branch (line 70) then deletes the generation_work_items row that
+  // was the only record of hub/b's ids: orphaned forever, still serving to students.
+  const db = fakeDb()
+  await planRun(db.query, { sourceId: 's1', keys: ['hub/a', 'hub/b'], fingerprint: FP })
+  await commitWorkItem(db.query, { sourceId: 's1', itemKey: 'hub/a', write: async () => ['itm_1'] })
+  await commitWorkItem(db.query, { sourceId: 's1', itemKey: 'hub/b', write: async () => ['itm_2'] })
+
+  const newPlanKeys = ['hub/a', 'hub/c'] // hub/b dropped, hub/c is new
+
+  // The OLD call shape, still reachable through resultIdsFor's (still-supported) itemKeys param --
+  // this is what MUST fail to demonstrate the bug this test guards against.
+  const scopedToNewPlan = await resultIdsFor(db.query, { sourceId: 's1', itemKeys: newPlanKeys })
+  assert.deepEqual(scopedToNewPlan.sort(), ['itm_1'],
+    'demonstrates the bug: scoping to the new plan\'s keys silently drops hub/b\'s itm_2')
+
+  // The FIXED call shape ingest-vault.ts now uses: no itemKeys at all.
+  const everyResultForSource = await resultIdsFor(db.query, { sourceId: 's1' })
+  assert.deepEqual(everyResultForSource.sort(), ['itm_1', 'itm_2'],
+    'the fix: omitting itemKeys retires every id the source has ever produced, so a dropped key ' +
+    'like hub/b cannot be orphaned by --force')
 })
 
 test('a failed write rolls back and leaves the item resumable, not done', async () => {
