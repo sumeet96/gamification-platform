@@ -281,10 +281,10 @@ async function rebuildClusters(sourceId: string): Promise<Map<string, any>> {
  *  scripts/ingest-vault.ts. It takes `subject` as a parameter rather than fetching it, so this
  *  tiny wrapper reproduces the previous per-call fetch (off `pool`, not the transaction client --
  *  intentional, see the lib module's docstring) that the sweep's callers relied on. */
-async function insertSweepClusterOutput(client: any, sourceId: string, out: { questions: any[]; terms: any[] }): Promise<string[]> {
+async function insertSweepClusterOutput(client: any, sourceId: string, out: { questions: any[]; terms: any[] }, generatorModel: string | null): Promise<string[]> {
   const { rows } = await pool.query(`SELECT subject FROM sources WHERE id = $1`, [sourceId])
   const subject = rows[0]?.subject
-  return insertClusterOutput(client, sourceId, subject, out)
+  return insertClusterOutput(client, sourceId, subject, out, generatorModel)
 }
 
 // --- POST /sweep: reconcile submitted batch jobs -------------------------------------------
@@ -324,7 +324,7 @@ app.post('/sweep', async (c) => {
     query: sweepQuery,
     provider,
     log: (m) => console.log('[sweep]', m),
-    ingest: async ({ sourceId, itemKey, text }) => {
+    ingest: async ({ sourceId, itemKey, text, model }) => {
       // Rebuild the cluster this result belongs to so locators can be validated against the
       // exact chunks that were sent -- the same provenance rule the synchronous path applies.
       let byKey = clusterCache.get(sourceId)
@@ -333,7 +333,16 @@ app.post('/sweep', async (c) => {
       if (!cluster) throw new Error(`cannot rebuild cluster ${itemKey} for ${sourceId}`)
       const out = parseClusterOutput(text, cluster)
       for (const w of out.warnings) console.warn('[sweep]', w)
-      return insertSweepClusterOutput(sweepClient, sourceId, out)
+      if (out.parseFailed) {
+        // Thrown, not returned: this runs inside commitWorkItem's transaction (see SweepDeps.ingest
+        // doc), so throwing rolls the item back and sweep.ts's own catch marks it failed rather than
+        // committing an empty result as done. See ClusterOutput.parseFailed.
+        throw new Error(out.warnings.join('; ') || 'response could not be parsed')
+      }
+      // model comes from BatchResult, which the provider sourced from the job it actually ran
+      // (see lib/batch/gemini.ts) -- not process.env.GEMINI_MODEL re-read at sweep time, which can
+      // have moved on since this job was submitted.
+      return insertSweepClusterOutput(sweepClient, sourceId, out, model ?? null)
     },
   })
 
@@ -497,7 +506,11 @@ async function processSourceBody(
   let vaultGraph: any = null
   let vaultOutcome: { done: number; failed: number; pending: number; items: number } | null = null
 
-  const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-3.7-flash' })
+  // Captured once, here, rather than re-read from process.env at each insert site below -- so the
+  // model recorded on a row is the one that actually generated it even if GEMINI_MODEL changes
+  // mid-run or between deploys.
+  const modelName = process.env.GEMINI_MODEL || 'gemini-3.7-flash'
+  const model = genAI.getGenerativeModel({ model: modelName })
 
   if (source.kind === 'vault_snapshot') {
     await pool.query(`UPDATE sources SET processing_message = 'Unpacking vault and building graph...', processing_updated_at = NOW() WHERE id = $1`, [sourceId])
@@ -610,6 +623,11 @@ async function processSourceBody(
         )
         const out = parseClusterOutput(text, cluster)
         for (const w of out.warnings) console.warn(w)
+        if (out.parseFailed) {
+          // Thrown inside this try so the existing catch below marks the item failed instead of
+          // committing an empty result as done. See ClusterOutput.parseFailed.
+          throw new Error(out.warnings.join('; ') || 'response could not be parsed')
+        }
 
         // Acquire the connection ONLY for the commit. pool has max: 5 (see `new Pool` above),
         // so holding one across a multi-second LLM call would starve the other 38 clusters and
@@ -622,7 +640,7 @@ async function processSourceBody(
           // and MCQ validation this used to do inline, scoped to this cluster so a rejection
           // here cannot take the rest of the run down -- same behaviour, one shared definition
           // instead of a third copy of it.
-          write: () => insertClusterOutput(clusterClient, sourceId, source.subject, out),
+          write: () => insertClusterOutput(clusterClient, sourceId, source.subject, out, modelName),
         })
       } catch (e: any) {
         // One cluster failing is not fatal: the others still commit, and this one is retried
@@ -880,9 +898,9 @@ Output as JSON array matching this schema:
       const locator = typeof q.locator === 'string' && q.locator.trim() ? q.locator : null
       const sourceExcerpt = typeof q.source_excerpt === 'string' && q.source_excerpt.trim() ? q.source_excerpt : null
       await client.query(
-        `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, locator, source_excerpt, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
-        [contentId, sourceId, source.subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(), page, locator, sourceExcerpt]
+        `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, locator, source_excerpt, generator_model, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())`,
+        [contentId, sourceId, source.subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(), page, locator, sourceExcerpt, modelName]
       )
     }
 
@@ -892,9 +910,9 @@ Output as JSON array matching this schema:
       const locator = typeof t.locator === 'string' && t.locator.trim() ? t.locator : null
       const sourceExcerpt = typeof t.source_excerpt === 'string' && t.source_excerpt.trim() ? t.source_excerpt : null
       await client.query(
-        `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
-        [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue ?? t.gloss, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, locator, sourceExcerpt]
+        `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, generator_model, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())`,
+        [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue ?? t.gloss, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, locator, sourceExcerpt, modelName]
       )
     }
 

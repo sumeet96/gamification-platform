@@ -69,7 +69,7 @@ test('insertClusterOutput inserts a passing MCQ with the given subject and retur
   const ids = await insertClusterOutput(client, 'src_1', 'DT2026', {
     questions: [validQuestion()],
     terms: [],
-  })
+  }, 'gemini-3.7-flash')
   assert.equal(ids.length, 1)
   assert.equal(client.calls.length, 1)
   const [{ sql, params }] = client.calls
@@ -81,13 +81,36 @@ test('insertClusterOutput inserts a passing MCQ with the given subject and retur
   assert.equal(params[0], ids[0], 'the returned id is the one actually inserted')
 })
 
+test('insertClusterOutput records the given generator model on both an MCQ and a term row', async () => {
+  const client = fakeClient()
+  await insertClusterOutput(client, 'src_1', 'DT2026', {
+    questions: [validQuestion()],
+    terms: [{ term: 'Gamification', clue: 'use of game mechanics', locator: 'note/one' }],
+  }, 'gemini-3.5-flash-lite')
+  assert.equal(client.calls.length, 2)
+  for (const { sql, params } of client.calls) {
+    assert.match(sql, /generator_model/, 'the column must be in the INSERT')
+    assert.equal(params.at(-1), 'gemini-3.5-flash-lite', 'the model is the last bound param, right before created_at/NOW()')
+  }
+})
+
+test('insertClusterOutput writes NULL, not a guess, when the caller passes no model', async () => {
+  const client = fakeClient()
+  await insertClusterOutput(client, 'src_1', 'DT2026', {
+    questions: [validQuestion()],
+    terms: [],
+  }, null)
+  const [{ params }] = client.calls
+  assert.equal(params.at(-1), null)
+})
+
 test('insertClusterOutput drops an MCQ that fails validateQuestions and does not insert it', async () => {
   const client = fakeClient()
   // Self-containment leak ("the slide") is rejected by validateQuestions' checks.
   const ids = await insertClusterOutput(client, 'src_1', 'DT2026', {
     questions: [validQuestion({ prompt: 'What does the slide show about gamification?' })],
     terms: [],
-  })
+  }, 'gemini-3.7-flash')
   assert.deepEqual(ids, [])
   assert.equal(client.calls.length, 0)
 })
@@ -97,7 +120,7 @@ test('insertClusterOutput normalises a malformed page rather than dropping the i
   await insertClusterOutput(client, 'src_1', 'DT2026', {
     questions: [validQuestion({ page: 'Slide 4' })],
     terms: [],
-  })
+  }, 'gemini-3.7-flash')
   const [{ params }] = client.calls
   // page is param index 7 in the MCQ insert's column list (id, source_id, subject, kind, stem,
   // options, answer, page, ...).
@@ -109,7 +132,7 @@ test('insertClusterOutput inserts a term, mapping gloss to clue when clue is abs
   const ids = await insertClusterOutput(client, 'src_1', 'DT2026', {
     questions: [],
     terms: [{ term: 'Gamification', gloss: 'use of game mechanics', locator: 'note/one' }],
-  })
+  }, 'gemini-3.7-flash')
   assert.equal(ids.length, 1)
   const [{ sql, params }] = client.calls
   assert.match(sql, /kind, term, clue, example_sentence/)
@@ -123,7 +146,7 @@ test('insertClusterOutput inserts both questions and terms and returns every id 
   const ids = await insertClusterOutput(client, 'src_1', 'DT2026', {
     questions: [validQuestion()],
     terms: [{ term: 'T', clue: 'a definition', locator: 'note/one' }],
-  })
+  }, 'gemini-3.7-flash')
   assert.equal(ids.length, 2)
   assert.equal(client.calls.length, 2)
   assert.deepEqual(new Set(ids), new Set([client.calls[0].params[0], client.calls[1].params[0]]))

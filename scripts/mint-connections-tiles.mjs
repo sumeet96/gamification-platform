@@ -372,6 +372,11 @@ for (const { boardId, groupLabel, allMembers, toMint: members } of byGroup.value
       id, subject: SUBJECT, board_id: boardId, group_label: groupLabel,
       term, clue: result.clue, source_id: info.sourceId, page: info.page, source_excerpt: info.excerpt,
       status: 'ok', clue_bar: CLUE_BAR, reason: null,
+      // Provenance for author-connections-boards.mjs's content_items insert -- the model that
+      // actually produced this clue, not re-derived later. A candidate carried forward from an
+      // older run (see the merge guard above) keeps whatever model it already recorded, which is
+      // `undefined` for a file written before this field existed -- honest, not backfilled.
+      model: `${client.provider}/${client.model}`,
     })
     console.log(`  "${term}": ok (bar="${CLUE_BAR}") -- "${result.clue}"`)
   }

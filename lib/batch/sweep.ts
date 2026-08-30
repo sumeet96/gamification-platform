@@ -18,8 +18,10 @@ export type SweepDeps = {
   query: Query
   provider: BatchProvider
   /** Turn one successful result into rows. Returns the ids it inserted. Runs inside the work
-   *  item's transaction, so throwing rolls the item back and leaves it resumable. */
-  ingest: (args: { sourceId: string; itemKey: string; text: string }) => Promise<string[]>
+   *  item's transaction, so throwing rolls the item back and leaves it resumable. `model` is
+   *  whatever the provider recorded against the job that produced `text` (see BatchResult), not
+   *  necessarily what GEMINI_MODEL reads right now -- undefined when the provider cannot report it. */
+  ingest: (args: { sourceId: string; itemKey: string; text: string; model?: string }) => Promise<string[]>
   log?: (msg: string) => void
 }
 
@@ -94,7 +96,7 @@ export async function sweepBatchJobs(deps: SweepDeps, opts: { maxJobs?: number }
         await commitWorkItem(query, {
           sourceId: job.sourceId,
           itemKey: r.key,
-          write: () => ingest({ sourceId: job.sourceId, itemKey: r.key, text: r.text }),
+          write: () => ingest({ sourceId: job.sourceId, itemKey: r.key, text: r.text, model: r.model }),
         })
         report.itemsIngested++
       } catch (e: any) {

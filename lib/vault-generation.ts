@@ -46,6 +46,15 @@ export type ClusterOutput = {
   terms: GeneratedTerm[]
   /** Non-fatal problems worth surfacing without failing the whole item. */
   warnings: string[]
+  /** True only when the response could not be parsed at all -- invalid JSON, or JSON that
+   *  is not an object -- as opposed to a well-formed response that legitimately contains zero
+   *  questions and zero terms, or one where an individual item (e.g. a term with no clue) was
+   *  skipped. Callers MUST treat this as a failure (failWorkItem, or throw so the caller's own
+   *  transaction rolls back and the item is marked failed) rather than committing an empty
+   *  result as `done`: a swallowed parse failure and a genuine zero-yield cluster are otherwise
+   *  indistinguishable in generation_work_items, and the former is permanently unrecoverable
+   *  once --resume treats it as already done.  */
+  parseFailed: boolean
 }
 
 export type PromptOptions = {
@@ -109,7 +118,7 @@ ${renderClusterContent(cluster.chunks)}
  * cluster cannot abort a run of 167.
  */
 export function parseClusterOutput(text: string, cluster: VaultCluster): ClusterOutput {
-  const out: ClusterOutput = { questions: [], terms: [], warnings: [] }
+  const out: ClusterOutput = { questions: [], terms: [], warnings: [], parseFailed: false }
   const clusterKey = cluster.hubLocator
 
   let parsed: any
@@ -117,10 +126,12 @@ export function parseClusterOutput(text: string, cluster: VaultCluster): Cluster
     parsed = JSON.parse(text)
   } catch {
     out.warnings.push(`cluster ${clusterKey}: response was not valid JSON`)
+    out.parseFailed = true
     return out
   }
   if (!parsed || typeof parsed !== 'object') {
     out.warnings.push(`cluster ${clusterKey}: response was not a JSON object`)
+    out.parseFailed = true
     return out
   }
 

@@ -364,7 +364,10 @@ async function main() {
 
     // sync strategy
     const genAI = new GoogleGenerativeAI(requireEnv('GEMINI_API_KEY'))
-    const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-3.7-flash' })
+    // Captured once, so the model recorded on a row is the one that actually generated it even if
+    // GEMINI_MODEL changes between this and a later invocation.
+    const modelName = process.env.GEMINI_MODEL || 'gemini-3.7-flash'
+    const model = genAI.getGenerativeModel({ model: modelName })
     const rateLimiter = new RateLimiter(14, 900000)
 
     const provider = createSyncProvider({
@@ -396,6 +399,14 @@ async function main() {
       }
       const out = parseClusterOutput(r.text, cluster)
       for (const w of out.warnings) console.warn(`  ${w}`)
+      if (out.parseFailed) {
+        // A parse failure must not commit as an empty success: see ClusterOutput.parseFailed.
+        // Recorded via failWorkItem (not thrown into the try/catch below) so it is retried on
+        // the next --resume rather than aborting the whole run.
+        await failWorkItem(query, { sourceId: opts.source, itemKey: r.key, error: out.warnings.join('; ') || 'response could not be parsed' })
+        failed++
+        continue
+      }
 
       // Each item gets its OWN connection: BEGIN/INSERT/COMMIT issued through pool.query could
       // land on different connections, silently breaking the transaction commitWorkItem relies on.
@@ -404,7 +415,7 @@ async function main() {
         const itemQuery: Query = (sql, params) => itemClient.query(sql, params as any[])
         await commitWorkItem(itemQuery, {
           sourceId: opts.source, itemKey: r.key,
-          write: () => insertClusterOutput(itemClient, opts.source, subject, out),
+          write: () => insertClusterOutput(itemClient, opts.source, subject, out, modelName),
         })
         done++
       } catch (e: any) {

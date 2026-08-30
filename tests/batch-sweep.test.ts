@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { sweepBatchJobs } from '../lib/batch/sweep.ts'
+import { parseClusterOutput } from '../lib/vault-generation.ts'
 import type { BatchProvider, BatchResult, JobStatus } from '../lib/batch/types.ts'
 import type { Query } from '../lib/batch/store.ts'
 
@@ -120,6 +121,37 @@ test('a polling error leaves items submitted so the next sweep retries', async (
   const r = await sweepBatchJobs({ query: db.query, provider, ingest: async () => [] })
   assert.equal(r.errors.length, 1)
   assert.equal(db.items.get('s1::a')!.status, 'submitted', 'a transient poll failure must not fail the work')
+})
+
+test('a cluster whose response fails to parse lands failed, not done with an empty result (bug: silent zero-item success)', async () => {
+  // Reproduces neon-functions/content-processor.ts's /sweep `ingest` callback: parse the model's
+  // text against the cluster, and -- the fix -- throw when parseClusterOutput reports
+  // parseFailed rather than silently returning [] and letting commitWorkItem mark it 'done'.
+  const c = { hubLocator: 'hub', chunks: [{ locator: 'note/one' } as any] }
+  const db = fakeDb(ROWS)
+  const r = await sweepBatchJobs({
+    query: db.query,
+    provider: fakeProvider({ state: 'succeeded' }, [
+      { key: 'a', ok: true, text: 'not valid json {{{' },
+      { key: 'b', ok: true, text: '{"questions":[],"terms":[]}' }, // genuine zero-yield, must still succeed
+    ]),
+    ingest: async ({ text }) => {
+      const out = parseClusterOutput(text, c)
+      if (out.parseFailed) throw new Error(out.warnings.join('; '))
+      return []
+    },
+  })
+  assert.equal(r.itemsFailed, 1)
+  assert.equal(r.itemsIngested, 1)
+  const a = db.items.get('s1::a')!
+  assert.equal(a.status, 'failed', 'a parse failure must not commit as done')
+  assert.notEqual(a.error, null, 'the error must be recorded, not swallowed')
+  assert.match(a.error!, /not valid JSON/)
+  assert.deepEqual(a.result_ids, [], 'never got a chance to write result_ids')
+
+  const b = db.items.get('s1::b')!
+  assert.equal(b.status, 'done', 'a genuine zero-item response is still a real success')
+  assert.deepEqual(b.result_ids, [])
 })
 
 test('an ingest that throws fails only that item and rolls it back', async () => {

@@ -47,9 +47,14 @@ export type JobStatus = {
 
 /** One result, correlated back by `key`. `ok: false` means this item failed
  *  while others in the same job may have succeeded -- partial failure is normal
- *  and callers must handle it per item, not per job. */
+ *  and callers must handle it per item, not per job.
+ *
+ *  `model` is OPTIONAL and provider-supplied, not re-derived by the caller: for a batch job it is
+ *  the model the provider itself recorded against the job (e.g. Gemini's `BatchJob.model`), which
+ *  can differ from whatever `process.env.GEMINI_MODEL` reads by the time a sweep ingests the
+ *  result. A provider that cannot report it must omit the field rather than guess. */
 export type BatchResult =
-  | { key: string; ok: true; text: string }
+  | { key: string; ok: true; text: string; model?: string }
   | { key: string; ok: false; error: string }
 
 export interface BatchProvider {

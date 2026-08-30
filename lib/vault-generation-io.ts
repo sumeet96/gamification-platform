@@ -72,7 +72,12 @@ export async function insertClusterOutput(
   client: DbClient,
   sourceId: string,
   subject: string,
-  out: ClusterOutput
+  out: ClusterOutput,
+  // The model that actually produced `out`, threaded from the caller's own generation call --
+  // never re-read from process.env here, which can differ from what generated this particular
+  // batch if the env changed mid-run or a caller passed an explicit model (see the caller's own
+  // comment). `null` is honest when a call site genuinely cannot know it; never invent a value.
+  generatorModel: string | null
 ): Promise<string[]> {
   const ids: string[] = []
 
@@ -92,25 +97,27 @@ export async function insertClusterOutput(
   for (const q of passed) {
     const id = 'itm_' + randomHex()
     await client.query(
-      `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, locator, source_excerpt, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
+      `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, locator, source_excerpt, generator_model, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())`,
       [id, sourceId, subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(),
        normalizePage(q.page) ?? null,
        typeof q.locator === 'string' && q.locator.trim() ? q.locator : null,
-       typeof q.source_excerpt === 'string' && q.source_excerpt.trim() ? q.source_excerpt : null]
+       typeof q.source_excerpt === 'string' && q.source_excerpt.trim() ? q.source_excerpt : null,
+       generatorModel]
     )
     ids.push(id)
   }
   for (const t of out.terms as any[]) {
     const id = 'itm_' + randomHex()
     await client.query(
-      `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
+      `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, locator, source_excerpt, generator_model, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())`,
       [id, sourceId, subject, 'term_definition', t.term, t.clue ?? t.gloss, t.example_sentence,
        JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level,
        normalizePage(t.page) ?? null,
        typeof t.locator === 'string' && t.locator.trim() ? t.locator : null,
-       typeof t.source_excerpt === 'string' && t.source_excerpt.trim() ? t.source_excerpt : null]
+       typeof t.source_excerpt === 'string' && t.source_excerpt.trim() ? t.source_excerpt : null,
+       generatorModel]
     )
     ids.push(id)
   }

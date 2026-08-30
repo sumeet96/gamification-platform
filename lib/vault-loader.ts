@@ -119,6 +119,13 @@ export type VaultLoaderConfig = {
   maxDecompressedBytes?: number
 }
 
+/** Above this chunk count, a graph with zero wikilink edges is treated as degenerate rather than
+ *  a genuinely sparse vault. Comfortably above the handful of notes a hand-written test fixture
+ *  uses (the frontmatter-filter fixture below tops out at 2 chunks with 0 edges, legitimately --
+ *  its notes just don't happen to link each other), and comfortably below any real corpus (316
+ *  chunks / 137 edges in the vault this bug was found against). */
+const MIN_CHUNKS_FOR_EDGE_CHECK = 8
+
 const DEFAULT_LOADER_CONFIG: VaultLoaderConfig = {
   excludeFolders: ['.obsidian', '.smart-env', 'pdfs', 'copilot', 'literature', 'references', 'templates', 'inbox', 'x'],
   maxEntries: 10000,
@@ -138,12 +145,21 @@ export async function loadVaultSnapshot(zipBuffer: Buffer | ArrayBuffer, sourceI
   let totalDecompressedBytes = 0
   let entryCount = 0
 
-  for (const [path, file] of Object.entries(zip.files)) {
+  for (const [rawPath, file] of Object.entries(zip.files)) {
     entryCount++
     if (conf.maxEntries && entryCount > conf.maxEntries) {
       throw new Error(`Vault exceeded maximum entry count of ${conf.maxEntries}.`)
     }
 
+    // A zip written by PowerShell 5.1's Compress-Archive stores entry names with backslash
+    // separators (verified: 239 of 241 entries in a real Windows-authored vault export), not the
+    // forward slashes the zip spec calls for. Every downstream use of `path` below -- the
+    // exclude-folder check, `title`, and `basename` for wikilink resolution -- assumed '/' and
+    // silently no-op'd on such a zip: EXCLUDE_FOLDERS never matched, and basenameToTitle keyed on
+    // the whole backslash string so no wikilink ever resolved. Normalising once here, rather than
+    // at each of those sites, is what makes a backslash zip and a forward-slash zip produce an
+    // identical graph.
+    const path = rawPath.replace(/\\/g, '/')
     if (file.dir || !path.endsWith('.md')) continue
     if (conf.excludeFolders && path.split('/').some(p => conf.excludeFolders.includes(p))) continue
 
@@ -209,6 +225,23 @@ export async function loadVaultSnapshot(zipBuffer: Buffer | ArrayBuffer, sourceI
         inDegrees.set(targetLocator, (inDegrees.get(targetLocator) || 0) + 1)
       }
     }
+  }
+
+  // For a wikilink vault, a filtered graph with chunks but zero edges is never legitimate --
+  // clustering degrades to folder grouping and the corpus effectively loses its structure, and it
+  // has exactly one known cause so far: entry paths that didn't split on '/' (see above). Gated on
+  // chunk count, not on an absolute zero, so a genuinely tiny/sparse vault -- a handful of notes
+  // that happen not to link each other, like this module's own frontmatter-filter test fixture --
+  // is not rejected as degenerate; only a corpus large enough that "not one link resolved" is
+  // itself the anomaly trips this.
+  const totalEdges = [...adjacency.values()].reduce((sum, targets) => sum + targets.length, 0)
+  if (chunks.size > MIN_CHUNKS_FOR_EDGE_CHECK && totalEdges === 0) {
+    throw new Error(
+      `Vault graph has ${chunks.size} chunk(s) but 0 wikilink edges. For a corpus this size that ` +
+      `is never a legitimate outcome -- it usually means wikilinks silently failed to resolve ` +
+      `(e.g. entry paths using '\\' instead of '/'). Refusing to generate content from a ` +
+      `degenerate graph.`
+    )
   }
 
   return { chunks, adjacency, inDegrees }

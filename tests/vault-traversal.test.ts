@@ -4,6 +4,29 @@ import JSZip from 'jszip'
 import { loadVaultSnapshot } from '../lib/vault-loader.ts'
 import { partitionGraphIntoClusters } from '../lib/vault-cluster.ts'
 
+/** Rewrites every entry name in a zip buffer's local/central directory records so its paths use
+ *  '\' instead of '/', reproducing what PowerShell 5.1's Compress-Archive actually writes
+ *  (verified against a real vault export: 239 of 241 entries came through backslash-separated).
+ *  JSZip's own writer always emits '/', so the only way to get a backslash fixture is to build a
+ *  normal zip and rewrite the entry-name bytes in place -- both header flavours (local file
+ *  header 0x04034b50 and central directory header 0x02014b50) store the name length and bytes
+ *  in the same relative position, so one pass over the buffer catches both. */
+function toBackslashEntries(buf: Buffer, paths: string[]): Buffer {
+  const out = Buffer.from(buf)
+  for (const p of paths) {
+    const forward = Buffer.from(p, 'utf8')
+    const backslash = Buffer.from(p.replace(/\//g, '\\'), 'utf8')
+    let from = 0
+    while (true) {
+      const idx = out.indexOf(forward, from)
+      if (idx === -1) break
+      backslash.copy(out, idx)
+      from = idx + forward.length
+    }
+  }
+  return out
+}
+
 test('Vault Traversal and Clustering Redesign', async () => {
   const zip = new JSZip()
   
@@ -87,4 +110,88 @@ test('Vault Loader Frontmatter Config Excludes Non-Matching Corpus', async () =>
   // Broken link from BookNote to PaperNote should just not exist in graph (but should not crash)
   const outgoing = graph.adjacency.get('test_filter folder1/BookNote')!
   assert.equal(outgoing.length, 0, 'Link to excluded note should not be in adjacency')
+})
+
+// Bug: a zip written by PowerShell 5.1's Compress-Archive stores entry names with '\' instead of
+// '/' (verified against a real vault export: 239 of 241 entries). Every path-based operation in
+// loadVaultSnapshot -- EXCLUDE_FOLDERS matching, title, and basename resolution for wikilinks --
+// assumed '/' and silently no-op'd, producing 0 edges off a real corpus that should have had 137.
+
+/** Builds a 10-note ring (each note links to the next) plus one note in an excluded folder that
+ *  must never appear, sized comfortably above MIN_CHUNKS_FOR_EDGE_CHECK so a regression back to
+ *  0 edges here would also trip the loader's own degenerate-graph guard. */
+async function buildRingVaultZip(): Promise<{ buffer: Buffer; paths: string[] }> {
+  const zip = new JSZip()
+  const paths: string[] = []
+  for (let i = 0; i < 10; i++) {
+    const path = `concepts/Note${i}.md`
+    zip.file(path, `Note ${i}. Links to [[Note${(i + 1) % 10}]].`)
+    paths.push(path)
+  }
+  const excludedPath = 'excluded/Hidden.md'
+  zip.file(excludedPath, 'Should never appear. Links to [[Note0]].')
+  paths.push(excludedPath)
+  const buffer = await zip.generateAsync({ type: 'nodebuffer' })
+  return { buffer, paths }
+}
+
+test('loadVaultSnapshot: a backslash-separated zip (PowerShell Compress-Archive) yields the same graph as a forward-slash zip', async () => {
+  const { buffer, paths } = await buildRingVaultZip()
+  const backslashBuffer = toBackslashEntries(buffer, paths)
+
+  const config = { excludeFolders: ['excluded'] }
+  const forward = await loadVaultSnapshot(buffer, 'ring', config)
+  const backslash = await loadVaultSnapshot(backslashBuffer, 'ring', config)
+
+  const edgeCount = (g: Awaited<ReturnType<typeof loadVaultSnapshot>>) =>
+    [...g.adjacency.values()].reduce((sum, targets) => sum + targets.length, 0)
+
+  // The excluded folder must actually be excluded on BOTH -- this is exactly what silently broke
+  // for a backslash zip before path normalisation: 'excluded'.split('/') never matched a path
+  // that only ever contained '\'.
+  assert.equal(forward.chunks.has('ring excluded/Hidden'), false)
+  assert.equal(backslash.chunks.has('ring excluded/Hidden'), false)
+
+  assert.equal(forward.chunks.size, 10)
+  assert.equal(backslash.chunks.size, 10, 'backslash entries must still be recognised as .md notes')
+  assert.equal(edgeCount(forward), 10, 'every ring link should resolve')
+  assert.equal(edgeCount(backslash), 10, 'wikilinks must resolve identically regardless of separator')
+  assert.deepEqual([...forward.chunks.keys()].sort(), [...backslash.chunks.keys()].sort())
+  assert.deepEqual(
+    [...forward.adjacency.entries()].sort(),
+    [...backslash.adjacency.entries()].sort(),
+    'adjacency must be identical, not just equal in count'
+  )
+
+  const forwardClusters = partitionGraphIntoClusters(forward)
+  const backslashClusters = partitionGraphIntoClusters(backslash)
+  assert.equal(forwardClusters.length, backslashClusters.length)
+})
+
+test('loadVaultSnapshot: fails loudly on a filtered graph with chunks but zero edges', async () => {
+  // A corpus this size (well above MIN_CHUNKS_FOR_EDGE_CHECK) with not one resolved wikilink is
+  // never a legitimate outcome -- it is the exact symptom the backslash bug produced (316 chunks,
+  // 0 edges). Built with NO wikilinks at all so the guard fires for a reason unrelated to the
+  // separator fix above.
+  const zip = new JSZip()
+  for (let i = 0; i < 10; i++) {
+    zip.file(`concepts/Note${i}.md`, `Note ${i}. No links here.`)
+  }
+  const buffer = await zip.generateAsync({ type: 'nodebuffer' })
+  await assert.rejects(
+    () => loadVaultSnapshot(buffer, 'degenerate'),
+    /0 wikilink edges/
+  )
+})
+
+test('loadVaultSnapshot: a genuinely tiny/sparse vault with zero edges does NOT trip the guard', async () => {
+  // Same shape of outcome (chunks > 0, edges = 0) but below the threshold -- must not be
+  // rejected. An over-strict guard here would destroy yield on legitimately small vaults just as
+  // surely as the swallowed-parse-failure bug destroyed it by staying silent.
+  const zip = new JSZip()
+  zip.file('a.md', 'No links.')
+  zip.file('b.md', 'Also no links.')
+  const buffer = await zip.generateAsync({ type: 'nodebuffer' })
+  const graph = await loadVaultSnapshot(buffer, 'tiny')
+  assert.equal(graph.chunks.size, 2)
 })

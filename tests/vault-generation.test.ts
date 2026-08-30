@@ -77,6 +77,45 @@ test('parseClusterOutput never throws on malformed output', () => {
   assert.equal(nulls.questions.length, 1, 'skips non-object entries rather than crashing')
 })
 
+// A cluster whose response fails to parse must not be indistinguishable from a genuine
+// zero-item success (HANDOFF: silent-data-loss bug #1). parseFailed is the explicit signal
+// callers must check before committing a work item as 'done'.
+
+test('parseClusterOutput flags parseFailed on invalid JSON', () => {
+  const c = cluster('hub', ['a'])
+  const out = parseClusterOutput('not json at all {{{', c)
+  assert.equal(out.parseFailed, true)
+  assert.deepEqual(out.questions, [])
+  assert.deepEqual(out.terms, [])
+})
+
+test('parseClusterOutput flags parseFailed when the JSON is not an object', () => {
+  // A bare number, not an array -- typeof [] is 'object' in JS, so an array would (harmlessly)
+  // fall through to the questions/terms-not-present branches instead; a scalar is the case that
+  // actually exercises the "not an object" guard.
+  const c = cluster('hub', ['a'])
+  const out = parseClusterOutput('42', c)
+  assert.equal(out.parseFailed, true)
+})
+
+test('parseClusterOutput does NOT flag parseFailed on a genuine zero-item response', () => {
+  // A well-formed response that legitimately has nothing to say must stay a real success --
+  // over-rejecting this would destroy yield on every cluster with thin source material.
+  const c = cluster('hub', ['a'])
+  const out = parseClusterOutput(JSON.stringify({ questions: [], terms: [] }), c)
+  assert.equal(out.parseFailed, false)
+  assert.deepEqual(out.warnings, [])
+})
+
+test('parseClusterOutput does NOT flag parseFailed for a per-item skip (term with no clue)', () => {
+  // Matches the existing "skips a term with neither clue nor gloss rather than failing the
+  // insert" test above: an individual malformed item is a warning, not a parse failure --
+  // the response as a whole DID parse.
+  const c = cluster('hub', ['note/one'])
+  const out = parseClusterOutput(JSON.stringify({ terms: [{ term: 'Orphan' }] }), c)
+  assert.equal(out.parseFailed, false)
+})
+
 test('clustersToWorkItems keys on hubLocator and is stable across calls', () => {
   const cs = [cluster('hub/a', ['x']), cluster('composite:folder:y', ['y', 'z'])]
   const first = clustersToWorkItems(cs)

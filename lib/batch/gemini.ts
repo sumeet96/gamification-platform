@@ -156,7 +156,10 @@ export function createGeminiBatchProvider(opts: GeminiBatchOptions): BatchProvid
           out.push({ key, ok: false, error: 'response contained no text' })
           return
         }
-        out.push({ key, ok: true, text })
+        // job.model is Google's own record of what produced this job's predictions -- the
+        // authoritative source, not process.env.GEMINI_MODEL re-read at sweep time (which may
+        // have changed since this job was submitted).
+        out.push({ key, ok: true, text, model: job.model })
       })
       return out
     },

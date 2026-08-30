@@ -148,6 +148,10 @@ if (mintFile) {
       term: c.term,
       clue: c.clue,
       source_excerpt: c.source_excerpt ?? null,
+      // Whatever mint-connections-tiles.mjs recorded against this candidate -- absent (-> null)
+      // for a candidate JSON written before that script carried the field, or one carried forward
+      // from such a file. Never invented here.
+      generator_model: c.model ?? null,
       // Every row minted by this path is a Connections tile, tagged so item-selection routes that
       // render a clue as the prompt (word/question, match/board) can exclude it -- see
       // mint-connections-tiles.mjs's header for why some of these clues are provenance-only and
@@ -294,10 +298,11 @@ const queries = []
 
 for (const m of mintUpserts) {
   queries.push(sql`
-    insert into content_items (id, source_id, subject, topic, page, kind, term, clue, source_excerpt, recipe)
-    values (${m.id}, ${m.source_id}, ${m.subject}, ${m.topic}, ${m.page}, 'term_definition', ${m.term}, ${m.clue}, ${m.source_excerpt}, ${m.recipe})
+    insert into content_items (id, source_id, subject, topic, page, kind, term, clue, source_excerpt, recipe, generator_model)
+    values (${m.id}, ${m.source_id}, ${m.subject}, ${m.topic}, ${m.page}, 'term_definition', ${m.term}, ${m.clue}, ${m.source_excerpt}, ${m.recipe}, ${m.generator_model})
     on conflict (id) do update set
-      topic = excluded.topic, page = excluded.page, clue = excluded.clue, source_excerpt = excluded.source_excerpt, recipe = excluded.recipe
+      topic = excluded.topic, page = excluded.page, clue = excluded.clue, source_excerpt = excluded.source_excerpt, recipe = excluded.recipe,
+      generator_model = excluded.generator_model
   `)
 }
 
