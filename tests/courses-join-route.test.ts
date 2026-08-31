@@ -69,7 +69,7 @@ test('the enrollment is inserted FROM the claim, so no claim means no enrollment
   // would still produce an enrollment.
   assert.match(
     src,
-    /insert into course_enrollments \(student_id, course_id, experimental_arm\)[\s\S]{0,200}from claim/,
+    /insert into course_enrollments \(student_id, course_id, experimental_arm, comparison_arm\)[\s\S]{0,200}from claim/,
     `${ROUTE} must insert the enrollment FROM the claim CTE`
   )
 })

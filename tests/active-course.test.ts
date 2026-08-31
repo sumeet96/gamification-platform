@@ -88,12 +88,13 @@ test('the resolver validates the cookie against the student, and reads it only a
     'the active-course cookie must be a sort key over the student\'s own rows, never a filter'
   )
 
-  // Course and arm must come from ONE row. Two separate lookups could return a
-  // course from one enrollment and an arm from another, so a round would be
-  // served from one course and scored under another course's time dose.
+  // Course and both arms must come from ONE row. Separate lookups could
+  // return a course from one enrollment and an arm from another, so a round
+  // would be served from one course and scored under another course's time
+  // dose (or standings visibility).
   assert.match(
     src,
-    /select course_id, experimental_arm\s*\n\s*from course_enrollments/,
-    'course and arm must be read together from a single enrollment row'
+    /select course_id, experimental_arm, comparison_arm\s*\n\s*from course_enrollments/,
+    'course, experimental_arm, and comparison_arm must be read together from a single enrollment row'
   )
 })

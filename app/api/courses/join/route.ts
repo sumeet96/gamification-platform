@@ -3,6 +3,7 @@ import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent } from '@/lib/auth/current-student'
 import { assignExperimentalArm } from '@/lib/game/experimental-arm.server'
+import { assignComparisonArm } from '@/lib/game/comparison-arm.server'
 import { ACTIVE_COURSE_COOKIE, ACTIVE_COURSE_MAX_AGE_SECONDS } from '@/lib/auth/active-course'
 
 // POST /api/courses/join -- enroll an ALREADY REGISTERED student in a second
@@ -123,6 +124,10 @@ export async function POST(req: Request) {
   // carries two independent assignments, and lib/auth/current-student.ts reads
   // the one for whichever course is active.
   const experimentalArm = assignExperimentalArm()
+  // Factor B (comparison_arm), drawn independently of experimentalArm above
+  // and independently of whatever this student's OTHER enrollment (if any)
+  // carries -- Factor B is per-enrollment, not per-student, same as Factor A.
+  const comparisonArm = assignComparisonArm()
 
   let rows
   try {
@@ -138,8 +143,8 @@ export async function POST(req: Request) {
           and claimed_by is null
         returning roll_number
       )
-      insert into course_enrollments (student_id, course_id, experimental_arm)
-      select ${student.id}, ${courseId}, ${experimentalArm}
+      insert into course_enrollments (student_id, course_id, experimental_arm, comparison_arm)
+      select ${student.id}, ${courseId}, ${experimentalArm}, ${comparisonArm}
       from claim
       returning student_id
     `

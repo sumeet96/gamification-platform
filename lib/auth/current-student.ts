@@ -8,6 +8,7 @@ import { readSession, SESSION_COOKIE } from './session'
 import { ACTIVE_COURSE_COOKIE, activeCourseSqlParam, parseActiveCourseCookie } from './active-course'
 import { getSql } from '@/lib/db/client'
 import { normalizeArm, type ExperimentalArm } from '@/lib/game/experimental-arm'
+import { normalizeComparisonArm, type ComparisonArm } from '@/lib/game/comparison-arm'
 
 // MED 2 (adversarial review, 20 Aug 2026): all three exports below are
 // wrapped in React's cache() -- Next.js's documented pattern for deduping a
@@ -27,19 +28,23 @@ export const getCurrentStudent = cache(async (): Promise<{ id: string } | null> 
 })
 
 /** The signed-in student's ACTIVE enrollment: which course they are currently
- *  playing, and the experimental arm drawn for that enrollment.
+ *  playing, and the experimental arm(s) drawn for that enrollment -- both
+ *  Factor A (timer, experimental_arm) and Factor B (social comparison,
+ *  comparison_arm; DECISIONS.md "The experimental design is a 2x2 factorial").
  *
- *  ONE QUERY, RETURNING BOTH, ON PURPOSE.
+ *  ONE QUERY, RETURNING ALL THREE, ON PURPOSE.
  *
- *  These used to be two independent lookups, each doing
+ *  The course and Factor A arm used to be two independent lookups, each doing
  *  `order by enrolled_at asc limit 1`, and both carried a comment saying a
  *  student in two courses would be silently wrong. Now that a student CAN be in
  *  two courses and can switch between them, separate lookups are not merely
  *  imprecise, they are a correctness bug: the two queries could return a course
  *  from one enrollment and an arm from another, so a round would be served from
  *  one course's content and scored under a different course's time dose. The
- *  arm and the course are one fact about one enrollment row, so they are read
- *  as one row, once.
+ *  same argument applies to Factor B: it is a fact about the same enrollment
+ *  row, not a fact about the student, so it is read off the SAME row as
+ *  course_id and experimental_arm rather than a second query that could
+ *  resolve to a different enrollment.
  *
  *  HOW THE ACTIVE COURSE IS CHOSEN
  *
@@ -56,7 +61,7 @@ export const getCurrentStudent = cache(async (): Promise<{ id: string } | null> 
  *  must fail closed on null and never fall back to an unscoped serve. */
 const resolveActiveEnrollment = cache(
   async (): Promise<
-    | { ok: true; courseId: string; arm: ExperimentalArm | null }
+    | { ok: true; courseId: string; arm: ExperimentalArm | null; comparisonArm: ComparisonArm | null }
     | { ok: false; reason: 'no-session' | 'no-enrollment' | 'error' }
   > => {
     const current = await getCurrentStudent()
@@ -73,12 +78,12 @@ const resolveActiveEnrollment = cache(
 
     try {
       const rows = (await sql`
-        select course_id, experimental_arm
+        select course_id, experimental_arm, comparison_arm
           from course_enrollments
          where student_id = ${current.id}
          order by (course_id::text = ${requested}) desc, enrolled_at asc
          limit 1
-      `) as Array<{ course_id: number | string; experimental_arm: string }>
+      `) as Array<{ course_id: number | string; experimental_arm: string; comparison_arm: string | null }>
 
       if (rows.length === 0) {
         console.warn('resolveActiveEnrollment: student has no enrollment, refusing to resolve a course', {
@@ -91,6 +96,7 @@ const resolveActiveEnrollment = cache(
         ok: true,
         courseId: String(rows[0].course_id),
         arm: normalizeArm(rows[0].experimental_arm),
+        comparisonArm: normalizeComparisonArm(rows[0].comparison_arm),
       }
     } catch (err) {
       // Loud, not silent -- a lookup failure must never be mistaken for
@@ -124,6 +130,33 @@ const resolveActiveEnrollment = cache(
 export const getCurrentStudentArm = cache(async (): Promise<ExperimentalArm | null> => {
   const result = await resolveActiveEnrollment()
   return result.ok ? result.arm : null
+})
+
+/** The signed-in student's randomised comparison arm (Factor B, social
+ *  comparison) for the course they are currently playing -- read straight
+ *  from course_enrollments.comparison_arm, off the SAME row getCurrentStudentArm
+ *  reads experimental_arm from, never a cookie claim, never a request body.
+ *
+ *  SERVER-ONLY ON PURPOSE, AND DELIBERATELY NOT SYMMETRIC WITH getCurrentStudentArm.
+ *
+ *  getCurrentStudentArm's value reaches app/api/auth/me/route.ts, which a
+ *  client component (app/game-setup/page.tsx) fetches -- Factor A has to be
+ *  client-visible because the timer UI needs it. This function has no such
+ *  caller: app/dashboard/page.tsx (where Factor B's standings overlay is
+ *  decided) is an async Server Component, so it can call this directly and
+ *  never needs to round-trip the value through a client-fetchable endpoint.
+ *  Keeping comparison_arm off /api/auth/me and every other client-reachable
+ *  payload removes an entire class of "a control student opens devtools or
+ *  curls the endpoint and learns they are a control" -- do not add it there
+ *  to "match" Factor A; the asymmetry is the point.
+ *
+ *  Assigned once per enrollment and never re-drawn. Returns null on no
+ *  session, no DB, no enrollment row, a query error, or an unrecognised
+ *  value -- callers must treat null as "not assigned", never silently default
+ *  to a visibility state. */
+export const getCurrentStudentComparisonArm = cache(async (): Promise<ComparisonArm | null> => {
+  const result = await resolveActiveEnrollment()
+  return result.ok ? result.comparisonArm : null
 })
 
 /** The signed-in student's enrolled course id, resolved server-side from

@@ -5,6 +5,7 @@ import { hashPassword } from '@/lib/auth/password'
 import { generateStudentId, generateInstructorId, signSession, sessionCookieOptions, SESSION_COOKIE } from '@/lib/auth/session'
 import { verifyInviteSecret } from '@/lib/auth/invite-secret'
 import { assignExperimentalArm } from '@/lib/game/experimental-arm.server'
+import { assignComparisonArm } from '@/lib/game/comparison-arm.server'
 import { normaliseRollNumber, isPlausibleRollNumber } from '@/lib/identity/roll-number'
 import { profileErrorMessage, validateDob, validateGender } from '@/lib/identity/student-profile'
 
@@ -144,6 +145,11 @@ export async function POST(req: Request) {
     // CHECK constraint accepting 'time-tight'/'time-generous' is a parallel
     // migration; this insert assumes it has landed.
     const experimentalArm = assignExperimentalArm()
+    // Factor B of the 2x2 factorial (DECISIONS.md "The experimental design is
+    // a 2x2 factorial"), drawn independently of experimentalArm above -- see
+    // lib/game/comparison-arm.server.ts's header for why that independence is
+    // what keeps the two factors orthogonal rather than confounded.
+    const comparisonArm = assignComparisonArm()
 
     let rows
     try {
@@ -166,8 +172,8 @@ export async function POST(req: Request) {
           from claim c
           returning id
         )
-        insert into course_enrollments (student_id, course_id, experimental_arm)
-        select n.id, ${courseId}, ${experimentalArm}
+        insert into course_enrollments (student_id, course_id, experimental_arm, comparison_arm)
+        select n.id, ${courseId}, ${experimentalArm}, ${comparisonArm}
         from new_student n
         returning student_id
       `

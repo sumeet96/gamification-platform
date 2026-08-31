@@ -15,6 +15,7 @@ import { GET as getStats } from '@/app/api/stats/route'
 import { GET as getMe } from '@/app/api/auth/me/route'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudentCourseId } from '@/lib/auth/current-student'
+import type { ExperimentalArm } from '@/lib/game/experimental-arm'
 
 interface StatsOk {
   ok: true
@@ -49,6 +50,11 @@ interface MeOk {
   ok: true
   id: string
   name: string | null
+  // Factor A only (lib/game/experimental-arm.ts) -- getMe() actually returns
+  // this. Factor B (comparison_arm) is deliberately NOT on this route; see
+  // getCurrentStudentComparisonArm's header (lib/auth/current-student.ts) for
+  // why. Not currently read below -- see the destructuring call site.
+  arm: ExperimentalArm | null
 }
 type MeResponse = MeOk | ApiErr
 
