@@ -120,9 +120,13 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
   `replace(/[^a-zA-Z0-9_-]/g,'')`, so `"DT 2026"` and `"DT2026"` collapse to one string. `db/027`
   rejected it as a course key and a 20 Aug fix that used it anyway was caught by two reviews. Content
   serving scopes on `course_id`, resolved server-side from `course_enrollments` (`HANDOFF.md` §40).
-- **Deploy the Neon function BEFORE the app, never after.** `npx neonctl deploy` then Vercel. The
+- **Deploy the Neon function BEFORE the app, never after.** `npx neonctl deploy` then the app. The
   reverse leaves the old function composing boards the new serving filter cannot see, while the
-  instructor sees `gamesStatus = 'ready'` — silent on both sides.
+  instructor sees `gamesStatus = 'ready'` — silent on both sides. **The pilot Vercel project IS
+  git-connected (verified 31 Aug 2026), so `git push origin main` DEPLOYS PRODUCTION.** Nothing
+  enforces the ordering any more: if a change touches `neon-functions/`, run `neonctl deploy` before
+  you push. `docs/architecture/vault-branch-isolation.md` claimed the pilot was not git-connected and
+  was wrong; it is corrected in place.
 - **Two lines, one project (24 Aug 2026).** `main` is the protected pilot line. Vault work lives on
   `feat/vault-ingestion` in a SEPARATE WORKTREE (`../Gamification-vault`, its own `.env.local`,
   `.vercel/` and `node_modules/`) against Neon branch `vault-dev`. A git branch isolates code, NOT

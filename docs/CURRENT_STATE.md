@@ -23,8 +23,14 @@ obsolete corpus.
 
 ## Working tree
 
-Branch `main`, at `04329cf` "feat(experiment): 2x2 factorial -- the two factors, drawn but not yet
-wired". **Ahead of `origin/main` by 1 — `04329cf` is committed but NOT pushed.** Push it.
+Branch `main`, pushed and in sync with `origin/main`.
+
+**PUSHING `main` DEPLOYS PRODUCTION.** The pilot Vercel project is git-connected — verified 31 Aug by
+`vercel inspect`, which showed a production deployment created by the push with no `vercel --prod`
+run, plus a `gamification-platform-git-main-…` alias. `docs/architecture/vault-branch-isolation.md`
+said the opposite and was believed twice before anyone checked; both it and `AGENTS.md` are now
+corrected. Consequence: **the "deploy the Neon function before the app" rule has no mechanism behind
+it any more.** If a change touches `neon-functions/`, run `npx neonctl deploy` BEFORE `git push`.
 
 Only uncommitted file is `app/api/questions/route.ts`, whose diff is **empty** — a CRLF/LF artifact,
 confirmed again this session with `git diff --numstat` (no output). Deliberately never staged.
@@ -96,12 +102,14 @@ randomisation), then push.
 
 ## Next 3 actions
 
-1. **Push `04329cf`** — `git push origin main`. It is committed and verified but not pushed.
-2. **Build P3** (see "In progress"). Extend both enrollment INSERTs — `app/api/auth/signup/route.ts`
+1. **Build P3** (see "In progress"). Extend both enrollment INSERTs — `app/api/auth/signup/route.ts`
    and `app/api/courses/join/route.ts` — to draw and write `comparison_arm`, thread it through
    `resolveActiveEnrollment`, fix the `/api/auth/me` ordering bug, widen `MeOk`. Then `reviewer` for
-   the mandatory adversarial pass before commit.
-3. **Update `/about#data` consent copy** for Factor B, before any real student signs up.
+   the mandatory adversarial pass before commit — and note that committing then pushing SHIPS it.
+2. **Update `/about#data` consent copy** for Factor B, before any real student signs up.
+3. **Decide whether the pilot project should stay git-connected.** Every push now deploys, and P3
+   touches the auth path. Either disconnect it and go back to a manual `vercel --prod` gate, or
+   accept that push-is-deploy and treat the function-before-app ordering as a discipline.
 
 ## Do not redo
 

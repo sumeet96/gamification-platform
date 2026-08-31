@@ -147,13 +147,30 @@ Pushes to `feat/vault-ingestion` deploy the vault app automatically. Pushes to `
 throwaway PREVIEW builds in that project — harmless, just Hobby build minutes; filter with an Ignored
 Build Step if noisy.
 
-**The pilot project is deliberately NOT git-connected, and should stay that way until the pilot ends.**
-Auto-deploy structurally breaks `AGENTS.md`'s "deploy the Neon function BEFORE the app, never after":
-a commit touching both `neon-functions/content-processor.ts` and the app would ship the app the
-instant you push, while the function still needs a manual `neon deploy`. That is the forbidden order,
-and it is silent on both sides — the instructor still sees `gamesStatus = 'ready'`. The manual
-`npx vercel --prod` is what currently enforces the ordering. The same rule applies on the vault line
-once its function and app are both live: function first, Vercel second.
+**CORRECTED 31 Aug 2026: the pilot project IS git-connected, and a push to `main` deploys
+production.** The paragraph below claimed the opposite and was believed twice in one session before
+anyone checked. Verified directly: pushing `86e081f` created production deployment `dpl_5TmAhV34…`
+with no `vercel --prod` run, and the project carries a
+`gamification-platform-git-main-…vercel.app` alias, which Vercel only creates for a git-connected
+project. Check with `npx vercel inspect https://gamification-platform-six.vercel.app --scope
+sumeet96s-projects` rather than trusting this file.
+
+**What that means for the deploy-ordering rule.** `AGENTS.md`'s "deploy the Neon function BEFORE the
+app, never after" is now enforced by *nothing*. The original reasoning still stands and is why the
+rule matters: a commit touching both `neon-functions/content-processor.ts` and the app ships the app
+the instant you push, while the function still needs a manual `neon deploy` — the forbidden order,
+silent on both sides, with the instructor still seeing `gamesStatus = 'ready'`.
+
+So the ordering is now a **discipline, not a mechanism**: when a change touches the compute function,
+run `npx neonctl deploy` BEFORE `git push`, not after. There is no manual gate left to catch it.
+Either that, or disconnect the pilot project from git — which is what the superseded paragraph below
+assumed had already been done.
+
+~~The pilot project is deliberately NOT git-connected, and should stay that way until the pilot ends.
+Auto-deploy structurally breaks `AGENTS.md`'s "deploy the Neon function BEFORE the app, never after"
+... The manual `npx vercel --prod` is what currently enforces the ordering.~~ **Superseded — see
+above.** The same rule applies on the vault line once its function and app are both live: function
+first, push second.
 
 ### 6. **[you]** The compute function — branch-scoped, not a second deployment
 
