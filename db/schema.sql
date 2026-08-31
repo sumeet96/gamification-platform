@@ -1160,12 +1160,33 @@ end $$;
 
 alter table events validate constraint events_course_attribution;
 
--- Enrollments: maps students to courses and assigns experimental lever.
+-- Enrollments: maps students to courses and carries BOTH experimental factors.
+--
+-- The design is a 2x2 factorial as of 31 Aug 2026 (DECISIONS.md, "The experimental
+-- design is a 2x2 factorial"). The two columns below are drawn independently at
+-- signup and again at course-join, and are fixed for that student's whole term.
 create table if not exists course_enrollments (
   student_id       text not null references students(id),
   course_id        bigint not null references courses(id),
-  -- Widened to include 'time-tight' / 'time-generous' by db/024; see that file for why.
-  experimental_arm text not null check (experimental_arm in ('time', 'adaptive', 'none', 'time-tight', 'time-generous')),
+  -- FACTOR A -- the timer. Widened to include 'time-tight' / 'time-generous' by
+  -- db/024, then 'time-off' by db/039 when the design moved from a dose contrast
+  -- to presence/absence. 'time', 'adaptive' and 'none' are legacy values retained
+  -- because narrowing would invalidate existing rows.
+  --
+  -- 'time-off' is NOT the same as 'none'. normalizeArm maps 'none' to NULL, which
+  -- means "never assigned" and is excluded from analysis; 'time-off' is a student
+  -- DRAWN into the untimed condition and is half of what the Factor A main effect
+  -- is computed from. See db/039's header.
+  experimental_arm text not null check (experimental_arm in ('time', 'adaptive', 'none', 'time-tight', 'time-generous', 'time-off')),
+
+  -- FACTOR B -- social comparison (db/040). Nullable WITHOUT a default, on purpose:
+  -- 'comparison-hidden' is a drawn control condition, NULL is a row that predates
+  -- the factor and was never randomised. A default would silently enrol every
+  -- pre-pilot row and every T-808 test pupil into the control group with no draw
+  -- behind them. NULL passes a CHECK in Postgres, which is what lets the two
+  -- coexist.
+  comparison_arm   text check (comparison_arm in ('comparison-shown', 'comparison-hidden')),
+
   enrolled_at      timestamptz default now(),
 
   primary key (student_id, course_id)

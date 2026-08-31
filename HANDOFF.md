@@ -724,6 +724,10 @@ avoid.
   Identical across conditions makes it a constant the study can ignore; varying by condition makes it
   an uncontrolled confound. Leaderboard ethics and its interaction with the persistence dependent
   variable remain unresolved despite the decision to build it.
+  **[Scoped 31 Aug 2026 to UNRANDOMISED overlays** — see `DECISIONS.md` § "The experimental design is
+  a 2×2 factorial". The rule holds for an overlay that merely varies with an arm; it does not apply
+  to one that is itself independently randomised, which is a second factor rather than a confound.
+  Left as written above because this file is a record of what was decided when.]
 
 **Provider reality: Gemini prepayment credits are depleted.** Every Gemini call 429s. Generation
 currently runs on **OpenAI** through the existing provider-agnostic adapter
@@ -2947,7 +2951,8 @@ not by which repo the code sits in — while costing hand-ported pilot fixes and
    project calls Gemini directly rather than through Neon's AI Gateway.
 4. **"`main` has two real test failures."** Both were CRLF-brittle source-scanning assertions. The
    first strips `//` comments with `/\/\/.*$/` before checking that `body.item_id` never appears —
-   `.` does not match ``, so on a CRLF file nothing was stripped, and the file's own header comment
+   `.` does not match `
+`, so on a CRLF file nothing was stripped, and the file's own header comment
    at `word/answer/route.ts:52-53` says "body.item_id is never read" in prose. **The test was failing
    on its own documentation.** The guarded property was verified intact before either test was
    touched — `route.ts:157` is the only `itemId` assignment and reads `tokenPayload.itemIds[0]`.

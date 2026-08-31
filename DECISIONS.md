@@ -348,6 +348,9 @@ Item 10/5/2 → 20/10/4 s; board 90/45/15 → 180/90/30; grid 360/180/30 → 720
 **Why not a no-timer control:** differential attrition. If the control arm is less engaging its
 students play less and drop out, so the arms end up differing in *who remained* — self-fulfilling and
 unfixable at analysis time. Both arms being timed keeps that risk symmetric.
+**SUPERSEDED 31 Aug 2026** by "The experimental design is a 2×2 factorial" below. The reasoning above
+was sound while the timer was the ONLY lever; it is not once a second, orthogonal lever exists. Read
+that entry before acting on this paragraph.
 
 **Arm assignment is server-side, once, at signup, and lives on `course_enrollments`.** Drawn with
 `crypto.randomInt` (`lib/game/experimental-arm.server.ts`), written in the same CTE as the student
@@ -480,3 +483,74 @@ now:
 working solution to the same problem. Crossword had already solved this one; that scout was run after
 three failures instead of before the first. `AGENTS.md`'s "do not re-derive facts the repo already
 records" applies to security patterns, not just to documented facts.
+
+## The experimental design is a 2×2 factorial (31 Aug 2026)
+
+**Two switches, independently randomised per enrollment, fixed for that student all term.** Factor A
+is the timer: on or off. Factor B is social comparison: a ranked standing shown, or not. Every
+student gets the games and the points. Four cells of roughly 27.
+
+To estimate the timer effect, compare all 55 timer students against all 55 untimed ones — the
+leaderboard is spread evenly across both, so it cancels. Same for the leaderboard, comparing columns.
+Every student contributes to both comparisons, which is what makes a cohort of 110 yield two
+questions instead of one.
+
+**Why the single time-dose contrast was abandoned.** At ~55/arm the minimum detectable effect on a
+test score is d ≈ 0.53 (Cohen conventions). Sailer & Homner (2020) report gamification at 0.49
+cognitive / 0.36 motivational / 0.25 behavioural — all below that line, and all for
+gamification-versus-nothing, a blunter contrast than a dose difference. A single dose contrast would
+have produced a null nobody could interpret. Adding the pre-test as an ANCOVA covariate brings the
+MDE to ≈ 0.38 at r = 0.7, and the factorial then spends that power on two questions rather than one.
+Full working and citations: `docs/literature/2026-08-31_*.md` (five notes).
+
+**SUPERSEDES the no-timer ruling above.** Factor A is now presence/absence, not dose. The
+differential-attrition objection was correct when the timer was the only lever — the untimed arm
+would have been the boring arm. It no longer is: untimed students still earn points and half of them
+also carry the leaderboard, so the plainest cell is one of four rather than half the study. The risk
+is not dismissed, it is *reclassified*: persistence is itself a primary outcome, so differential
+drop-off is a finding to report rather than only a threat to control. The consequence is that the
+**test-score comparison carries an explicit attrition caveat and the persistence comparison does
+not**, and attrition must be checked by cell before any outcome analysis is trusted.
+
+**SUPERSEDES "any motivational overlay must be identical across every experimental arm"**
+(`HANDOFF.md`, 4 Aug). That rule is correct for an *unrandomised* overlay: a leaderboard that
+happened to vary with the time arm would be perfectly correlated with it and inseparable. It does not
+apply to an overlay that is *itself independently randomised* — orthogonality is exactly what a
+factorial buys, and the interaction is modelled rather than left to contaminate. The old rule is
+hereby scoped to unrandomised overlays.
+
+**Section is never the treatment.** There are two sections of ~55. Assigning a condition to a section
+would make section and treatment inseparable: every timer student would also be a Section A student,
+and no analysis could separate the treatment from the room, the hour, or who chose that slot. This is
+a two-cluster cluster-randomised design, which the literature treats as not estimable rather than
+merely underpowered — zero degrees of freedom for the cluster term regardless of students per section
+(Jamshidi-Naeini et al., 2023). Randomisation is per student, balanced within section, with section
+kept in the analysis model.
+
+**The comparison set is stratified by time arm.** A student is ranked only against classmates on the
+same timer setting. Accuracy is mechanically depressed by a clock, so ranking everyone together would
+make the *stimulus a student receives* a function of their time arm — the factors would be
+independent at assignment and correlated at delivery, which destroys the interaction. This is
+invisible in the code once chosen, which is why it is recorded here.
+
+**The interaction is exploratory, and is pre-registered as such.** Main effects use the full cohort;
+the interaction rests on ~27 per cell and is not adequately powered. It may be reported, never
+claimed.
+
+**Delivery is in two phases, and the second has a drop-dead date.** The randomisation ships before
+the first real student signup, because assignment is one-shot and irreversible. The exposure — the
+standings themselves — ships in weeks 3–5, gated on the Business Gamification corpus arriving and on
+Prof. Singh's sign-off (leaderboard design is his SDT territory, `docs/PROJECT_MAP.md` §L1). If
+exposure is not live by the end of teaching week 6 or the course midpoint, whichever is earlier,
+Factor B is formally abandoned and analysed as an unassigned covariate. A factor half-delivered
+across a term is worse than one not delivered at all.
+
+**Standings refresh at fixed times, not live.** Three boundaries a day (09:00 / 14:00 / 20:00 IST).
+This removes the realtime layer recorded as L1's dominant cost, and the fixed times are themselves an
+engagement mechanism. Implemented by bucketing the clock to the last boundary rather than by a
+scheduled job, so standings are stable between boundaries and "what was this student shown, and when"
+has an exact answer.
+
+**Not yet approved by Prof. Singh.** As with the 15 Aug contrast, this was settled with the user. The
+randomisation may ship without his sign-off — an unused randomised column harms nothing and is
+analysable as a null covariate — but the exposure may not.
