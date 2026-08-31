@@ -57,23 +57,40 @@ test('the me route no longer runs its own course_enrollments join', () => {
   )
 })
 
-test('the me route delegates the arm lookup to getCurrentStudentArm()', () => {
+test('the me route delegates the arm lookup to getCurrentStudentArmResult()', () => {
+  // Widened P3 fix (1 Sep 2026): the route used to read the arm via
+  // getCurrentStudentArm(), which collapses a genuine DB lookup error into
+  // the SAME null it returns for "never assigned" -- so a transient Neon
+  // error produced 200 { arm: null }, indistinguishable from a genuinely
+  // unassigned student, and downstream a time-tight student could play
+  // untimed while their events stayed labelled time-tight. The route now
+  // uses getCurrentStudentArmResult(), which keeps the error apart (see its
+  // header in lib/auth/current-student.ts) so this route can return 500
+  // instead of a silently-wrong 200.
   assert.match(
     routeSrc,
-    /import \{ getCurrentStudent, getCurrentStudentArm \} from '@\/lib\/auth\/current-student'/,
-    `${ROUTE} must import getCurrentStudentArm alongside getCurrentStudent`
+    /import \{ getCurrentStudent, getCurrentStudentArmResult \} from '@\/lib\/auth\/current-student'/,
+    `${ROUTE} must import getCurrentStudentArmResult alongside getCurrentStudent`
   )
   // The CALL is pinned, not its syntactic form. It is currently awaited inside
   // a Promise.all alongside the name lookup (see the next test for why), and
-  // pinning `const arm = await ...` would fail on that refactor while the
-  // behaviour under test was still correct. The import line reads
-  // `getCurrentStudentArm }`, not `getCurrentStudentArm()`, so this matches
-  // the call site only.
+  // pinning `const armResult = await ...` would fail on that refactor while
+  // the behaviour under test was still correct. The import line reads
+  // `getCurrentStudentArmResult }`, not `getCurrentStudentArmResult()`, so
+  // this matches the call site only.
   assert.match(
     routeSrc,
-    /getCurrentStudentArm\(\)/,
-    `${ROUTE} must read the arm via getCurrentStudentArm(), the same resolver every other arm-consuming ` +
-      `route uses, instead of a second hand-rolled ordering`
+    /getCurrentStudentArmResult\(\)/,
+    `${ROUTE} must read the arm via getCurrentStudentArmResult(), the error-aware resolver, instead of the ` +
+      `plain getCurrentStudentArm() that collapses a lookup error into arm: null`
+  )
+})
+
+test('the me route treats an arm lookup error as a failure, not arm: null', () => {
+  assert.match(
+    routeSrc,
+    /if \(!armResult\.ok\)/,
+    `${ROUTE} must branch on armResult.ok and refuse to fall through to arm: null on a lookup error`
   )
 })
 
@@ -97,7 +114,7 @@ test('the me route resolves the arm INSIDE the lookup guard, not after it', () =
   const guardBody = routeSrc.slice(guardOpen, guardClose)
   assert.match(
     guardBody,
-    /getCurrentStudentArm\(\)/,
+    /getCurrentStudentArmResult\(\)/,
     `${ROUTE} must resolve the arm inside the try/catch, so a lookup failure returns the JSON 500 this ` +
       `route promises instead of escaping as an uncaught error`
   )

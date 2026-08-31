@@ -132,6 +132,42 @@ export const getCurrentStudentArm = cache(async (): Promise<ExperimentalArm | nu
   return result.ok ? result.arm : null
 })
 
+/** Same resolution as getCurrentStudentArm above, but keeps a DB/lookup
+ *  ERROR apart from the two legitimately-null cases (no session, no
+ *  enrollment) instead of collapsing all three into `null`.
+ *
+ *  Bug this closes (P3, 1 Sep 2026): getCurrentStudentArm's collapsed null
+ *  made a transient Neon error indistinguishable from "never assigned" to
+ *  every caller. app/api/auth/me/route.ts turned that into a 200 { arm: null
+ *  }, lib/game/use-experimental-arm.ts mapped it to the inert lever and
+ *  marked the fetch resolved, and the Start button enabled -- so a
+ *  time-tight student could play an UNTIMED round while course_enrollments
+ *  still says time-tight and the events row is labelled accordingly. That
+ *  is the exact collapse AGENTS.md already forbids for 'time-off' -> 'none'
+ *  and 'comparison-hidden' -> NULL, applied to the DB-lookup-failed case:
+ *  "we could not find out" must never collapse into "not assigned."
+ *
+ *  'no-session' and 'no-enrollment' are NOT failures here -- an unenrolled
+ *  student genuinely has no arm, so both normalise to { ok: true, arm: null
+ *  }, identical to what getCurrentStudentArm already returns for them. Only
+ *  'error' is distinguished, as { ok: false, reason: 'error' }, so a caller
+ *  can fail closed on it instead of guessing.
+ *
+ *  Does NOT replace getCurrentStudentArm: several callers (app/api/answer/
+ *  route.ts among them) depend on its existing `ExperimentalArm | null`
+ *  contract, and widening it everywhere is out of scope for this fix. This
+ *  is a narrow, additive accessor for callers that need to act differently
+ *  on a genuine lookup failure -- currently app/api/auth/me/route.ts. */
+export const getCurrentStudentArmResult = cache(async (): Promise<
+  { ok: true; arm: ExperimentalArm | null } | { ok: false; reason: 'error' }
+> => {
+  const result = await resolveActiveEnrollment()
+  if (result.ok) return { ok: true, arm: result.arm }
+  if (result.reason === 'error') return { ok: false, reason: 'error' }
+  // 'no-session' | 'no-enrollment' -- both legitimately "no arm", not a failure.
+  return { ok: true, arm: null }
+})
+
 /** The signed-in student's randomised comparison arm (Factor B, social
  *  comparison) for the course they are currently playing -- read straight
  *  from course_enrollments.comparison_arm, off the SAME row getCurrentStudentArm

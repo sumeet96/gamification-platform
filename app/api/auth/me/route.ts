@@ -1,13 +1,13 @@
 import { NextResponse } from 'next/server'
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, getCurrentStudentArm } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArmResult } from '@/lib/auth/current-student'
 import type { ExperimentalArm } from '@/lib/game/experimental-arm'
 
 // GET /api/auth/me — the logged-in student's id, name, and experimental arm.
-// Never the password hash. `arm` is read via getCurrentStudentArm() (never
-// trusted from the client) so a client page like app/game-setup/page.tsx can
-// learn which lever it is assigned without ever being trusted to claim one
-// itself.
+// Never the password hash. `arm` is read via getCurrentStudentArmResult()
+// (never trusted from the client) so a client page like app/game-setup/page.tsx
+// can learn which lever it is assigned without ever being trusted to claim
+// one itself.
 export async function GET() {
   const current = await getCurrentStudent()
   if (!current) return NextResponse.json({ ok: false, error: 'not signed in' }, { status: 401 })
@@ -24,35 +24,46 @@ export async function GET() {
   // its own enrollment join any more -- this route used to LEFT JOIN
   // course_enrollments with no ordering at all, which silently returned an
   // ARBITRARY enrollment's arm for a student in more than one course
-  // (multi-course support shipped this month). getCurrentStudentArm()
-  // (lib/auth/current-student.ts) is the one place that ordering lives --
-  // active/requested course first, then oldest -- via resolveActiveEnrollment,
-  // and it is cache()-wrapped so calling it here costs nothing extra even
-  // though app/dashboard/page.tsx may call it again in the same render. It is
-  // already called from other route handlers (e.g. app/api/answer/route.ts),
-  // so this works the same way here.
+  // (multi-course support shipped this month). getCurrentStudentArmResult()
+  // (lib/auth/current-student.ts) delegates to resolveActiveEnrollment, the
+  // one place that ordering lives -- active/requested course first, then
+  // oldest -- and is cache()-wrapped so calling it here costs nothing extra
+  // even though app/dashboard/page.tsx may call getCurrentStudentArm() again
+  // in the same render (both share resolveActiveEnrollment's cache entry).
   //
   // IN PARALLEL, AND BOTH INSIDE THE TRY. The name lookup and the enrollment
   // lookup do not depend on each other, and this is a hot endpoint -- every
   // game page mount fetches it (lib/game/use-experimental-arm.ts), so under
   // classroom load an unnecessary sequential await is one extra Neon
-  // round-trip per mount. Promise.all also keeps getCurrentStudentArm() inside
-  // the guard: the previous single-join version was written that way
+  // round-trip per mount. Promise.all also keeps getCurrentStudentArmResult()
+  // inside the guard: the previous single-join version was written that way
   // deliberately so that no lookup failure here could escape as an uncaught
   // error instead of the JSON 500 the comment above promises. Splitting the
   // queries must not quietly give that up.
   let rows: Array<{ name: string | null }>
   let arm: ExperimentalArm | null
   try {
-    const [nameRows, resolvedArm] = await Promise.all([
+    const [nameRows, armResult] = await Promise.all([
       sql`select name from students where id = ${current.id} limit 1`,
-      // Already applies normalizeArm, and already returns null for "no
-      // enrollment row at all" -- the same observable shape the old left join
-      // + normalizeArm(null) produced for an unenrolled student.
-      getCurrentStudentArm(),
+      // getCurrentStudentArmResult, NOT getCurrentStudentArm (P3, 1 Sep
+      // 2026): the plain accessor collapses a genuine DB lookup error into
+      // the SAME null it returns for "never assigned", which made this route
+      // hand back 200 { arm: null } on a transient Neon error --
+      // indistinguishable from a genuinely unassigned student to every
+      // caller downstream (lib/game/use-experimental-arm.ts among them),
+      // enabling Start under a guessed condition. See
+      // getCurrentStudentArmResult's header in lib/auth/current-student.ts.
+      getCurrentStudentArmResult(),
     ])
+    if (!armResult.ok) {
+      // A genuine lookup failure, not "no enrollment" -- must surface as the
+      // same 500 this route already returns for any other lookup failure,
+      // never as arm: null.
+      console.error('auth/me: arm lookup failed')
+      return NextResponse.json({ ok: false, error: 'lookup failed' }, { status: 500 })
+    }
     rows = nameRows as Array<{ name: string | null }>
-    arm = resolvedArm
+    arm = armResult.arm
   } catch (err) {
     console.error('auth/me: lookup failed', err)
     return NextResponse.json({ ok: false, error: 'lookup failed' }, { status: 500 })

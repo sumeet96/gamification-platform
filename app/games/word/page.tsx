@@ -66,7 +66,7 @@ export default function WordGame() {
   // `armResolved` gates Start below so a student can never begin a round on
   // the unassigned/inert fallback just because the arm fetch hadn't
   // returned yet.
-  const { lever: armLever, timeDose: armTimeDose, resolved: armResolved } = useExperimentalArm()
+  const { lever: armLever, timeDose: armTimeDose, resolved: armResolved, failed: armFailed } = useExperimentalArm()
   const [modeChoice, setModeChoice] = useState<Mode>('normal')
   const [leverState, setLeverState] = useState<LeverState>({ difficulty: FIXED_DIFFICULTY, streak: 0 })
   const [question, setQuestion] = useState<WordQuestion | null>(null)
@@ -583,6 +583,21 @@ export default function WordGame() {
             </div>
           </div>
 
+          {/* P3 fix (1 Sep 2026): a hard arm-resolution failure used to render
+              "Loading…" forever, which is a lie -- the fetch already gave up.
+              Same red-box + Retry affordance as app/games/match/page.tsx. */}
+          {armFailed && (
+            <div className="mb-4 rounded-xl bg-red-600/20 border border-red-500/40 p-4 text-center">
+              <p className="text-red-200 text-sm font-semibold mb-3">Could not confirm your challenge settings. Try again.</p>
+              <button
+                onClick={() => window.location.reload()}
+                className="rounded-lg bg-red-600/40 border border-red-500/50 px-4 py-2 text-white text-sm font-black hover:bg-red-600/60 transition-colors"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           <button
             onClick={startRound}
             disabled={!armResolved}
@@ -590,7 +605,7 @@ export default function WordGame() {
           >
             <div className="absolute inset-0 bg-gradient-to-r from-teal-400 to-cyan-500 opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
             <div className="relative bg-gradient-to-r from-teal-500 to-cyan-600 rounded-xl px-8 py-4">
-              <p className="font-black text-white text-center text-lg">{armResolved ? 'Start Round' : 'Loading…'}</p>
+              <p className="font-black text-white text-center text-lg">{armFailed ? 'Unavailable' : armResolved ? 'Start Round' : 'Loading…'}</p>
             </div>
           </button>
         </div>

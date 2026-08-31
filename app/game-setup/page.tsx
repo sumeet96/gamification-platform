@@ -20,7 +20,7 @@ function SetupInner() {
   // request-body claim). `resolved` gates Start below: an unassigned or
   // not-yet-resolved student sees the inert 'none' lever, never a live one
   // seated by racing the fetch.
-  const { lever, timeDose, resolved } = useExperimentalArm()
+  const { lever, timeDose, resolved, failed } = useExperimentalArm()
   const isRapid = mode === 'rapid'
   const questionsCount = roundLength(mode)
 
@@ -93,6 +93,22 @@ function SetupInner() {
           </div>
         </div>
 
+        {/* P3 fix (1 Sep 2026): a hard arm-resolution failure used to render
+            "Loading…" forever, which is a lie -- the fetch already gave up.
+            Same red-box + Retry affordance as app/games/connections/page.tsx's
+            completeError block. */}
+        {failed && (
+          <div className="mb-4 rounded-xl bg-red-600/20 border border-red-500/40 p-4 text-center">
+            <p className="text-red-200 text-sm font-semibold mb-3">Could not confirm your challenge settings. Try again.</p>
+            <button
+              onClick={() => window.location.reload()}
+              className="rounded-lg bg-red-600/40 border border-red-500/50 px-4 py-2 text-white text-sm font-black hover:bg-red-600/60 transition-colors"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         <button
           onClick={start}
           disabled={!resolved}
@@ -100,7 +116,7 @@ function SetupInner() {
         >
           <div className="absolute inset-0 bg-gradient-to-r from-emerald-400 to-emerald-500 opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
           <div className="relative bg-gradient-to-r from-emerald-500 to-emerald-600 rounded-xl px-8 py-4">
-            <p className="font-black text-white text-center text-lg">{resolved ? 'Start Round' : 'Loading…'}</p>
+            <p className="font-black text-white text-center text-lg">{failed ? 'Unavailable' : resolved ? 'Start Round' : 'Loading…'}</p>
           </div>
         </button>
       </div>
