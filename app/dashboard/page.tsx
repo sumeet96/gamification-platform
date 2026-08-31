@@ -289,12 +289,31 @@ export default async function DashboardPage() {
         </section>
 
         {/* Games — the spine. Driven entirely by GAME_REGISTRY, never a hardcoded
-            list, so the four not-yet-built games show up locked and a fifth game
-            added to the registry later needs no change here. */}
+            list, so a game added to the registry later needs no change here.
+
+            DISABLED ENTRIES ARE FILTERED OUT (1 Sep 2026). They used to render as
+            greyed, non-clickable tiles: fill-blanks (WP A2) and wordle (WP A4),
+            neither ever built. A student cannot act on a tile that will never open
+            during the pilot, so it was noise on the one screen that has to stay
+            legible. This does not contradict the professor's first instruction
+            quoted on DashboardPage above -- "a dashboard kind of a thing where quiz
+            is one part of it" asks for a multi-game spine, which the six enabled
+            tiles are; it never asked for unbuilt games to be displayed.
+
+            The REGISTRY ENTRIES STAY. GuessCountPoints exists solely for wordle's
+            scoring shape, and LeverSupport's doc comment cites wordle's 'none' entry
+            as the precedent crossword's 'time' case generalises from -- deleting
+            them would orphan a type and dangle an explanation. `enabled` is the
+            display gate; the registry stays the record of what was considered.
+
+            Filtering on entry.enabled ALONE, deliberately -- NOT on `playable`
+            below. An enabled game with no HREF_BY_ID route is a MISCONFIGURATION,
+            and it must stay visible as a dead tile rather than silently vanishing
+            from the dashboard, which is exactly how it would go unnoticed. */}
         <section>
           <h2 className="text-white font-black text-xl mb-4">Games</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {GAME_REGISTRY.map((entry) => {
+            {GAME_REGISTRY.filter((entry) => entry.enabled).map((entry) => {
               const href = HREF_BY_ID[entry.id]
               // A tile is only actually playable if the registry says so AND a route
               // exists for it here. Checking entry.enabled alone would let someone

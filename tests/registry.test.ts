@@ -5,6 +5,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { GAME_REGISTRY, getGame } from '../lib/games/registry.ts'
 
 test('every entry has a non-empty id, displayName, and legal primitive', () => {
@@ -124,4 +125,57 @@ test('getGame throws loudly on an unknown id rather than returning undefined', (
 test('getGame returns the matching entry for a known id', () => {
   const quiz = getGame('quiz-normal')
   assert.equal(quiz.id, 'quiz-normal')
+})
+
+// The registry-to-dashboard display contract (1 Sep 2026).
+//
+// app/dashboard/page.tsx used to render EVERY registry entry as a tile, greying
+// out the ones with enabled: false. It now filters them out, so a student sees
+// only games they can actually open. These two tests pin the two halves of that:
+// which entries are enabled (a real execution test over the registry), and that
+// the dashboard still gates on `enabled` (a source-text test, because the page
+// imports next/* and cannot be loaded under plain node --test).
+
+test('exactly the six built games are enabled; fill-blanks and wordle are not', () => {
+  const enabled = GAME_REGISTRY.filter((g) => g.enabled).map((g) => g.id).sort()
+  const disabled = GAME_REGISTRY.filter((g) => !g.enabled).map((g) => g.id).sort()
+
+  // Not a style assertion -- `enabled` is now the DISPLAY gate, so flipping one
+  // of these silently adds or removes a tile from every student's dashboard.
+  assert.deepEqual(enabled, [
+    'choose-word',
+    'connections',
+    'crossword',
+    'match',
+    'quiz-normal',
+    'quiz-rapid',
+  ])
+
+  // These two are deliberately kept in the registry despite never being built:
+  // GuessCountPoints exists solely for wordle's scoring shape, and LeverSupport's
+  // doc comment cites wordle's 'none' entry as the precedent crossword's 'time'
+  // case generalises from. Deleting them would orphan a type and dangle an
+  // explanation -- see the comment above the tile grid in app/dashboard/page.tsx.
+  assert.deepEqual(disabled, ['fill-blanks', 'wordle'])
+})
+
+test('the dashboard filters the tile grid on enabled, and on enabled ALONE', () => {
+  const src = readFileSync('app/dashboard/page.tsx', 'utf8')
+
+  assert.match(
+    src,
+    /GAME_REGISTRY\.filter\(\(entry\) => entry\.enabled\)\.map\(/,
+    'app/dashboard/page.tsx must filter disabled games out of the tile grid'
+  )
+
+  // Filtering on `playable` (enabled && a route exists) instead would hide a
+  // MISCONFIGURED game -- one flipped to enabled: true without a HREF_BY_ID
+  // entry -- which is exactly the state that needs to stay visible as a dead
+  // tile. The distinction is the point, so pin it.
+  assert.doesNotMatch(
+    src,
+    /\.filter\([^)]*playable/,
+    'the tile grid must not be filtered on `playable` -- an enabled game with no route is a ' +
+      'misconfiguration and must stay visible rather than silently vanishing'
+  )
 })
