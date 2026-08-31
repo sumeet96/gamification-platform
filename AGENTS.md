@@ -46,7 +46,8 @@ hole is closed — a second account on the same roll is refused. See `HANDOFF.md
   entry without adding a superseding one.
 - `docs/PROJECT_MAP.md` — decomposition, work packages, and what is decided vs assumed. §2 is the
   status ledger; §2.7 ("assumed but never confirmed") is the dangerous category.
-- `HANDOFF.md` — chronological history, §1–§20. The record of what happened and when.
+- `HANDOFF.md` — chronological history, §1–§47 and growing. The record of what happened and when.
+  Newest section last; `grep -nE "^## [0-9]+." HANDOFF.md` lists them all.
 
 Topic detail, read when the work touches it: generation and validator methodology in
 `docs/architecture/generator-spec.md`; game selection and content findings in
@@ -148,7 +149,7 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
   was pruned dead by Postgres while 608 tests passed over it, and two round-token builds were clean
   and fully exploitable (all seven: `HANDOFF.md` §43). **API-level verification is structurally blind
   to UI failure — open a browser**; `spike-data/browser-walkthrough.mjs` and
-  `student-crossword-walkthrough.mjs` drive both flows (gitignored).
+  `spike-data/student-crossword-walkthrough.mjs` drive both flows (gitignored, present locally).
 - **An over-rejecting validator is not automatically the safe direction.** A guard that is too
   strict destroys yield as surely as a loose one lets bad data through. Check yield, not just
   precision. Five instances so far — the fifth dropped event rows rather than keeping them
@@ -159,7 +160,8 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 ## Conventions
 
 - `npm test` runs `node --test tests/*.test.ts`. **No external test framework** — do not add vitest
-  or jest. 678 tests as of 25 Aug 2026. `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
+  or jest. Current pass count lives in `docs/CURRENT_STATE.md`, not here, so it cannot go stale.
+  `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
 - Prefer small, verifiable increments. Match the existing style; do not reformat unrelated files.
 - Both adaptivity levers must never be active at once, enforced structurally: games consume
   `resolveLever()` from `lib/game/engine.ts` and never branch on `config.lever` themselves.

@@ -13,3 +13,6 @@
 #
 # Every tracked .md blob was LF when this landed, so it renormalises nothing.
 *.md text eol=lf
+
+# This file is not *.md, so pin it too.
+.gitattributes text eol=lf
