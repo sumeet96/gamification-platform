@@ -1,0 +1,15 @@
+# Markdown is pinned to LF.
+#
+# core.autocrlf=true (this repo's setting) converts LF -> CRLF on checkout.
+# Claude Code parses YAML frontmatter out of .claude/agents/*.md, and a CRLF
+# frontmatter block stops an agent registering: sol-consult was silently absent
+# from the agent list until 31 Aug 2026 for exactly this reason. It was hard to
+# spot because autocrlf also normalises CRLF -> LF on staging, so git reported
+# the file unchanged and the working-tree fix could not be committed.
+#
+# On a fresh clone every one of these files checks out CRLF, not just the one
+# that drifted -- so this is the durable fix, and the reason it covers all
+# markdown rather than just the agent directory.
+#
+# Every tracked .md blob was LF when this landed, so it renormalises nothing.
+*.md text eol=lf
