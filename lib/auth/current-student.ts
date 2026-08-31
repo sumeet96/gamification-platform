@@ -76,35 +76,56 @@ const resolveActiveEnrollment = cache(
     const jar = await cookies()
     const requested = activeCourseSqlParam(parseActiveCourseCookie(jar.get(ACTIVE_COURSE_COOKIE)?.value))
 
-    try {
-      const rows = (await sql`
-        select course_id, experimental_arm, comparison_arm
-          from course_enrollments
-         where student_id = ${current.id}
-         order by (course_id::text = ${requested}) desc, enrolled_at asc
-         limit 1
-      `) as Array<{ course_id: number | string; experimental_arm: string; comparison_arm: string | null }>
+    // P4 fix (1 Sep 2026, DECISIONS.md "events.lever is a three-value
+    // vocabulary"): a transient Neon blip on this SELECT used to turn into
+    // `{ok:false, reason:'error'}` on the FIRST failure, which every writing
+    // caller downstream then had to treat as "we could not find out" -- a
+    // real, permanent category. Most such blips self-heal inside a couple
+    // hundred milliseconds, so retrying HERE, on the request path, means the
+    // vast majority of them never produce an 'error' outcome at all: 2
+    // retries (3 attempts total), short fixed backoff, bounded so this stays
+    // cheap on a path that runs on every scored answer. Only after all
+    // retries are exhausted does this fall through to the loud, non-silent
+    // 'error' return below -- the ordering (requested-course-first, then
+    // oldest-enrolled) and the return type are both unchanged.
+    const RETRY_DELAYS_MS = [50, 150]
+    let lastErr: unknown = null
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+      try {
+        const rows = (await sql`
+          select course_id, experimental_arm, comparison_arm
+            from course_enrollments
+           where student_id = ${current.id}
+           order by (course_id::text = ${requested}) desc, enrolled_at asc
+           limit 1
+        `) as Array<{ course_id: number | string; experimental_arm: string; comparison_arm: string | null }>
 
-      if (rows.length === 0) {
-        console.warn('resolveActiveEnrollment: student has no enrollment, refusing to resolve a course', {
-          student_id: current.id,
-        })
-        return { ok: false, reason: 'no-enrollment' }
-      }
+        if (rows.length === 0) {
+          console.warn('resolveActiveEnrollment: student has no enrollment, refusing to resolve a course', {
+            student_id: current.id,
+          })
+          return { ok: false, reason: 'no-enrollment' }
+        }
 
-      return {
-        ok: true,
-        courseId: String(rows[0].course_id),
-        arm: normalizeArm(rows[0].experimental_arm),
-        comparisonArm: normalizeComparisonArm(rows[0].comparison_arm),
+        return {
+          ok: true,
+          courseId: String(rows[0].course_id),
+          arm: normalizeArm(rows[0].experimental_arm),
+          comparisonArm: normalizeComparisonArm(rows[0].comparison_arm),
+        }
+      } catch (err) {
+        lastErr = err
+        if (attempt < RETRY_DELAYS_MS.length) {
+          console.warn(`resolveActiveEnrollment: enrollment lookup failed, retrying (attempt ${attempt + 1}/${RETRY_DELAYS_MS.length + 1})`, err)
+          await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]))
+        }
       }
-    } catch (err) {
-      // Loud, not silent -- a lookup failure must never be mistaken for
-      // "resolved to nothing to filter on"; it has to read as an actual failure
-      // that callers refuse on.
-      console.error('resolveActiveEnrollment: enrollment lookup failed', err)
-      return { ok: false, reason: 'error' }
     }
+    // Loud, not silent -- a lookup failure must never be mistaken for
+    // "resolved to nothing to filter on"; it has to read as an actual failure
+    // that callers refuse on. Reached only once every retry above is spent.
+    console.error('resolveActiveEnrollment: enrollment lookup failed after retries', lastErr)
+    return { ok: false, reason: 'error' }
   }
 )
 

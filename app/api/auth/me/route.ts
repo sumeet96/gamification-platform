@@ -27,9 +27,12 @@ export async function GET() {
   // (multi-course support shipped this month). getCurrentStudentArmResult()
   // (lib/auth/current-student.ts) delegates to resolveActiveEnrollment, the
   // one place that ordering lives -- active/requested course first, then
-  // oldest -- and is cache()-wrapped so calling it here costs nothing extra
-  // even though app/dashboard/page.tsx may call getCurrentStudentArm() again
-  // in the same render (both share resolveActiveEnrollment's cache entry).
+  // oldest -- and is cache()-wrapped so any other caller in the same request
+  // that also resolves this student's active enrollment shares the same
+  // cache entry rather than paying a second Neon round-trip. (Corrected 1
+  // Sep 2026: this used to claim app/dashboard/page.tsx calls
+  // getCurrentStudentArm() again in the same render -- it does not; that
+  // page only calls getStats() and getMe(), and getMe() is this route.)
   //
   // IN PARALLEL, AND BOTH INSIDE THE TRY. The name lookup and the enrollment
   // lookup do not depend on each other, and this is a hot endpoint -- every

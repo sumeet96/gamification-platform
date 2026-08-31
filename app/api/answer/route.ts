@@ -2,7 +2,7 @@ import { getSql } from '@/lib/db/client'
 import { getGame } from '@/lib/games/registry'
 import { findSeedAnswer } from '@/lib/game/questions.server'
 import { attributeStudent, insertAnswerAtomic } from '@/lib/game/answer-commit'
-import { getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
 
@@ -175,9 +175,22 @@ export async function POST(req: Request) {
   // GameConfig could set config.lever='time' and an inflated
   // config.timeDose and have both logged as truth). body.lever/body.time_limit
   // are never read.
-  const arm = await getCurrentStudentArm()
-  const serverLever = resolveArmLever(arm)
-  const serverTimeDose = resolveArmTimeDose(arm)
+  // P4 fix (1 Sep 2026, DECISIONS.md "events.lever is a three-value
+  // vocabulary"): getCurrentStudentArm's collapsed null made a transient
+  // Neon lookup ERROR indistinguishable from "never assigned" -- both wrote
+  // lever:'none' here. getCurrentStudentArmResult keeps a genuine lookup
+  // failure (already retried once inside resolveActiveEnrollment) apart from
+  // a real null arm; `resolvedArm` is null ONLY on that failure, and
+  // `serverLever` falls back to the literal 'unresolved' instead of 'none'
+  // in that case -- a real arm, "genuinely has none", and "we could not find
+  // out" stay three distinguishable values. The answer is still scored and
+  // saved either way; only the lever label (and, via serverTimeLimit below,
+  // the time_limit) written to this row changes.
+  const armResult = await getCurrentStudentArmResult()
+  const resolvedArm = armResult.ok
+    ? { lever: resolveArmLever(armResult.arm), timeDose: resolveArmTimeDose(armResult.arm) }
+    : null
+  const serverLever = resolvedArm?.lever ?? 'unresolved'
 
   // The answer key, looked up server-side only -- never trusted from the client.
   let answerIndex: number | null = null
@@ -243,14 +256,20 @@ export async function POST(req: Request) {
     // Reconstructed from this (student, session, round)'s own prior
     // question_answered rows -- see lib/game/round-lever.ts's header. `null`
     // whenever serverLever isn't 'time' (unassigned/no-session student),
-    // matching the pre-existing client logging convention.
-    const serverTimeLimit = await resolveRoundLeverTimeLimit(
-      serverLever,
-      serverTimeDose,
-      'item',
-      student ? { sql, studentId: student.id, sessionId, round, gameType: gameId, eventType: 'question_answered' } : null,
-      'answer'
-    )
+    // matching the pre-existing client logging convention -- and also `null`
+    // whenever the arm lookup itself failed (`resolvedArm === null`, P4 fix
+    // above): resolveRoundLeverTimeLimit needs a real Lever, and an
+    // unresolved arm has none to give it, so this skips straight to null
+    // rather than guess a time window for a condition we could not confirm.
+    const serverTimeLimit = resolvedArm
+      ? await resolveRoundLeverTimeLimit(
+          resolvedArm.lever,
+          resolvedArm.timeDose,
+          'item',
+          student ? { sql, studentId: student.id, sessionId, round, gameType: gameId, eventType: 'question_answered' } : null,
+          'answer'
+        )
+      : null
 
     // FIX 6 (adversarial review, 21 Aug 2026, shared defect with
     // app/api/word/answer/route.ts -- see that file's identical comment for

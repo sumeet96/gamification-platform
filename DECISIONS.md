@@ -560,3 +560,70 @@ has an exact answer.
 **Not yet approved by Prof. Singh.** As with the 15 Aug contrast, this was settled with the user. The
 randomisation may ship without his sign-off — an unused randomised column harms nothing and is
 analysable as a null covariate — but the exposure may not.
+
+## `events.lever` is a three-value vocabulary, not two (1 Sep 2026)
+
+**A genuine DB lookup error must never collapse into the same value a genuinely-unassigned student
+gets.** `7b0e12b` fixed this at the Start-button gate (`app/api/auth/me/route.ts`) only; a review found
+the same collapse still live at every route that actually writes the research dataset —
+`app/api/answer/route.ts`, `app/api/match/submit/route.ts`, `app/api/word/answer/route.ts`, and
+`app/api/crossword/submit/route.ts`'s `board_complete` write. All four called the plain
+`getCurrentStudentArm()`, whose contract folds `resolveActiveEnrollment`'s `{ok:false, reason:'error'}`
+into the same `null` a genuinely-unassigned student produces — so a `time-tight` student who hit a
+transient Neon blip on submit got `lever:'none'` written into their row while `course_enrollments`
+still said `time-tight`.
+
+`events.lever` (nullable `text`, no CHECK constraint, `db/schema.sql:88`) now carries three
+distinguishable values instead of two:
+
+- a real lever (e.g. `'time'`) — the student played under a confirmed, resolved arm.
+- `'none'` — the student genuinely has no arm (no enrollment, or the legacy `'none'` value). Cleanly
+  excludable from analysis, same as today.
+- `'unresolved'` — the lookup failed and we could not find out. Also excluded at analysis, but for a
+  different reason than `'none'`, and must not be silently counted as the control group by anything
+  that filters on `lever = 'none'`.
+
+This is the same discipline the 2×2 factorial entry above already applies to `time-off` (≠ `none`) and
+`comparison-hidden` (≠ NULL): each distinct *reason* a value looks the way it does must stay a distinct
+value, never collapsed for convenience.
+
+**The rule that produced this: never let a student PLAY under a guessed condition; never DROP a row
+already collected.** Rejecting the submission outright was considered and rejected — `AGENTS.md`'s
+over-rejecting-validator rule states this explicitly, and the fifth instance it cites was exactly this
+failure mode (dropping event rows rather than keeping them anonymously). So a lookup failure at a
+route that **writes an events row** keeps the row, with `lever:'unresolved'` and, for the three
+round-based games (quiz, match, choose-word), `time_limit: null` alongside it — the answer is still
+scored and saved; only the lever label on that one row is uncertain. `resolveActiveEnrollment`
+(`lib/auth/current-student.ts`) also gained a bounded retry (2 attempts, ~50ms/150ms backoff) on the
+underlying query, so most transient blips self-heal before any marker is ever written and `'unresolved'`
+stays rare.
+
+**One deliberate exception: crossword's `board_complete.time_limit` is NOT nulled on `'unresolved'`.**
+That column is a pre-existing snapshot taken at board-serve time (the bonus-decay window the grid was
+actually scored against), independent of the arm lookup made again at completion time. Nulling it would
+stop the time bonus decaying at all — a scoring *advantage* the student did not earn — which is a worse
+outcome than an uncertain lever label. Only the lever value is uncertain there; the time window is not.
+
+**KNOWN GAP: crossword's normal (solved-board) complete still drops the row.** Found by a
+second-opinion review, 1 Sep 2026. `resolveCurrentStudentCourseId()` and `getCurrentStudentArmResult()`
+both go through the same `cache()`-wrapped `resolveActiveEnrollment()`, so within one request they
+share a single outcome. On the normal-complete branch a lookup failure therefore hits the PRE-EXISTING
+`503` early return (`app/api/crossword/submit/route.ts:599-607`) and never reaches the `'unresolved'`
+write below it. The marker is only actually reachable there on the abandon-retry branch. The other
+three writers (`answer`, `match/submit`, `word/answer`) have no such early return -- they downgrade to
+an anonymous write and fall through -- so their `'unresolved'` path is genuinely live.
+
+So the rule above ("never DROP a row already collected") holds at four of the five write paths, and
+NOT at crossword's most common one. Nothing is corrupted or mislabeled -- the 503 is idempotent and the
+client can retry -- but a row can still be lost there if the retry also fails. This is pre-existing
+behaviour that predates the fix, left unchanged deliberately: closing it means making the crossword
+complete path adopt the anonymous-downgrade pattern, which has its own recorded hazard (anonymised rows
+never reach their own numerator), and that is a scoring change deserving its own package rather than a
+tail-end edit to this one. Recorded here so the gap is not rediscovered as a surprise.
+
+**`app/api/crossword/board/route.ts` (GET) is not part of this fix.** It never writes `events.lever` —
+its arm lookup only resolves `timeDose`, snapshotted into `time_limit` on `board_token_issued`, and its
+existing, deliberate contract (documented in `lib/auth/current-student.ts`) is to fail *open* to the
+base (tight) window rather than ever block serving a board. That fallback is already the safe direction
+(the strictest dose, never a live or generous one the student didn't earn) whether the cause is "no
+arm" or "lookup failed," so there is no `'none'`/`'unresolved'` ambiguity to resolve there.

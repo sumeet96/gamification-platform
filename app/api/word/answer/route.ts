@@ -3,7 +3,7 @@ import { getGame } from '@/lib/games/registry'
 import { matchesTerm } from '@/lib/games/match'
 import { isOfferedOption } from '@/lib/games/word'
 import { attributeStudent, insertAnswerAtomic, findCommittedAnswer } from '@/lib/game/answer-commit'
-import { getCurrentStudent, getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { readBoardToken } from '@/lib/auth/board-token'
 import { resolveWordTokenAnchor, ITEM_TOKEN_TTL_SECONDS } from '@/lib/games/word-token-anchor'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
@@ -317,18 +317,35 @@ export async function POST(req: Request) {
   // Membership is exactly the class of field this project never takes from a
   // client. See lib/game/round-lever.ts for how the round's streak is
   // reconstructed server-side.
-  const arm = await getCurrentStudentArm()
-  const lever = resolveArmLever(arm)
-  const serverTimeDose = resolveArmTimeDose(arm)
-  const timeLimit = await resolveRoundLeverTimeLimit(
-    lever,
-    serverTimeDose,
-    'item',
-    studentIdForInsert
-      ? { sql, studentId: studentIdForInsert, sessionId, round, gameType: 'choose-word', eventType: 'question_answered' }
-      : null,
-    'word/answer'
-  )
+  // P4 fix (1 Sep 2026, DECISIONS.md "events.lever is a three-value
+  // vocabulary"): getCurrentStudentArm's collapsed null made a transient
+  // Neon lookup ERROR indistinguishable from "never assigned" -- both wrote
+  // lever:'none'. getCurrentStudentArmResult keeps a genuine lookup failure
+  // (already retried once inside resolveActiveEnrollment) apart from a real
+  // null arm; `resolvedArm` is null ONLY on that failure, and `lever` falls
+  // back to the literal 'unresolved' instead of 'none' in that case. The
+  // answer is still scored and saved either way; only the lever label (and
+  // `timeLimit` below) written to this row changes.
+  const armResult = await getCurrentStudentArmResult()
+  const resolvedArm = armResult.ok
+    ? { lever: resolveArmLever(armResult.arm), timeDose: resolveArmTimeDose(armResult.arm) }
+    : null
+  const lever = resolvedArm?.lever ?? 'unresolved'
+  // `null` whenever the arm lookup itself failed (`resolvedArm === null`):
+  // resolveRoundLeverTimeLimit needs a real Lever, and an unresolved arm has
+  // none to give it, so this skips straight to null rather than guess a time
+  // window for a condition we could not confirm.
+  const timeLimit = resolvedArm
+    ? await resolveRoundLeverTimeLimit(
+        resolvedArm.lever,
+        resolvedArm.timeDose,
+        'item',
+        studentIdForInsert
+          ? { sql, studentId: studentIdForInsert, sessionId, round, gameType: 'choose-word', eventType: 'question_answered' }
+          : null,
+        'word/answer'
+      )
+    : null
 
   // `submitted_text` (db/007) carries the student's actual answer -- the
   // misconception signal ("which wrong option did they choose"). `selected_option`

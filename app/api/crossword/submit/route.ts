@@ -1,7 +1,7 @@
 import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
 import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
-import { getCurrentStudent, getCurrentStudentArm, resolveActiveCourseIdUncached, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArmResult, resolveActiveCourseIdUncached, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever } from '@/lib/game/experimental-arm'
 import {
   readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS,
@@ -980,7 +980,21 @@ export async function POST(req: Request) {
   // `server_time_taken_ms` (db/015) carries the server-authoritative elapsed
   // this board was actually scored against; `time_taken_ms` keeps carrying the
   // client's own clock, unmodified.
-  const boardCompleteLever = resolveArmLever(await getCurrentStudentArm())
+  // P4 fix (1 Sep 2026, DECISIONS.md "events.lever is a three-value
+  // vocabulary"): same collapsed-null bug as the other four writers --
+  // getCurrentStudentArm's null made a lookup ERROR indistinguishable from
+  // "never assigned", both writing 'none'. getCurrentStudentArmResult keeps
+  // them apart; on a genuine failure (already retried once inside
+  // resolveActiveEnrollment) this writes the literal 'unresolved' instead.
+  // UNLIKE the other four writers, `time_limit` on THIS row is deliberately
+  // NOT nulled when the lever is unresolved -- see the comment a few lines
+  // above ("`time_limit` still carries the resolved window even when lever
+  // is 'none'"): `timeLimitSeconds` is the GET-time snapshot the grid was
+  // actually scored against regardless of arm, and nulling it here would
+  // stop the bonus decaying at all, a scoring ADVANTAGE, not a safe default.
+  // Only the lever LABEL is uncertain on a lookup failure.
+  const boardCompleteArmResult = await getCurrentStudentArmResult()
+  const boardCompleteLever = boardCompleteArmResult.ok ? resolveArmLever(boardCompleteArmResult.arm) : 'unresolved'
   //
   // FIFTH FIX (9 Aug 2026, escalated review, HIGH finding): `question_id`
   // below is `anchor.nonce`, NOT `tokenPayload.nonce` -- this used to key

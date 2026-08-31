@@ -1,6 +1,6 @@
 import { getSql } from '@/lib/db/client'
 import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
-import { getCurrentStudent, getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
 import { readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
@@ -351,18 +351,36 @@ export async function POST(req: Request) {
   // shapes the window is the run of completed BOARDS, reconstructed from this
   // round's prior board_complete rows. Passing 'item' here would silently log
   // quiz-shaped windows (10s) against 90s boards.
-  const arm = await getCurrentStudentArm()
-  const lever = resolveArmLever(arm)
-  const serverTimeDose = resolveArmTimeDose(arm)
-  const timeLimit = await resolveRoundLeverTimeLimit(
-    lever,
-    serverTimeDose,
-    'board',
-    studentIdForInsert && sessionId
-      ? { sql, studentId: studentIdForInsert, sessionId, round, gameType: 'match', eventType: 'board_complete' }
-      : null,
-    'match/submit'
-  )
+  //
+  // P4 fix (1 Sep 2026, DECISIONS.md "events.lever is a three-value
+  // vocabulary"): getCurrentStudentArm's collapsed null made a transient
+  // Neon lookup ERROR indistinguishable from "never assigned" -- both wrote
+  // lever:'none'. getCurrentStudentArmResult keeps a genuine lookup failure
+  // (already retried once inside resolveActiveEnrollment) apart from a real
+  // null arm; `resolvedArm` is null ONLY on that failure, and `lever` falls
+  // back to the literal 'unresolved' instead of 'none' in that case. The
+  // board is still scored and saved either way; only the lever label (and
+  // `timeLimit` below) written to this row changes.
+  const armResult = await getCurrentStudentArmResult()
+  const resolvedArm = armResult.ok
+    ? { lever: resolveArmLever(armResult.arm), timeDose: resolveArmTimeDose(armResult.arm) }
+    : null
+  const lever = resolvedArm?.lever ?? 'unresolved'
+  // `null` whenever the arm lookup itself failed (`resolvedArm === null`):
+  // resolveRoundLeverTimeLimit needs a real Lever, and an unresolved arm has
+  // none to give it, so this skips straight to null rather than guess a time
+  // window for a condition we could not confirm.
+  const timeLimit = resolvedArm
+    ? await resolveRoundLeverTimeLimit(
+        resolvedArm.lever,
+        resolvedArm.timeDose,
+        'board',
+        studentIdForInsert && sessionId
+          ? { sql, studentId: studentIdForInsert, sessionId, round, gameType: 'match', eventType: 'board_complete' }
+          : null,
+        'match/submit'
+      )
+    : null
   // FIX 7: only log a difficulty_level when the board actually honoured one
   // (tokenPayload.difficultyHonored, decided server-side at issue time off
   // real calibration data) -- otherwise this would assert a difficulty the
