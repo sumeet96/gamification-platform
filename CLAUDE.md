@@ -2,15 +2,12 @@
 
 # Claude Code specifics
 
-Everything project-wide is in `AGENTS.md` above, which is shared with every other coding agent.
-This file holds only what is specific to Claude Code. **Keep both short** — they load into context
-on every session, and the documented target is under 200 lines for the pair.
+Everything project-wide is in `AGENTS.md` above. This file holds only what is specific to Claude
+Code. **Keep the pair under 200 lines** — both load into context on every session.
 
-**Code comments that cite `CLAUDE.md` for a project rule predate the 7 Aug split** — this file was
-749 lines and held everything. Those rules now live in `AGENTS.md` (binding rules), `DECISIONS.md`
-(settled rulings), or the topic docs `AGENTS.md` points to. The comments were left as written rather
-than churning 40-odd source files for a citation change; resolve one by searching the rule text, not
-by looking for it here.
+**Code comments citing `CLAUDE.md` for a project rule predate the 7 Aug split**, when this file was
+749 lines and held everything. They were left as written rather than churning 40-odd source files;
+resolve one by searching the rule text in `AGENTS.md` or `DECISIONS.md`, not by looking here.
 
 ## Orchestration
 
@@ -22,7 +19,7 @@ Full rationale: `docs/architecture/agent-orchestration.md`.
 |---|---|
 | `scout` (haiku, read-only) | "where is X / what does Y do" — **use instead of grepping and reading files in the main conversation** |
 | `builder` (sonnet) | one scoped code change, verified, reported in <300 words |
-| `reviewer` (opus, read-only) | adversarial defect hunt on a diff |
+| `reviewer` (sonnet, read-only) | adversarial defect hunt on a diff |
 | `codex-review` (bridge → `gpt-5.6-terra`) | second opinion from another model family, diffs only, never a builder |
 | `db-engineer` (sonnet) | schema, migrations, event-log design |
 | `gemini-bulk` (haiku bridge) | bulk generation from course material — **never student data** |
@@ -30,13 +27,17 @@ Full rationale: `docs/architecture/agent-orchestration.md`.
 | `scribe` (sonnet) | `HANDOFF.md` and `docs/` updates |
 | `sol-consult` (bridge → GPT-5.6 Sol) | expensive-to-reverse design questions. Premium spend — **only when the user approves** |
 
-One agent, one job. Spawn independent agents in parallel in a single turn. Never run two writing
-agents on the same files. Architectural decisions and anything needing the user stay in the main
-session.
+**The orchestrator does the reasoning; the agents do the work.** Every agent in that table runs on a
+weaker model than this session on purpose, and that works only if the brief carries the thinking. A
+builder brief names the files, the change per file, the acceptance check, and the rule that bites.
+A reviewer brief names the diff, what it was meant to do, and the one risk to hunt first. An agent
+told to "figure out the right approach" is an agent set up to fail — if the design is not settled
+enough to write down, it is not ready to delegate.
 
-**Standing authorisation from the user:** do not ask "should I delegate this or build it here" —
-dispatch, parallelise independent work, and carry a package through build → review → commit → push
-without waiting for permission at each step.
+One agent, one job. Spawn independent agents in parallel in a single turn; never run two writing
+agents on the same files. Architectural decisions and anything needing the user stay here.
+**Standing authorisation:** do not ask whether to delegate — dispatch, parallelise, and carry a
+package through build → review → commit → push without pausing for permission at each step.
 
 **Known limitation:** codex-cli 0.145.0 rejects a steering prompt in every form tested, so a codex
 review is always unsteered and picks its own focus. Treat topics it does not mention as unreviewed,

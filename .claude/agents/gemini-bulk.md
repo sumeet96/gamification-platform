@@ -20,10 +20,16 @@ If the task implies student data, refuse and report why.
 Pipe the source on stdin and keep the instruction short:
 
 ```
-cat "docs/source/session-3.txt" | gemini "You are drafting MCQs for a Digital Transformation
-course. Output ONLY a JSON array; each item {question, options:[4], correctIndex, difficulty:
+cat "docs/source/session-3.txt" | gemini "You are drafting MCQs for a <SUBJECT> course.
+Output ONLY a JSON array; each item {question, options:[4], correctIndex, difficulty:
 'easy'|'medium'|'hard', topic, sourceQuote}. No prose, no markdown fences." > "<scratch>/out.json"
 ```
+
+`<SUBJECT>` is a placeholder. The subject comes from your brief — never guess it, and never carry
+over a subject you saw in an example or an older file. The pilot subject has changed once already
+and generating a deck against the wrong one wastes the whole run. If the brief does not name a
+subject and you cannot read it off the source file itself, **stop and ask for it** rather than
+picking one.
 
 Notes:
 - One-shot positional prompt only. Do not use `-i`/`--prompt-interactive` — it hangs.
@@ -44,7 +50,7 @@ Spot-check 3 items against the source: does `sourceQuote` actually appear in the
 ## Report format (under 250 words)
 
 ## Output
-`path/to/file.json` — N items, chunks used: M
+`path/to/file.json` — N items, chunks used: M, subject used: <the one from your brief>
 
 ## Spot check
 <3 items checked, what you found>

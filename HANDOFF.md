@@ -3061,3 +3061,31 @@ count wrong with every test still green.
 
 The pilot's blocker is unchanged and is not technical: **zero Business Gamification content items
 exist in the database.**
+
+## 47. Status moved out of AGENTS.md (31 Aug 2026)
+
+`AGENTS.md` had grown to 202 lines against a documented 200-line target for it plus `CLAUDE.md`.
+Compressing wording recovered 16 lines without dropping a rule. The rest of the overage was dated
+status sitting in an always-loaded file, where it goes stale silently. It is recorded here instead,
+and `AGENTS.md` now keeps only the invariants and points at this section.
+
+Two of the facts below existed **nowhere else in the repo** — deleting them from `AGENTS.md` would
+have lost them. The inventory cited `§33`, which is question editing from 16 Aug and does not contain
+it; the measurement was taken 21 Aug. The bad citation is why this section exists rather than a
+pointer to an older one.
+
+**Pre-pilot database inventory (measured 21 Aug 2026, unchanged as of 31 Aug).** 1 instructor;
+1 course, id `8`, `DT-2026`; 9 sources; 81 content items — all DT-2026, retired as obsolete corpus.
+Plus deliberate test data: **110 dummy roster rows, 3 dummy students, 133 self-test events.** None of
+it is real. **No real student has signed up. The point of no return has not passed.** Do not read the
+roster, the events, or any arm value on those rows as research data.
+
+**Tile verification status (as of the 20 Aug browser run, §38).** Browser-verified at desktop and
+phone viewports: the instructor flow, signup, the dashboard, and one crossword board played through.
+Screenshots in `spike-data/shots/`. **The other five tiles have never been opened as a student** and
+remain API-level claims — the failure mode §38 and §42 both document is precisely that API checks
+pass while the UI is broken.
+
+**Content shape at that date.** Crossword: 3 boards, pooled across every deck rather than bound to
+one (`scope='subject'`, `source_id` null; §37). Connections: 3 boards plus 6 auto-proposed draft
+groups awaiting human assembly, held as `connection_groups` rows unlinked to any board.
