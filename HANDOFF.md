@@ -724,6 +724,10 @@ avoid.
   Identical across conditions makes it a constant the study can ignore; varying by condition makes it
   an uncontrolled confound. Leaderboard ethics and its interaction with the persistence dependent
   variable remain unresolved despite the decision to build it.
+  **SCOPED 31 Aug 2026 to *unrandomised* overlays** — `DECISIONS.md`, "The experimental design is a
+  2×2 factorial". A leaderboard that is itself independently randomised is Factor B of that design,
+  not the confound this line guards against. Left in place rather than rewritten: this section is the
+  chronological record of what was decided on 4 Aug.
   **[Scoped 31 Aug 2026 to UNRANDOMISED overlays** — see `DECISIONS.md` § "The experimental design is
   a 2×2 factorial". The rule holds for an overlay that merely varies with an arm; it does not apply
   to one that is itself independently randomised, which is a second factor rather than a confound.

@@ -41,6 +41,12 @@ that recreates the cross-game conflation the per-round difficulty reset exists t
 motivational overlay must be **identical across every experimental arm**, or it is a confound
 rather than a constant. Decided by the user; not yet discussed with the supervisor.
 
+> **SCOPED 31 Aug 2026 to *unrandomised* overlays** by "The experimental design is a 2×2 factorial"
+> below. The rule guards against an overlay that varies between arms for reasons the study did not
+> choose. An overlay that is *itself* independently randomised — Factor B, social comparison — is
+> the opposite case: orthogonality is what the factorial buys, and the interaction is modelled
+> rather than left to contaminate. Read that entry before concluding a leaderboard is forbidden.
+
 ## Adaptivity and levers
 
 **Both levers must never be active at once, enforced structurally.** Games consume `resolveLever()`
