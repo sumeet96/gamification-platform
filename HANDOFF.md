@@ -2981,3 +2981,83 @@ what it did before anything else proceeds there.
 The pilot's blocker is unchanged and is not technical: **zero Business Gamification content items
 exist in the database.** No vault work changes that.
 
+## 46. The experiment gets a design, and four things I had wrong (28–31 Aug 2026)
+
+Three shipped packages, one reopened research design, and a run of corrections that matter more than
+the diff does.
+
+**Shipped.** A public `/about` page — the only page an unauthenticated visitor can read, since
+`proxy.ts` sends everything else to `/login`. It carries what the app is, why access is closed, the
+consent summary, and a contact address. Route lists moved to `lib/site/public-routes.ts`, which
+distinguishes two kinds of public: auth pages, which bounce a signed-in visitor away, and
+always-public pages, which do not. `/about` must be the second kind — an enrolled student re-reading
+what they consented to is signed in, and classifying it as an auth page would bounce exactly the
+readers most entitled to it.
+
+Then **multi-course**: a student can hold several courses. Every course-scoped route funnels through
+`resolveCurrentStudentCourseId`, so this was a change to one resolver plus a join route and a
+switcher, not to eight routes. Course and arm are now read from **one row**; they used to be two
+independent `limit 1` queries, which with a switchable course could have served a round from one
+course and scored it under another's dose.
+
+Then **date of birth and gender became mandatory**, implemented the way the 20 Aug note prescribed —
+real validation with a visible per-field message, shared by form and route through
+`lib/identity/student-profile.ts`, and explicitly **not** a bare `required` attribute, which is what
+made the form silently unsubmittable last time.
+
+**The design was reopened, and the old one could not have worked.** The pilot had a single
+between-subjects time-dose contrast. Research (five cited notes, `docs/literature/2026-08-31_*.md`)
+established that at ~55/arm the minimum detectable effect on a test score is d ≈ 0.53, while Sailer &
+Homner (2020) report gamification at 0.49 cognitive / 0.36 motivational / 0.25 behavioural — all
+below the line, and all for gamification-versus-nothing, a blunter contrast than a dose difference. A
+null result would have been uninterpretable. The replacement is a 2×2 factorial; the full ruling is
+in `DECISIONS.md` § "The experimental design is a 2×2 factorial".
+
+**The supervisor's own instinct was not merely weak, it was inestimable.** "Section A gets it,
+Section B doesn't, then swap, then both" is a two-cluster cluster-randomised crossover: section and
+treatment are completely confounded, with zero degrees of freedom for the cluster term regardless of
+how many students sit in each section (Jamshidi-Naeini et al., 2023). Difference-in-differences does
+not rescue it. This needed saying before it was proposed to him.
+
+**Four things I got wrong, and one the user got right.**
+
+1. I held a push claiming it would "make `/about` publicly live". False — the pilot Vercel project is
+   deliberately not git-connected (`docs/architecture/vault-branch-isolation.md:150`), so a push
+   cannot deploy. I had conflated push with deploy and handed the user a decision that did not exist.
+2. I claimed `pooledAccuracyPct` was timer-independent and therefore safe to rank a leaderboard on.
+   Wrong, and it would have quietly broken the factorial: accuracy is *mechanically depressed by a
+   tighter clock*, so ranking everyone together makes the social-comparison stimulus a function of
+   the time arm. The factors would have been independent at assignment and correlated at delivery.
+   The comparison set is now stratified by time arm — a decision invisible in the code, hence recorded.
+3. I used methodology jargon ("randomisation bullet") with no unpacking and drew a sharp, fair
+   objection; then did it again at plan level. The analysis was sound both times and the presentation
+   was the failure.
+4. I introduced a latent bug with multi-course and missed it: `app/api/auth/me/route.ts:33-39` has no
+   active-course ordering, unlike `resolveActiveEnrollment`, so a dual-enrolled student's `arm` is
+   whatever Postgres returns first. **Still unfixed** — it is folded into the next package.
+
+The user rejected a student-level crossover on student-experience grounds: generous→tight reads as
+punishment and risks abandonment, tight→generous inflates period-2 scores. That instinct matches a
+formalised threat in the literature (behavioural carryover, Shi & Ye 2024) and the rejection was
+correct. Their call to drop a *live* leaderboard for fixed refresh times was also better than what I
+proposed — it deletes the realtime layer §L1 flagged as its dominant cost, and needs no cron at all.
+
+**Two standing rules were superseded, both annotated in place rather than left to be found.** The
+no-timer rejection in `DECISIONS.md` was sound while the timer was the only lever and is not once a
+second orthogonal lever exists. And "any motivational overlay must be identical across every
+experimental arm" (§ above, 4 Aug) is now scoped to *unrandomised* overlays — an independently
+randomised overlay is a second factor, not a confound. Orthogonality is what a factorial buys.
+
+**Where the build stopped.** `db/039` (timer CHECK accepts `time-off`) and `db/040`
+(`comparison_arm`, nullable, no default) are applied to live Neon, each proved rather than assumed:
+`time-off` accepted inside a savepoint, an off-vocabulary value rejected 23514, both idempotent, all
+three existing rows left NULL. The two pure modules are committed at `04329cf`. **Nothing is wired**
+— no route draws either value.
+
+The single trap worth carrying forward: `EXPERIMENTAL_ARMS` was doing two jobs, listing both what the
+database accepts and what the draw picks from. Those became different sets the moment Factor A
+changed shape. They are now split, and merging them back makes the draw three-way and every cell
+count wrong with every test still green.
+
+The pilot's blocker is unchanged and is not technical: **zero Business Gamification content items
+exist in the database.**

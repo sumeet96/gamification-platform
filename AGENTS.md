@@ -66,32 +66,47 @@ say so rather than silently following one.
 
 ## The open research question
 
-**A contrast exists in code as of 15 Aug 2026, but the supervisor has not approved it.** Students are
-randomised at signup into `time-tight` or `time-generous` on `course_enrollments.experimental_arm`;
-generous is a 2× time dilation of tight. Until 15 Aug there was **no assignment at all** — students
-picked their own lever per round in client state, and `experimental_arm` was a hardcoded `'none'`
-that nothing read. Design and rationale: `DECISIONS.md` § "The experimental contrast".
+**The design is a 2×2 factorial as of 31 Aug 2026, and the supervisor has approved none of it.**
+Factor A is the timer (`time-tight` = on, `time-off` = off); Factor B is social comparison
+(`comparison-shown` / `comparison-hidden`). Both are drawn independently per enrollment at signup and
+at course-join, and are fixed for that student's term. Each main effect uses the full cohort, so 110
+students answer two questions instead of one. This replaced a single time-dose contrast that could
+not have worked: at ~55/arm the minimum detectable effect is d ≈ 0.53, above every effect size the
+field's meta-analyses report. Ruling and citations: `DECISIONS.md` § "The experimental design is a
+2×2 factorial"; `docs/literature/2026-08-31_*.md`.
+
+**`time-off` is not `none`, and `comparison-hidden` is not NULL.** In each pair the first is a student
+DRAWN into a control condition and is half of what a main effect is computed from; the second was
+never randomised and is excluded from analysis. Collapsing either makes the control group vanish into
+the exclusion bucket while the effect is computed against nothing. Likewise `EXPERIMENTAL_ARMS` (what
+the database accepts, including legacy `time-generous`) and `LIVE_EXPERIMENTAL_ARMS` (the two-way
+draw) look redundant and are not — merged, the draw silently becomes three-way.
+
+**Both factors exist but are wired to nothing.** `db/039`/`db/040` are applied; no route draws either
+value; no student is affected. Wiring them is the point of no return.
+
+**Section is never the treatment.** There are two sections of ~55. Assigning a condition to a section
+is a two-cluster design with zero degrees of freedom — not estimable, not merely underpowered.
+Randomise per student, balanced within section, keep section in the model.
 
 **The pilot database holds content plus deliberate pre-pilot test data** (measured 21 Aug 2026):
 1 instructor, 1 course (id `8`, `DT-2026`), 9 sources, 81 items — and 110 dummy roster rows, **3 dummy
-students, all with an arm assigned, and 133 self-test events** (120 attributable to course 8 via
-enrollment, 13 with a null `student_id`). None of it is real. **No real student has signed up; the
-point of no return has NOT passed.** Do not read the roster or those arms as research data.
-`HANDOFF.md` §33.
+students and 133 self-test events**. None of it is real. **No real student has signed up; the point
+of no return has NOT passed.** Do not read the roster or those arms as research data. `HANDOFF.md` §33.
 
-**Three things still need Prof. Singh**, because they shape what the paper can claim: dose rather
-than timer-vs-no-timer, the 2× magnitude, and that crossword's net score is arm-confounded so
-primary outcomes must be timer-independent. The brief at
-`docs/meeting/2026-08-16_between-arm-contrast-brief.md` is finished and unsent; the 10 Aug draft
-beside it is superseded — do not send it.
+**Prof. Singh must approve the exposure before it ships** — leaderboard design is his SDT territory
+(`docs/PROJECT_MAP.md` §L1). The randomisation may ship without him: an unused randomised column
+harms nothing. The brief at `docs/meeting/2026-08-16_between-arm-contrast-brief.md` is **superseded**
+by this entry — do not send it, and do not send the 10 Aug draft beside it.
 
 **The point of no return is the first real student signup, not the course start** — assignment is
 one-shot per enrollment and re-randomising after collection destroys the contrast.
 
 Connections ships `lever: 'none'` and produces **no experimental data** — an engagement tile, not a
-study arm. Crossword carries the dose but its time bonus is arm-confounded by design.
+study arm. Crossword's time bonus is arm-confounded by design, so it cannot be compared between arms
+and must never be the basis of a leaderboard ranking.
 
-Do not soften this entry. Full status: `docs/PROJECT_MAP.md` §4, `HANDOFF.md` §27.
+Do not soften this entry. Full status: `docs/PROJECT_MAP.md` §4, `HANDOFF.md` §46.
 
 ## Rules that bind
 

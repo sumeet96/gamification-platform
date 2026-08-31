@@ -1,133 +1,134 @@
-# Current state — 25 August 2026
+# Current state — 31 August 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
 
-## READ FIRST — there are now TWO working directories
-
-```
-XLRI Research/Gamification/         main                  PILOT   (protected)
-XLRI Research/Gamification-vault/   feat/vault-ingestion  VAULT   (experimental)
-```
-
-One git repo, two `git worktree` checkouts. Each has its own `.env.local`, `.vercel/`, `.neon` and
-`node_modules/` — all gitignored, none travel between them. **Know which directory you are in before
-running anything.** Full rules: `docs/architecture/vault-branch-isolation.md`.
-
-**`GAMIFICATION-VAULT/` HAS ~38 UNCOMMITTED FILES THAT ARE NOT FROM THIS SESSION.** Another agent
-began building V1 there. Do not commit, revert, checkpoint over, or "tidy" them. See "In progress".
-
 ## Where we are
 
-The pilot line is green and unchanged in behaviour: **678 tests, 678 pass**, production healthy at
-`https://gamification-platform-six.vercel.app` (307 → `/login`, correct for a deny-by-default app).
-Nothing about scoring, auth, content or the games changed on 24 Aug — the entire session was
-documentation, test repair, and standing up an isolated second environment.
+The pilot line is green: **740 tests, 740 pass**, `npx tsc --noEmit` clean, production healthy at
+`https://gamification-platform-six.vercel.app`. Three things shipped and are live: a **public
+`/about` page** (the only page an unauthenticated visitor can read, carrying the consent summary and
+the contact address), **multi-course support** (a student can hold more than one course; there is a
+course switcher and a join flow), and **mandatory date-of-birth and gender at signup**.
 
-A **build specification** for vault ingestion now exists
-(`docs/architecture/vault-ingestion-design.md`, revision 3) and a **fully isolated vault stack** is
-live: separate git branch, Neon branch, object storage, compute function and Vercel project. The
-vault line is cleared to build. Another agent has started; its work is uncommitted.
+The big change this session was **not** code: the experimental design was reopened and replaced. It
+was a single between-subjects time-dose contrast; it is now a **2×2 factorial** — Factor A the timer
+(on/off), Factor B social comparison (shown/hidden), drawn independently per enrollment and fixed for
+the student's whole term. Both factors now **exist and draw correctly but are wired to nothing**:
+`db/039` and `db/040` are applied to live Neon, the two pure modules are committed, and no route
+draws either value, so no student is affected yet.
 
-The pilot's real blocker is unchanged and is **not** technical: the Business Gamification corpus has
-**zero content items in the database**. The 81 that exist are all DT-2026 (course 8), which §39
-retired as obsolete corpus.
+The pilot's real blocker is unchanged and is not technical: the **Business Gamification corpus has
+zero content items in the database**. The 81 that exist are all DT-2026 (course 8), retired as
+obsolete corpus.
 
 ## Working tree
 
-**Pilot** — `Gamification/`, branch `main`, at `de8caa6` "docs: vault project is git-connected, pilot
-deliberately is not". In sync with `origin/main`.
-Only uncommitted file is `app/api/questions/route.ts`, whose diff is **empty** — a CRLF/LF artifact.
-Deliberately never staged; committing it would put a no-op line-ending change in history.
+Branch `main`, at `04329cf` "feat(experiment): 2x2 factorial -- the two factors, drawn but not yet
+wired". **Ahead of `origin/main` by 1 — `04329cf` is committed but NOT pushed.** Push it.
 
-**Vault** — `Gamification-vault/`, branch `feat/vault-ingestion`, also at `de8caa6`, in sync with
-origin. **22 modified + 16 untracked files, none of them from this session**, including
-`db/037_drop_events_answer_commit_v2_uidx.sql`, `db/038_add_sources_kind.sql`,
-`db/039_add_content_items_locator.sql`, `lib/vault-loader.ts`, `lib/games/quiz-token-anchor.ts`,
-`tests/vault-ingestion.test.ts`, edits to the gate files (`generate-terms.mjs`,
-`terms-validate.mjs`, `crossword-author.mjs`, `content-processor.ts`), and loose scratch files
-(`scratch.mjs`, `roster_paste.csv`, `wipe-all.mjs`, `reset-password.mjs`).
+Only uncommitted file is `app/api/questions/route.ts`, whose diff is **empty** — a CRLF/LF artifact,
+confirmed again this session with `git diff --numstat` (no output). Deliberately never staged.
+Note this matters beyond tidiness: `npx vercel --prod` ships the *working tree*, not the branch, so
+the emptiness of this diff is what makes a deploy safe.
 
 ## In progress right now
 
-**Not by this session.** Another agent is mid-build on V1 in the vault worktree. Its state is
-unknown and unverified — nobody has run its tests or reviewed its diff.
+**Package P3 of the plan — the point of no return. Not started.**
 
-Note `db/037` appears in its work. **The spec reserves `db/037`** for dropping
-`events_answer_commit_v2_uidx` after the quiz-anchor package
-(`answer-scoring-anchor-design.md:147` step 7), and says vault migrations start at `038`. That agent
-may be working from different assumptions than the spec records. Its `db/038`/`db/039` names do match
-the spec.
+Plan file: `C:\Users\96sum\.claude\plans\let-s-estimate-social-comparison-cosmic-bachman.md`
+(approved). P0b/P1/P2 are done and committed; P3 is next.
 
-**Next concrete step: find out where that agent got to before doing anything else in that directory.**
-Have it commit, or read its diff. Do not assume it is either finished or abandoned.
+P3 wires the two draws into the routes. Files:
+
+- `app/api/auth/signup/route.ts` (~:146, where `assignExperimentalArm()` is called and written into
+  the three-CTE claim→student→enrollment chain)
+- `app/api/courses/join/route.ts` (~:125) — **the second draw site, easy to miss.** A join that
+  writes no `comparison_arm` produces a permanently unassigned enrollment nothing will notice.
+- `lib/auth/current-student.ts` — `resolveActiveEnrollment()` at :57-103 must return `comparison_arm`
+  off the **same row** (its own header explains why course and arm must be one fact about one
+  enrollment); add a `getCurrentStudentComparisonArm()` wrapper beside `getCurrentStudentArm()` :124
+- `app/api/auth/me/route.ts` :33-39 — **fix the latent bug found this session** (below)
+- `app/dashboard/page.tsx` :48-52 — local `MeOk` interface drops `arm`; widen it
+
+Next concrete step: extend both enrollment INSERTs to carry `comparison_arm` from
+`assignComparisonArm()`, in the **same commit**. Then adversarial review (mandatory — touches auth and
+randomisation), then push.
 
 ## Decisions made this session
 
-- **Vault work gets a full separate stack, not just a branch** — because a git branch isolates code
-  and nothing else. The pilot and vault otherwise share one database, one compute function, one
-  bucket and one production URL; vault ingestion *writes* `sources`/`content_items` rows, and
-  additive-only migrations do not help because the risk is the rows, not the schema.
-- **A `git worktree`, not a separate GitHub repo** — a fork would not have fixed any of the above
-  (they are governed by `DATABASE_URL` and the Vercel link, not the repo), and nine of the ten `page`
-  gates live outside the Next.js app, so this is an ingestion-pipeline change, not a different
-  platform. A fork also means hand-porting every pilot fix and losing `git merge`.
-- **`main` is the protected pilot line**; `business-gamification` merges into it as work stabilises.
-- **Vault is a dated immutable snapshot source, never a live read** — a mutating source changes what
-  an already-logged event refers to, and the event log is the deliverable.
-- **Vault items get a citable `locator` column, not a relaxed gate** — provenance is the paper's audit
-  trail; a null is not citable.
-- **Spec §9.1 ruled: both lines proceed in parallel.** Pilot solved independently (compile-to-PDF
-  needs no code); vault builds natively and may not be ready by coursework start. Neither gates the
-  other.
-- **Vault Vercel project is git-connected; the pilot deliberately is not** — auto-deploy structurally
-  breaks "Neon function BEFORE the app". The manual `npx vercel --prod` is what enforces the ordering.
+- **The design is a 2×2 factorial, not a single contrast** — because at ~55/arm the minimum detectable
+  effect on a test score is d ≈ 0.53, and Sailer & Homner (2020) report gamification at 0.49
+  cognitive / 0.36 motivational / 0.25 behavioural, all below it. A single contrast would have
+  produced a null nobody could interpret. Five cited notes in `docs/literature/2026-08-31_*.md`.
+- **Factor A changed from dose (tight vs generous) to presence/absence (timer vs no timer)** — because
+  presence/absence is the element-level question the field actually asks. **This reverses the
+  no-timer ruling in `DECISIONS.md`**, which was correct when the timer was the only lever; it is not
+  once untimed students still earn points and half of them carry the leaderboard.
+- **Section is never the treatment** — two sections is a two-cluster design with zero degrees of
+  freedom for the cluster term. Not estimable, not merely underpowered. Randomise per student,
+  balanced within section, keep section in the model.
+- **The comparison set is stratified by time arm** — see "things I got wrong" below.
+- **Standings refresh at fixed times (09:00/14:00/20:00 IST), not live** — user's own call, and a good
+  one: it deletes the realtime layer `PROJECT_MAP` §L1 flagged as L1's dominant cost. Implemented by
+  bucketing the clock to the last boundary, so **no cron is needed**.
+- **`time-off` ≠ `none`, and `comparison-hidden` ≠ NULL.** In each pair the first is a student drawn
+  into a control condition; the second was never randomised and is excluded. Collapsing either
+  destroys the control group silently.
+- **Two-phase delivery**: randomisation before first signup, exposure in weeks 3–5, with a drop-dead
+  date (end of teaching week 6 or the course midpoint) after which Factor B is abandoned as an
+  unanalysed covariate.
 
 ## Open questions / blocked on
 
-- **What the other agent built in the vault worktree.** Unblocked by asking it, or reading its diff.
-  Nothing else in that directory should proceed first.
-- **Spec §9.3, exact `locator` format.** A working default is recorded (`"<source_id> p.<page>"` /
-  `"<source_id> <note title> > <heading>"`). Confirm with the owner **before `db/039` is written** —
-  the backfill runs once and migrations are additive-only.
-- **Spec §9.4, gate #8's prompt wording.** `mint-connections-tiles.mjs:236` says "page N of the deck";
-  for a vault note the whole phrase is wrong. Prompt changes here move yield unpredictably.
-- **Whether `neon deploy` can be run safely from the vault line while the pilot is live.** It can —
-  proven 24 Aug — but only because `.neon` pins the branch. Verify `.neon` before every deploy.
-- **Carried forward:** the independent variable is still undecided
-  (`docs/meeting/2026-08-16_between-arm-contrast-brief.md`, finished and unsent).
+- **Prof. Singh has approved none of this.** The randomisation may ship without him (an unused
+  randomised column harms nothing); the **exposure may not** — `docs/PROJECT_MAP.md:466-473` records
+  leaderboard design as his SDT territory. A drafted email and WhatsApp message exist in the session
+  transcript but **were never sent**. Unblocked only by him.
+- **The Business Gamification corpus is empty.** Unblocked only by his decks arriving.
+- **The R7 drop-dead date needs a real date**, which needs the term calendar. Only "at least 20
+  sessions" is on record.
+- **Consent copy is not yet updated for Factor B.** `/about#data` says nobody outside the research and
+  the instructor sees a student's data; a peer-derived standing changes that. `students.consented_at`
+  stores no text version, so a student who signs up under the old wording cannot be distinguished
+  later. **This shares P3's deadline, not the leaderboard's.**
+- **`T808C8` is still unclaimed** on course 8 and the site is publicly reachable. Only one account can
+  ever hold it. Claim it.
 
 ## Next 3 actions
 
-1. **Establish what the other agent did in `Gamification-vault/`.** From that directory:
-   `git status --short && git diff --stat && npm test`. Do not commit on its behalf until you know.
-2. **Approve content / resolve the corpus gap on the pilot line.** Zero Business Gamification items
-   exist. This is the pilot blocker and no vault work changes it. Either approve the 11 pending
-   `mcq` items for course 8, or start the compile-to-PDF fallback for the Business Gamification
-   corpus.
-3. **Confirm §9.3's locator format** before anyone writes `db/039`'s backfill
-   (`docs/architecture/vault-ingestion-design.md` §9.3).
+1. **Push `04329cf`** — `git push origin main`. It is committed and verified but not pushed.
+2. **Build P3** (see "In progress"). Extend both enrollment INSERTs — `app/api/auth/signup/route.ts`
+   and `app/api/courses/join/route.ts` — to draw and write `comparison_arm`, thread it through
+   `resolveActiveEnrollment`, fix the `/api/auth/me` ordering bug, widen `MeOk`. Then `reviewer` for
+   the mandatory adversarial pass before commit.
+3. **Update `/about#data` consent copy** for Factor B, before any real student signs up.
 
 ## Do not redo
 
-- **Do not re-derive the `page` gate inventory.** Ten gates plus a validator hole, verified across two
-  adversarial review passes, listed with file:line in `vault-ingestion-design.md` §4, with a
-  "verified clean — do not re-check" list beside it.
-- **Do not try to make vault ingestion a column-nullability change.** Two designs did; both were
-  rejected. Generation itself is page-windowed (`generate-terms.mjs:319`,
-  `generate-questions.mjs:282`) and the window filter is a hallucination check, not bookkeeping.
-  §39 called it a provenance-model change and was right. Appendix A of the spec exists to stop a
-  third attempt.
-- **Do not investigate the two "failing" tests.** They were CRLF-brittle source-scanning assertions,
-  fixed at the `read()` helper in `7d3c5aa`. The choose-word token anchor was verified intact
-  (`app/api/word/answer/route.ts:157` is the only `itemId` assignment, from `tokenPayload`).
-  14 other test files carry the same latent brittleness but pass today.
-- **Do not run `vercel link` or `neonctl`/`neon` without an explicit absolute `cd` in the same
-  command.** A bare `! npx vercel link` ran in the pilot directory on 24 Aug and **wiped the pilot's
-  `.vercel/project.json` before printing its confirmation prompt** — an aborted `link` still destroys
-  the existing link. Restored from values captured earlier in the session.
-- **Do not hand-enumerate branch-scoped env vars.** `scripts/make-vault-env.mjs` swapped four and left
-  `AWS_ENDPOINT_URL_S3` pointing at the *pilot's* bucket. Pin `.neon`, then let
-  `neon deploy --env .env.local` / `neon env pull` write them.
-- **Do not pass `neon config plan` / `neon deploy` without `--env .env.local`** — `neon.ts` reads three
-  secrets from `process.env` and the CLI does not read the file on its own.
-- **Do not take `db/037`.** Reserved for the quiz-anchor package.
+- **Do not propose a crossover.** Rejected by the user on student-experience grounds — generous→tight
+  reads as punishment and risks abandonment, tight→generous inflates period-2 scores. The literature
+  backs the rejection (behavioural carryover, Shi & Ye 2024, *Biometrics* 80(2)).
+- **Do not propose section-level assignment**, in any form — "A treated, B not, then swap, then both"
+  included. Two clusters, zero degrees of freedom. Difference-in-differences does not rescue it
+  (Bertrand, Duflo & Mullainathan 2004: false positives in up to 45% of placebo tests with few
+  groups).
+- **Do not propose stepped wedge.** At one-section-per-condition scale it collapses into a weaker
+  crossover.
+- **Do not propose framing the study as artifact-evaluation-primary with the experiment secondary.**
+  Rejected by the user; the experiment is the primary contribution.
+- **Do not rank the leaderboard on points.** `lib/games/registry.ts:6-8` — every points value is a
+  placeholder pending Prof. Singh's sign-off — and crossword's time bonus is confounded with Factor A
+  (`DECISIONS.md`). Do not use `events.net_after`: it is derived from a client-supplied value and is
+  informational only.
+- **Do not merge `EXPERIMENTAL_ARMS` and `LIVE_EXPERIMENTAL_ARMS` back together.** They look
+  redundant and are not: the first is what the database accepts (including legacy `time-generous`,
+  which three live rows carry), the second is the two-way draw. Merged, the draw silently becomes
+  three-way and every cell count is wrong with all tests still green.
+- **Do not add a `default` to `course_enrollments.comparison_arm`.** It would enrol every pre-pilot
+  row and every T-808 test pupil into the control group with no draw behind them.
+- **Do not add `required` attributes to the signup form's date-of-birth or gender controls.** A bare
+  `required` there made the whole form silently unsubmittable until 20 Aug. `tests/student-profile.test.ts`
+  guards this.
+- MRT / micro-randomised trials were researched and set aside: strongest statistically, but estimates
+  only proximal effects and cannot run alongside the crossover-style manipulation. Notes exist in
+  `docs/literature/2026-08-31_within-subject-and-staged-designs.md` if it is ever revisited.
