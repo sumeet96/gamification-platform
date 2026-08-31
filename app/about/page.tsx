@@ -139,17 +139,42 @@ export default function About() {
                 platform exists.
               </li>
               <li>
-                {/* The one place students are treated differently from each other, and
-                    therefore the one thing a consent summary cannot omit. The coin flip
-                    is app/api/auth/signup/route.ts -> assignExperimentalArm(); the 2x is
-                    GENEROUS_TIME_DOSE vs TIGHT_TIME_DOSE in lib/game/engine.ts. Worded
-                    without naming the arms, because the internal labels
-                    ('time-tight'/'time-generous') would invite students to compare
-                    which one they got. */}
-                The games that are timed come in two settings, one of which gives you roughly twice
-                as long to answer as the other. Which setting you get is decided by chance when you
-                sign up. Nobody picks it, and it does not change later. Comparing those two
-                settings is the point of the study. It has no bearing on your course grade.
+                {/* Factor A of the 2x2 (DECISIONS.md, "The experimental design is a 2x2
+                    factorial"). One of the two places students are treated differently
+                    from each other, and therefore one of the two things a consent summary
+                    cannot omit. The coin flip is app/api/auth/signup/route.ts and
+                    app/api/courses/join/route.ts -> assignExperimentalArm().
+
+                    REWRITTEN 1 Sep 2026. This used to say the timed games "come in two
+                    settings, one of which gives you roughly twice as long as the other",
+                    which described the OLD tight-vs-generous dose. Factor A became
+                    timer-vs-no-timer on 31 Aug (LIVE_EXPERIMENTAL_ARMS is
+                    ['time-tight','time-off']), so half of students now get no countdown
+                    at all and the old wording described a study that no longer exists.
+
+                    Worded without naming the arms, because the internal labels would
+                    invite students to compare which one they got. */}
+                The games that can be timed either run with a countdown or run without one, and
+                which of those you get is decided by chance when you sign up. Nobody picks it, and
+                it does not change later. Comparing the two is the point of the study. It has no
+                bearing on your course grade.
+              </li>
+              <li>
+                {/* Factor B, drawn independently of Factor A -- assignComparisonArm().
+                    Disclosed BEFORE it is built, and before the first real student signs
+                    up, on purpose: students.consented_at stores no text version, so a
+                    student who consents under wording that omits this could not be told
+                    apart later, and the exposure is planned for partway through term.
+                    Hedged with "may not run at all" because it is unbuilt and still needs
+                    the supervisor's sign-off (docs/PROJECT_MAP.md L1); if it is dropped,
+                    nothing here becomes untrue. Same discipline as above -- the arms are
+                    not named. */}
+                Separately, and also by chance, some students will be shown how their accuracy
+                compares with classmates who are playing on the same settings, and some will not.
+                If you are shown it, it appears as a broad band rather than an exact position, and
+                classmates appear under nicknames rather than real names. That second coin flip is
+                independent of the first and is also fixed when you sign up. This part may not run
+                at all; if it does, it will begin partway through the course.
               </li>
               <li>
                 In the analysis, those records are keyed to an internal identifier rather than to
@@ -163,7 +188,17 @@ export default function About() {
               <li>
                 The app is hosted on Vercel, its database runs on Neon, and Vercel&apos;s aggregate
                 page analytics is switched on. Your data is not sold, and nobody outside the
-                research and your course instructor sees it.
+                research and your course instructor sees your records &mdash; with one exception.
+                {/* Deliberately NOT "if you are in the half that sees it". The peer pool is
+                    scoped by course and by time setting, not by who is being shown the
+                    comparison, so a student who never sees a standing still contributes to
+                    everyone else's. Consent has to describe whose data goes IN, not just who
+                    gets to look. */}
+                {' '}If the comparison described above runs, classmates who are shown it see a broad
+                accuracy band worked out from your play, under a nickname &mdash; and that is true
+                whether or not you are one of the people shown it yourself. What they never see is
+                your name, your roll number, your answers, or any individual question you got
+                wrong.
               </li>
             </ul>
             <p>
