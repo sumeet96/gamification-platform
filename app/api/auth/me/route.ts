@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent, getCurrentStudentArm } from '@/lib/auth/current-student'
+import type { ExperimentalArm } from '@/lib/game/experimental-arm'
 
 // GET /api/auth/me — the logged-in student's id, name, and experimental arm.
 // Never the password hash. `arm` is read via getCurrentStudentArm() (never
@@ -30,20 +31,33 @@ export async function GET() {
   // though app/dashboard/page.tsx may call it again in the same render. It is
   // already called from other route handlers (e.g. app/api/answer/route.ts),
   // so this works the same way here.
+  //
+  // IN PARALLEL, AND BOTH INSIDE THE TRY. The name lookup and the enrollment
+  // lookup do not depend on each other, and this is a hot endpoint -- every
+  // game page mount fetches it (lib/game/use-experimental-arm.ts), so under
+  // classroom load an unnecessary sequential await is one extra Neon
+  // round-trip per mount. Promise.all also keeps getCurrentStudentArm() inside
+  // the guard: the previous single-join version was written that way
+  // deliberately so that no lookup failure here could escape as an uncaught
+  // error instead of the JSON 500 the comment above promises. Splitting the
+  // queries must not quietly give that up.
   let rows: Array<{ name: string | null }>
+  let arm: ExperimentalArm | null
   try {
-    rows = (await sql`
-      select name from students where id = ${current.id} limit 1
-    `) as Array<{ name: string | null }>
+    const [nameRows, resolvedArm] = await Promise.all([
+      sql`select name from students where id = ${current.id} limit 1`,
+      // Already applies normalizeArm, and already returns null for "no
+      // enrollment row at all" -- the same observable shape the old left join
+      // + normalizeArm(null) produced for an unenrolled student.
+      getCurrentStudentArm(),
+    ])
+    rows = nameRows as Array<{ name: string | null }>
+    arm = resolvedArm
   } catch (err) {
     console.error('auth/me: lookup failed', err)
     return NextResponse.json({ ok: false, error: 'lookup failed' }, { status: 500 })
   }
 
   if (!rows[0]) return NextResponse.json({ ok: false, error: 'not signed in' }, { status: 401 })
-  // getCurrentStudentArm() already applies normalizeArm and already returns
-  // null for "no enrollment row at all" -- same observable shape the old left
-  // join + normalizeArm(null) produced for an unenrolled student.
-  const arm = await getCurrentStudentArm()
   return NextResponse.json({ ok: true, id: current.id, name: rows[0].name, arm })
 }

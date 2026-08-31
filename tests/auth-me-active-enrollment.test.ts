@@ -63,11 +63,43 @@ test('the me route delegates the arm lookup to getCurrentStudentArm()', () => {
     /import \{ getCurrentStudent, getCurrentStudentArm \} from '@\/lib\/auth\/current-student'/,
     `${ROUTE} must import getCurrentStudentArm alongside getCurrentStudent`
   )
+  // The CALL is pinned, not its syntactic form. It is currently awaited inside
+  // a Promise.all alongside the name lookup (see the next test for why), and
+  // pinning `const arm = await ...` would fail on that refactor while the
+  // behaviour under test was still correct. The import line reads
+  // `getCurrentStudentArm }`, not `getCurrentStudentArm()`, so this matches
+  // the call site only.
   assert.match(
     routeSrc,
-    /const arm = await getCurrentStudentArm\(\)/,
+    /getCurrentStudentArm\(\)/,
     `${ROUTE} must read the arm via getCurrentStudentArm(), the same resolver every other arm-consuming ` +
       `route uses, instead of a second hand-rolled ordering`
+  )
+})
+
+test('the me route resolves the arm INSIDE the lookup guard, not after it', () => {
+  // The single-join version this route used to have was written that way on
+  // purpose: a bare name lookup followed by a SEPARATE, UNGUARDED arm query
+  // meant a DB error on the second one threw uncaught instead of the JSON 500
+  // this route's callers depend on (the dashboard's logout control keys off
+  // the 401-vs-500 distinction). Deduplicating onto getCurrentStudentArm()
+  // re-split the queries, so the guard has to be re-established explicitly --
+  // hence Promise.all inside the try rather than a trailing await.
+  //
+  // Scoped to the guard BODY rather than comparing indexOf offsets across the
+  // whole file: the route's header comment names getCurrentStudentArm() too,
+  // so a naive first-occurrence search finds the prose, not the call. (This
+  // still cannot tell a call inside the try from a mention in a comment inside
+  // the try -- an accepted limit of a source-text test.)
+  const guardOpen = routeSrc.indexOf('try {')
+  const guardClose = routeSrc.indexOf('catch (err)')
+  assert.ok(guardOpen !== -1 && guardClose !== -1, `${ROUTE} must keep its try/catch lookup guard`)
+  const guardBody = routeSrc.slice(guardOpen, guardClose)
+  assert.match(
+    guardBody,
+    /getCurrentStudentArm\(\)/,
+    `${ROUTE} must resolve the arm inside the try/catch, so a lookup failure returns the JSON 500 this ` +
+      `route promises instead of escaping as an uncaught error`
   )
 })
 
