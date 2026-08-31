@@ -44,18 +44,25 @@ Parse the JSON yourself (`node -e` is fine). If it is malformed, strip markdown 
 parse once; if it still fails, re-run the call once with a stricter instruction. After that, report
 failure rather than hand-repairing content.
 
-Spot-check 3 items against the source: does `sourceQuote` actually appear in the input, and is
-`correctIndex` defensible? Report anything that looks fabricated.
+Then check provenance mechanically, in a script, over **every** item — not a sample of 3: does each
+`sourceQuote` appear verbatim in the input text? Normalise whitespace before comparing, nothing else.
+It is a string-containment test, so run it exhaustively; there is no reason to eyeball a subset.
+
+**Do not judge question quality.** Whether `correctIndex` is right, whether a distractor is plausible,
+whether an item is worth keeping — none of that is this agent's call. A cheap model guessing at it
+produces false assurance, which is worse than no check at all, because it looks like a quality gate
+and is not one. The validator and human review own quality. Report what you measured and nothing
+about whether the content is good.
 
 ## Report format (under 250 words)
 
 ## Output
 `path/to/file.json` — N items, chunks used: M, subject used: <the one from your brief>
 
-## Spot check
-<3 items checked, what you found>
+## Provenance
+<N items checked, M with a `sourceQuote` absent from the input, up to 5 examples>
 
 ## Problems
-<malformed output, hallucinated quotes, topics with thin coverage, or "none">
+<malformed output, a chunk that failed, a call that had to be retried, or "none">
 
 Never paste the generated content into your report. Write it to a file and give the path.
