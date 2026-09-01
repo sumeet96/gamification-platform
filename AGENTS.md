@@ -10,10 +10,12 @@ which would load everything at launch and defeat the point.
 ## What we're building
 
 A gamified adaptive-learning dashboard for a Design Science Research artifact. The dashboard is the
-spine; the quiz is one tile in it. `app/dashboard/page.tsx` renders one tile per entry in
+spine; the quiz is one tile in it. `app/dashboard/page.tsx` renders a tile per ENABLED entry in
 `GAME_REGISTRY` (`lib/games/registry.ts`), the single source of truth for what games exist and how
-each scores. Six tiles are enabled and **one upload builds content for all six** — `POST /boards` in
-the Neon compute function is self-triggered after content generation (`HANDOFF.md` §36). **Serving is
+each scores — `enabled` is the display gate, and the two unbuilt entries (`fill-blanks`, `wordle`)
+stay in the registry but no longer render (1 Sep 2026). Six tiles show, and **one upload builds
+content for all six** — `POST /boards` in the Neon compute function is self-triggered after content
+generation (`HANDOFF.md` §36). **Serving is
 gated on approval**: pool routes filter `reviewed_at` per row, board routes exclude a whole board if
 any tile is unapproved. **Crossword boards are pooled across every deck** rather than bound to one
 (`scope='subject'`, `source_id` null; `db/029`, `docs/architecture/pooled-crossword-boards.md`) — the

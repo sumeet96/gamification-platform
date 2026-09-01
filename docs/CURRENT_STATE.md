@@ -1,142 +1,137 @@
-# Current state — 31 August 2026
+# Current state — 1 September 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
 
 ## Where we are
 
-The pilot line is green: **740 tests, 740 pass**, `npx tsc --noEmit` clean, production healthy at
-`https://gamification-platform-six.vercel.app`. Three things shipped and are live: a **public
-`/about` page** (the only page an unauthenticated visitor can read, carrying the consent summary and
-the contact address), **multi-course support** (a student can hold more than one course; there is a
-course switcher and a join flow), and **mandatory date-of-birth and gender at signup**.
+**Factor B is randomising in production.** Package P3 shipped and is deployed: every new signup and
+every course-join now draws `comparison_arm` independently of `experimental_arm` and writes both in
+one CTE. The 2×2 factorial is therefore live at the assignment layer; the exposure layer (P4–P8, the
+actual leaderboard) is unbuilt and still gated on Prof. Singh. Two defect classes were found and
+fixed alongside it — a multi-course ordering bug in `/api/auth/me`, and a much more serious one where
+a DB error was collapsed into "student was never assigned an arm". The dashboard now shows only games
+a student can open. 782 tests pass, `npx tsc --noEmit` clean, production healthy.
 
-The big change this session was **not** code: the experimental design was reopened and replaced. It
-was a single between-subjects time-dose contrast; it is now a **2×2 factorial** — Factor A the timer
-(on/off), Factor B social comparison (shown/hidden), drawn independently per enrollment and fixed for
-the student's whole term. Both factors now **exist and draw correctly but are wired to nothing**:
-`db/039` and `db/040` are applied to live Neon, the two pure modules are committed, and no route
-draws either value, so no student is affected yet.
-
-The pilot's real blocker is unchanged and is not technical: the **Business Gamification corpus has
-zero content items in the database**. The 81 that exist are all DT-2026 (course 8), retired as
-obsolete corpus.
+**The pilot's real blocker is unchanged and is not technical.** The Business Gamification course
+**does not exist in the database at all** — there is exactly one course, `Digital Transformation`
+(`DT-2026`, id 8), the retired corpus, holding all 81 content items. No pilot student can sign up
+because there is nothing to sign up to.
 
 ## Working tree
 
-Branch `main`, pushed and in sync with `origin/main`.
+Branch `main`, clean, in sync with `origin/main`. Last commit `9f36275`
+`feat(dashboard): show only games a student can actually open`.
 
-**PUSHING `main` DEPLOYS PRODUCTION.** The pilot Vercel project is git-connected — verified 31 Aug by
-`vercel inspect`, which showed a production deployment created by the push with no `vercel --prod`
-run, plus a `gamification-platform-git-main-…` alias. `docs/architecture/vault-branch-isolation.md`
-said the opposite and was believed twice before anyone checked; both it and `AGENTS.md` are now
-corrected. Consequence: **the "deploy the Neon function before the app" rule has no mechanism behind
-it any more.** If a change touches `neon-functions/`, run `npx neonctl deploy` BEFORE `git push`.
+Nothing uncommitted. The `app/api/questions/route.ts` CRLF artifact that previous checkpoints
+mentioned is gone.
 
-Only uncommitted file is `app/api/questions/route.ts`, whose diff is **empty** — a CRLF/LF artifact,
-confirmed again this session with `git diff --numstat` (no output). Deliberately never staged.
-Note this matters beyond tidiness: `npx vercel --prod` ships the *working tree*, not the branch, so
-the emptiness of this diff is what makes a deploy safe.
+**PUSHING `main` DEPLOYS PRODUCTION** (git-connected, verified again this session — the consent copy
+went live on push with no `vercel --prod`). Nothing enforces the Neon-function-before-app ordering:
+if a change touches `neon-functions/`, run `npx neonctl deploy` BEFORE `git push`. None of this
+session's eight commits did.
+
+### Live database inventory (verified 1 Sep)
+
+- `course_enrollments`: **3 rows**, all course 8, all `experimental_arm = 'time-generous'` (legacy),
+  all `comparison_arm` NULL. These three are why `EXPERIMENTAL_ARMS` and `LIVE_EXPERIMENTAL_ARMS`
+  must never be merged.
+- `course_roster`: 111 rows on course 8, 3 claimed, **108 unclaimed seats**.
+- `db/039` and `db/040` both confirmed applied: `comparison_arm text`, nullable, **no default**,
+  CHECK exactly `('comparison-shown','comparison-hidden')`; `experimental_arm` CHECK includes
+  `'time-off'`.
+- **`T808C8` (the reserved test pupil for course 8) is UNCLAIMED and ready to use.**
 
 ## In progress right now
 
-**Package P3 of the plan — the point of no return. Not started.**
+**Nothing is interrupted.** The session completed its arc: build → review → fix → verify → push.
 
-Plan file: `C:\Users\96sum\.claude\plans\let-s-estimate-social-comparison-cosmic-bachman.md`
-(approved). P0b/P1/P2 are done and committed; P3 is next.
+Verification standard reached, so a fresh session does not need to redo it: a real signup was run
+against the new code on a local dev server pointed at the live pilot DB, and produced
+`A=time-off  B=comparison-hidden` — both control-side values, stored as distinct strings rather than
+collapsing to NULL, which is exactly the failure the work existed to prevent. `/api/auth/me` returned
+`"arm":"time-off"` and did **not** leak `comparison_arm`; `/dashboard` rendered 200. The test account
+was purged with `scripts/reset-test-pupil.mjs --course 8 --apply`.
 
-P3 wires the two draws into the routes. Files:
+The recipe, for reuse:
 
-- `app/api/auth/signup/route.ts` (~:146, where `assignExperimentalArm()` is called and written into
-  the three-CTE claim→student→enrollment chain)
-- `app/api/courses/join/route.ts` (~:125) — **the second draw site, easy to miss.** A join that
-  writes no `comparison_arm` produces a permanently unassigned enrollment nothing will notice.
-- `lib/auth/current-student.ts` — `resolveActiveEnrollment()` at :57-103 must return `comparison_arm`
-  off the **same row** (its own header explains why course and arm must be one fact about one
-  enrollment); add a `getCurrentStudentComparisonArm()` wrapper beside `getCurrentStudentArm()` :124
-- `app/api/auth/me/route.ts` :33-39 — **fix the latent bug found this session** (below)
-- `app/dashboard/page.tsx` :48-52 — local `MeOk` interface drops `arm`; widen it
-
-Next concrete step: extend both enrollment INSERTs to carry `comparison_arm` from
-`assignComparisonArm()`, in the **same commit**. Then adversarial review (mandatory — touches auth and
-randomisation), then push.
+```bash
+node --env-file=.env.local scripts/check-isolation.mjs          # confirm pilot line
+npm run dev                                                     # note the port; 3000 may be taken
+curl -s -X POST http://localhost:<port>/api/auth/signup -H "content-type: application/json" \
+  -d '{"name":"Test","email":"t@example.com","password":"verify-local","joinCode":"DT-2026",
+       "rollNumber":"T808C8","consent":true,"dob":"2000-01-15","gender":"prefer-not-to-say"}'
+# then check course_enrollments, then:
+node --env-file=.env.local scripts/reset-test-pupil.mjs --course 8 --apply
+```
 
 ## Decisions made this session
 
-- **The design is a 2×2 factorial, not a single contrast** — because at ~55/arm the minimum detectable
-  effect on a test score is d ≈ 0.53, and Sailer & Homner (2020) report gamification at 0.49
-  cognitive / 0.36 motivational / 0.25 behavioural, all below it. A single contrast would have
-  produced a null nobody could interpret. Five cited notes in `docs/literature/2026-08-31_*.md`.
-- **Factor A changed from dose (tight vs generous) to presence/absence (timer vs no timer)** — because
-  presence/absence is the element-level question the field actually asks. **This reverses the
-  no-timer ruling in `DECISIONS.md`**, which was correct when the timer was the only lever; it is not
-  once untimed students still earn points and half of them carry the leaderboard.
-- **Section is never the treatment** — two sections is a two-cluster design with zero degrees of
-  freedom for the cluster term. Not estimable, not merely underpowered. Randomise per student,
-  balanced within section, keep section in the model.
-- **The comparison set is stratified by time arm** — see "things I got wrong" below.
-- **Standings refresh at fixed times (09:00/14:00/20:00 IST), not live** — user's own call, and a good
-  one: it deletes the realtime layer `PROJECT_MAP` §L1 flagged as L1's dominant cost. Implemented by
-  bucketing the clock to the last boundary, so **no cron is needed**.
-- **`time-off` ≠ `none`, and `comparison-hidden` ≠ NULL.** In each pair the first is a student drawn
-  into a control condition; the second was never randomised and is excluded. Collapsing either
-  destroys the control group silently.
-- **Two-phase delivery**: randomisation before first signup, exposure in weeks 3–5, with a drop-dead
-  date (end of teaching week 6 or the course midpoint) after which Factor B is abandoned as an
-  unanalysed covariate.
+- **`events.lever` is a three-value vocabulary, not two** — a real lever, `'none'` (genuinely
+  unassigned), and `'unresolved'` (the lookup failed). Decided by the user. Failing the submission
+  outright was offered and REJECTED, because it loses the student's answer *and* the event row, which
+  is AGENTS.md's over-rejecting-validator rule and its recorded fifth instance. Full entry in
+  `DECISIONS.md`, "`events.lever` is a three-value vocabulary".
+- **The `/api/auth/me` ordering bug is fixed by deduplication, not by adding `ORDER BY`.** Adding
+  `order by enrolled_at asc` to the route's own query still disagrees with `resolveActiveEnrollment`,
+  which orders active/requested course FIRST then oldest — so a dual-enrolled student who switched
+  courses would still get the wrong arm.
+- **`comparison_arm` is deliberately kept off `/api/auth/me` and every client payload.** Factor A is
+  on that route only because `app/game-setup/page.tsx` is a client component. The dashboard is a
+  Server Component, so Factor B never needs to cross a client boundary — which removes the whole
+  "control student curls the endpoint and learns they are a control" class. The asymmetry is the
+  point; there is a comment saying so.
+- **`fill-blanks` and `wordle` are hidden from the dashboard but KEPT in the registry.**
+  `GuessCountPoints` exists solely for wordle's scoring shape, and `LeverSupport`'s doc comment cites
+  wordle's `'none'` entry as the precedent crossword's `'time'` case generalises from. Deleting them
+  would orphan a type and dangle an explanation. Filtered on `entry.enabled` ALONE, not `playable` —
+  an enabled game with no route is a misconfiguration that must stay visible as a dead tile.
+- **Pushed despite the consent copy being unapproved**, because production was describing a study
+  that no longer exists, which is strictly worse than unapproved-but-accurate copy.
 
 ## Open questions / blocked on
 
-- **Prof. Singh has approved none of this.** The randomisation may ship without him (an unused
-  randomised column harms nothing); the **exposure may not** — `docs/PROJECT_MAP.md:466-473` records
-  leaderboard design as his SDT territory. A drafted email and WhatsApp message exist in the session
-  transcript but **were never sent**. Unblocked only by him.
-- **The Business Gamification corpus is empty.** Unblocked only by his decks arriving.
-- **The R7 drop-dead date needs a real date**, which needs the term calendar. Only "at least 20
-  sessions" is on record.
-- **Consent copy is not yet updated for Factor B.** `/about#data` says nobody outside the research and
-  the instructor sees a student's data; a peer-derived standing changes that. `students.consented_at`
-  stores no text version, so a student who signs up under the old wording cannot be distinguished
-  later. **This shares P3's deadline, not the leaderboard's.**
-- **`T808C8` is still unclaimed** on course 8 and the site is publicly reachable. Only one account can
-  ever hold it. Claim it.
+- **The consent copy is LIVE and Prof. Singh has not seen it.** It is the text students will consent
+  under. `/about#data` now describes Factor A as timer-vs-no-timer and discloses Factor B as "may not
+  run at all". Unblocked only by him.
+- **The course-join route has never executed.** `app/api/courses/join/route.ts` is the second draw
+  site. It was reviewed twice and is structurally identical to signup's insert, but it cannot be
+  tested until a second course exists. **Test it the day the Business Gamification course is created,
+  before any student joins.**
+- **The Business Gamification course does not exist.** Blocked on Prof. Singh's decks arriving.
+- **R7's drop-dead date needs the term calendar.** Only "at least 20 sessions" is on record.
+- **Prof. Singh has approved none of the 2×2 design.** Randomisation may ship without him (it now
+  has); the exposure may not.
 
 ## Next 3 actions
 
-1. **Build P3** (see "In progress"). Extend both enrollment INSERTs — `app/api/auth/signup/route.ts`
-   and `app/api/courses/join/route.ts` — to draw and write `comparison_arm`, thread it through
-   `resolveActiveEnrollment`, fix the `/api/auth/me` ordering bug, widen `MeOk`. Then `reviewer` for
-   the mandatory adversarial pass before commit — and note that committing then pushing SHIPS it.
-2. **Update `/about#data` consent copy** for Factor B, before any real student signs up.
-3. **Decide whether the pilot project should stay git-connected.** Every push now deploys, and P3
-   touches the auth path. Either disconnect it and go back to a manual `vercel --prod` gate, or
-   accept that push-is-deploy and treat the function-before-app ordering as a discipline.
+1. **Send Prof. Singh the consent copy and the 2×2 design.** This is now the critical path — the copy
+   is already live and students will consent under it. `/about#data` is the text; the design is
+   `DECISIONS.md` § "The experimental design is a 2×2 factorial".
+2. **When his decks arrive: create the Business Gamification course and roster, then immediately test
+   the join route** using the recipe above against the new course, and confirm `comparison_arm` is
+   non-NULL on a joined enrollment. This is the last unexercised path in P3.
+3. **Decide the crossword `503` gap** — on a normal solved-board complete, a lookup failure still
+   drops the row, contradicting the rule chosen this session. Documented under "KNOWN GAP" in
+   `DECISIONS.md` § "`events.lever` is a three-value vocabulary". Closing it means adopting the
+   anonymous-downgrade pattern in `app/api/crossword/submit/route.ts`; that is its own package.
 
 ## Do not redo
 
-- **Do not propose a crossover.** Rejected by the user on student-experience grounds — generous→tight
-  reads as punishment and risks abandonment, tight→generous inflates period-2 scores. The literature
-  backs the rejection (behavioural carryover, Shi & Ye 2024, *Biometrics* 80(2)).
-- **Do not propose section-level assignment**, in any form — "A treated, B not, then swap, then both"
-  included. Two clusters, zero degrees of freedom. Difference-in-differences does not rescue it
-  (Bertrand, Duflo & Mullainathan 2004: false positives in up to 45% of placebo tests with few
-  groups).
-- **Do not propose stepped wedge.** At one-section-per-condition scale it collapses into a weaker
-  crossover.
-- **Do not propose framing the study as artifact-evaluation-primary with the experiment secondary.**
-  Rejected by the user; the experiment is the primary contribution.
-- **Do not rank the leaderboard on points.** `lib/games/registry.ts:6-8` — every points value is a
-  placeholder pending Prof. Singh's sign-off — and crossword's time bonus is confounded with Factor A
-  (`DECISIONS.md`). Do not use `events.net_after`: it is derived from a client-supplied value and is
-  informational only.
-- **Do not merge `EXPERIMENTAL_ARMS` and `LIVE_EXPERIMENTAL_ARMS` back together.** They look
-  redundant and are not: the first is what the database accepts (including legacy `time-generous`,
-  which three live rows carry), the second is the two-way draw. Merged, the draw silently becomes
-  three-way and every cell count is wrong with all tests still green.
-- **Do not add a `default` to `course_enrollments.comparison_arm`.** It would enrol every pre-pilot
-  row and every T-808 test pupil into the control group with no draw behind them.
-- **Do not add `required` attributes to the signup form's date-of-birth or gender controls.** A bare
-  `required` there made the whole form silently unsubmittable until 20 Aug. `tests/student-profile.test.ts`
-  guards this.
-- MRT / micro-randomised trials were researched and set aside: strongest statistically, but estimates
-  only proximal effects and cannot run alongside the crossover-style manipulation. Notes exist in
-  `docs/literature/2026-08-31_within-subject-and-staged-designs.md` if it is ever revisited.
+- **Do not test signup against PRODUCTION and conclude the local code works.** This trap was hit this
+  session: a signup on the live site claimed `T808C8` and returned `comparison_arm` NULL, which looked
+  like a bug but was simply production running the last pushed commit. Test unpushed code against a
+  LOCAL dev server pointed at the same DB.
+- **Do not fail the submission when the arm cannot be resolved.** Considered and rejected — see the
+  decision above. Keep the row, mark it `'unresolved'`.
+- **Do not delete the `wordle` or `fill-blanks` registry entries.** Hidden is not the same as deleted;
+  see the decision above.
+- **Do not "fix" the `/api/auth/me` asymmetry by adding `comparison_arm` to it.** It is deliberate.
+- **Do not filter the dashboard tile grid on `playable`.** Only on `enabled`. A test pins this.
+- **Do not merge `EXPERIMENTAL_ARMS` and `LIVE_EXPERIMENTAL_ARMS`**, and do not add a `default` to
+  `course_enrollments.comparison_arm`. Both destroy a cell of the factorial silently.
+- **Do not trust a green test run on this code as evidence the SQL executes.** Most of the new tests
+  are source-text regex assertions and were called out as such by two reviews. The end-to-end run
+  described above is the actual evidence.
+- Everything in the previous checkpoint's "Do not redo" still stands: no crossover, no section-level
+  assignment, no stepped wedge, no artifact-evaluation-primary framing, no leaderboard ranked on
+  points, no `events.net_after` as a real measure.

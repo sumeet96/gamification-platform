@@ -3093,3 +3093,103 @@ pass while the UI is broken.
 **Content shape at that date.** Crossword: 3 boards, pooled across every deck rather than bound to
 one (`scope='subject'`, `source_id` null; §37). Connections: 3 boards plus 6 auto-proposed draft
 groups awaiting human assembly, held as `connection_groups` rows unlinked to any board.
+
+## 48. Factor B starts randomising, and three things that looked fine (1 Sep 2026)
+
+Package P3 shipped: `comparison_arm` is drawn at both enrollment sites, written in the same CTE as
+`experimental_arm`, read back off the same row, and deployed. The 2x2 is live at the assignment
+layer. Eight commits, `0a0e2c0..9f36275`. The diff tells that story adequately. What follows is what
+the diff does not record.
+
+### The reviewers disagreed, and the disagreement was the useful part
+
+P3 got an in-house adversarial pass and a Codex second opinion. They reached the same code and
+graded it oppositely.
+
+Codex called it HIGH: `getCurrentStudentArm()` collapses `resolveActiveEnrollment`'s
+`{ok:false, reason:'error'}` into the same `null` that means "never assigned", so a DB error makes a
+`time-tight` student play untimed while their events are labelled `time-tight`. The in-house reviewer
+called it a non-issue, because `lib/game/use-experimental-arm.ts` already funnels a 500, a network
+failure and a `200 {arm:null}` into one inert fallback.
+
+Both were right about different questions. The in-house reviewer was right that **commit `49caa89`
+introduced no regression** — the old 500 and the new `200 {arm:null}` produce identical client state,
+which I confirmed by reading all three paths. Codex was right that the **underlying defect is real**,
+and it was pre-existing rather than new. Grading it as "not a regression" and grading it as "not a
+problem" are not the same judgement, and only reading the code settled which was which.
+
+The fix that followed found the defect was worse than either reviewer's framing: a second review pass
+located it at **five** endpoints, and those are the ones that write `events` — the deliverable. The
+Start-button gate was the least important instance.
+
+### The reviewer recommended the wrong fix, and AGENTS.md said so
+
+For those five endpoints the reviewer recommended failing closed: reject the submission with a 500
+rather than log a guessed lever. That is wrong here, and the project had already written down why —
+"an over-rejecting validator is not automatically the safe direction... the fifth dropped event rows
+rather than keeping them anonymously." Rejecting loses the student's answer AND the row.
+
+Put to the user, who chose: keep the row, mark the lever `'unresolved'`, retry first. `events.lever`
+is now a three-value vocabulary (`DECISIONS.md`). The general rule that fell out of it is worth
+carrying: **never let a student PLAY under a guessed condition; never DROP a row already collected.**
+Those two clauses point in opposite directions and each governs a different half of the app.
+
+### The consent copy was describing a study that no longer exists
+
+The previous checkpoint flagged one consent gap: Factor B was undisclosed. The larger problem was not
+on anyone's list. `/about#data` still said the timed games "come in two settings, one of which gives
+you roughly twice as long as the other" — the tight-vs-generous dose. Factor A became
+timer-vs-no-timer on 31 Aug, so half of students get no countdown at all. Every reader of that page
+was consenting to a description of a study that had been replaced.
+
+Corrected along with Factor B's disclosure. One error was made and caught in the drafting: the first
+version said classmates see your standing "if you are in the half that sees it". False — the peer pool
+is scoped by course and time stratum, not by `comparison_arm`, so a student who never sees a standing
+still feeds everyone else's. Consent has to describe whose data goes IN, not only who gets to look.
+
+### Testing production told us nothing about the code we were about to ship
+
+The user ran a live signup as `T808C8` to derisk the push and reported no issue. The database showed
+the enrollment with `comparison_arm` NULL. That looked like the new code failing. It was not:
+production was running the last pushed commit, and all eight commits were local. The test exercised
+the old code and proved only that production worked.
+
+Two lessons. **Unpushed code is tested against a local dev server pointed at the same database, not
+against the deployed site** — the recipe is in `docs/CURRENT_STATE.md`. And the reserved test pupil is
+the right instrument for it: `scripts/reset-test-pupil.mjs --course 8 --apply` frees the roll number,
+so the same signup can be run repeatedly. Re-run properly, it produced `A=time-off  B=comparison-hidden`
+— both control-side values, stored as distinct strings rather than collapsing to NULL, which is the
+single most useful result the test could have returned.
+
+A smaller trap on the way: `npm run dev` reported "Port 3000 is in use... using 3001", and a stale
+dev server from an earlier session was still answering on 3000 with old code. It served a `307` for
+`/about` and briefly looked like the public-route allowlist was broken. Read the port the dev server
+actually prints.
+
+### Tests that pin syntax instead of behaviour
+
+Nearly every test written for P3 is a `readFileSync` + `assert.match` source-text assertion, because
+the routes import `next/server` and cannot load under plain `node --test`. Both reviews said plainly
+that a green run is therefore near-zero evidence the SQL executes. One of them broke on a refactor
+that preserved the behaviour it guarded — it pinned `const arm = await getCurrentStudentArm()`, the
+assignment syntax, and a `Promise.all` change made it fail while the property still held. Relaxed to
+pin the call, plus a new assertion that the call sits inside the route's try/catch. A second one
+failed because `indexOf` found the function name in a header COMMENT before the code; scope such a
+search to the block you mean.
+
+The convention is defensible given the harness, but it is worth naming what it buys: these tests
+catch a deletion, not a defect. The end-to-end signup is what actually verified P3.
+
+### Also this session
+
+- `/api/auth/me`'s multi-course ordering bug, fixed by deduplicating onto `getCurrentStudentArm()`
+  rather than adding an `ORDER BY` — the naive fix still disagrees with `resolveActiveEnrollment`.
+- The superseded "overlays must be identical across every arm" rule now carries in-place pointers in
+  both `DECISIONS.md` and this file (§ 4 Aug). The 31 Aug ruling had scoped it, but 470 lines away.
+- The dashboard renders only ENABLED registry entries; `fill-blanks` and `wordle` no longer show.
+  The entries stay — `GuessCountPoints` exists solely for wordle, and `LeverSupport`'s doc comment
+  cites wordle's `'none'` entry as the precedent crossword's `'time'` case generalises from.
+- **Known gap, deliberately left:** on a normal solved crossword, a lookup failure still returns 503
+  and drops the row, contradicting the rule above. Pre-existing; closing it means adopting the
+  anonymous-downgrade pattern in scoring code. Recorded in `DECISIONS.md` so it is not rediscovered
+  as a surprise.
