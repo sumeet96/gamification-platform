@@ -604,22 +604,38 @@ actually scored against), independent of the arm lookup made again at completion
 stop the time bonus decaying at all — a scoring *advantage* the student did not earn — which is a worse
 outcome than an uncertain lever label. Only the lever value is uncertain there; the time window is not.
 
-**KNOWN GAP: crossword's normal (solved-board) complete still drops the row.** Found by a
-second-opinion review, 1 Sep 2026. `resolveCurrentStudentCourseId()` and `getCurrentStudentArmResult()`
-both go through the same `cache()`-wrapped `resolveActiveEnrollment()`, so within one request they
-share a single outcome. On the normal-complete branch a lookup failure therefore hits the PRE-EXISTING
-`503` early return (`app/api/crossword/submit/route.ts:599-607`) and never reaches the `'unresolved'`
-write below it. The marker is only actually reachable there on the abandon-retry branch. The other
-three writers (`answer`, `match/submit`, `word/answer`) have no such early return -- they downgrade to
-an anonymous write and fall through -- so their `'unresolved'` path is genuinely live.
+**GAP CLOSED (1 Sep 2026, `8e60821`): crossword's normal (solved-board) complete no longer needs to
+drop the row on the first transient failure.** Found by a second-opinion review the same day.
+`resolveCurrentStudentCourseId()` and `getCurrentStudentArmResult()` both go through the same
+`cache()`-wrapped `resolveActiveEnrollment()`, so within one request they share a single outcome. On
+the normal-complete branch a lookup failure therefore hit the PRE-EXISTING `503` early return
+(`app/api/crossword/submit/route.ts`) on the very first attempt and never reached the `'unresolved'`
+write below it — the interactive path had exactly one try no matter what, because the second call in
+the same request would just replay the memoized rejection.
 
-So the rule above ("never DROP a row already collected") holds at four of the five write paths, and
-NOT at crossword's most common one. Nothing is corrupted or mislabeled -- the 503 is idempotent and the
-client can retry -- but a row can still be lost there if the retry also fails. This is pre-existing
-behaviour that predates the fix, left unchanged deliberately: closing it means making the crossword
-complete path adopt the anonymous-downgrade pattern, which has its own recorded hazard (anonymised rows
-never reach their own numerator), and that is a scoring change deserving its own package rather than a
-tail-end edit to this one. Recorded here so the gap is not rediscovered as a surprise.
+**The paragraph originally here prescribed the wrong fix.** It said closing this "means making the
+crossword complete path adopt the anonymous-downgrade pattern," and that would have been a
+regression, not a fix: crossword's `board_complete` rows are read back student_id-filtered by both
+`resolveCrosswordTimeWindowSeconds` (`lib/games/crossword-lever.ts`) and `check_spent`/`board_served`
+in `lib/games/crossword-serve-anchor.ts`. A null-attributed row is invisible to both and corrupts the
+time-dose record and the check-budget gate — worse than the row loss it would have been trading away.
+The route's own comments already said this before the KNOWN GAP paragraph was written.
+
+The actual fix was narrower and needed no schema or scoring change: one genuine retry via the
+existing `resolveActiveCourseIdUncached()` (already used on the abandon path) before the 503,
+bypassing the `cache()` memoization that gave the interactive path exactly one attempt. On retry
+success the row is written with FULL attribution, `student_id` intact. On retry failure it returns
+the byte-identical 503 as before and still drops the row — this does not fall back to anonymising,
+for the read-back reason above.
+
+Net effect: `lever: 'unresolved'` is now reachable on a normal solved-board complete, on a row that
+keeps its `student_id`, via the still-memoized `getCurrentStudentArmResult()`. The rule above ("never
+DROP a row already collected") now holds at all five write paths in the ordinary case. **Residual, not
+eliminated:** the row is still dropped if the retry also fails — this narrows the failure window, it
+does not guarantee a row. Reviewed adversarially; the reviewer mutation-tested the new assertions by
+reintroducing the anonymise bug and confirming they fail against it. `npx tsc --noEmit` clean, 783/783
+tests pass. Detail: `HANDOFF.md` § "The crossword 503 gap closes, and the KNOWN GAP paragraph's own
+prescription was wrong".
 
 **`app/api/crossword/board/route.ts` (GET) is not part of this fix.** It never writes `events.lever` —
 its arm lookup only resolves `timeDose`, snapshotted into `time_limit` on `board_token_issued`, and its
@@ -627,3 +643,11 @@ existing, deliberate contract (documented in `lib/auth/current-student.ts`) is t
 base (tight) window rather than ever block serving a board. That fallback is already the safe direction
 (the strictest dose, never a live or generous one the student didn't earn) whether the cause is "no
 arm" or "lookup failed," so there is no `'none'`/`'unresolved'` ambiguity to resolve there.
+
+**Open item, found 1 Sep 2026 during the gap closure above and deliberately not fixed here:
+`'unresolved'` is enforced by nothing.** `Lever` in `lib/game/engine.ts` is typed
+`'adaptive' | 'time' | 'none'` — `'unresolved'` is a runtime-only string literal, written by hand at
+each of the four event-writing routes named at the top of this entry, and `events.lever` is plain
+`text` with no CHECK constraint (`db/schema.sql:88`). Nothing stops a fifth write path, or a typo at
+one of the existing four, from landing a fourth, unrecognised string silently in the research
+dataset. No package proposed yet.

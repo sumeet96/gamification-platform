@@ -3189,7 +3189,54 @@ catch a deletion, not a defect. The end-to-end signup is what actually verified 
 - The dashboard renders only ENABLED registry entries; `fill-blanks` and `wordle` no longer show.
   The entries stay — `GuessCountPoints` exists solely for wordle, and `LeverSupport`'s doc comment
   cites wordle's `'none'` entry as the precedent crossword's `'time'` case generalises from.
-- **Known gap, deliberately left:** on a normal solved crossword, a lookup failure still returns 503
-  and drops the row, contradicting the rule above. Pre-existing; closing it means adopting the
-  anonymous-downgrade pattern in scoring code. Recorded in `DECISIONS.md` so it is not rediscovered
-  as a surprise.
+- **Known gap, deliberately left, closed the next day:** on a normal solved crossword, a lookup
+  failure still returned 503 and dropped the row, contradicting the rule above. Closed in `8e60821`
+  by a retry, not the anonymous-downgrade pattern first assumed — see § 49 below.
+
+## 49. The crossword 503 gap closes, and the KNOWN GAP paragraph's own prescription was wrong (1 Sep 2026)
+
+§48 recorded a known gap: on a normal solved-board crossword complete, a transient course-resolution
+failure returned 503 and dropped the `board_complete` row instead of writing it `lever:'unresolved'`
+like the other four event-writing paths. `DECISIONS.md`'s KNOWN GAP paragraph said closing it "means
+making the crossword complete path adopt the anonymous-downgrade pattern" — the same pattern already
+used on crossword's own abandon (fire-and-forget) branch.
+
+That prescription was wrong, and the fix that shipped (`8e60821`) did not follow it. Anonymous
+downgrade would have been a regression specific to crossword: its `board_complete` rows are read back
+student_id-filtered by `resolveCrosswordTimeWindowSeconds` (`lib/games/crossword-lever.ts`) and by
+`check_spent`/`board_served` in `lib/games/crossword-serve-anchor.ts`. A null-attributed row is
+invisible to both and corrupts the time-dose record and the check-budget gate — worse than the row
+loss it would trade away. The route's own comments already said this before the KNOWN GAP paragraph
+was written; the paragraph did not account for it.
+
+The actual cause was narrower than "needs anonymous downgrade": `resolveCurrentStudentCourseId()` is
+`cache()`-wrapped, so a second call within the same request replays the memoized rejection instead of
+trying again — the interactive path had exactly one attempt no matter what. The abandon path had
+already worked around this with `resolveActiveCourseIdUncached()`. The fix adds one such retry on the
+interactive path before the 503. On retry success the row is written with FULL attribution,
+`student_id` intact. On retry failure it returns the byte-identical 503 as before and still drops the
+row — no fallback to anonymising, for the read-back reason above.
+
+Net effect: `lever:'unresolved'` is now reachable on a normal solved-board complete, via the
+still-memoized `getCurrentStudentArmResult()`, on a row that keeps its `student_id`. The three sibling
+`if`s in the route became an if/else-if chain, because the first branch can now fall through on retry
+success; without that change a successful retry would have landed in the trailing `else` and null
+`student_id` — checked deliberately rather than assumed.
+
+Reviewed adversarially. The reviewer mutation-tested the new assertions by reintroducing the
+anonymise bug (nulling `student_id` on retry success) and confirming the tests fail against it —
+evidence the assertions actually pin the behaviour rather than just the syntax, the trap §48 named a
+few sections up. `npx tsc --noEmit` clean, 783/783 tests pass.
+
+**Residual, stated plainly: the gap narrows, it does not close to zero.** If the retry ALSO fails,
+the row is still dropped and the 503 still returns. `DECISIONS.md`'s KNOWN GAP paragraph is rewritten
+in place to record this as closed and to correct its own former prescription, rather than adding a
+reversal entry — the underlying ruling ("never DROP a row already collected", `'unresolved'` as a
+distinct third value) is unchanged and is now better satisfied, not reversed.
+
+**Open item found during this work, not fixed:** `'unresolved'` is enforced by nothing.
+`lib/game/engine.ts`'s `Lever` type is `'adaptive' | 'time' | 'none'` — `'unresolved'` is a
+runtime-only string literal written by hand at four event-writing routes, and `events.lever` is plain
+`text` with no CHECK constraint (`db/schema.sql:88`). A typo at a fifth write path, or at one of the
+existing four, would land silently in the research dataset. Recorded in `DECISIONS.md` at the end of
+the three-value-vocabulary entry; no package proposed yet.

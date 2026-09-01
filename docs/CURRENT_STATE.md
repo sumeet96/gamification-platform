@@ -87,6 +87,12 @@ node --env-file=.env.local scripts/reset-test-pupil.mjs --course 8 --apply
   an enabled game with no route is a misconfiguration that must stay visible as a dead tile.
 - **Pushed despite the consent copy being unapproved**, because production was describing a study
   that no longer exists, which is strictly worse than unapproved-but-accurate copy.
+- **The crossword `503` gap (formerly action 3 here) is closed, `8e60821`, 1 Sep 2026.** Not by the
+  anonymous-downgrade pattern this file previously pointed to — that would have corrupted the
+  time-dose record and check-budget gate on read-back — but by a retry via
+  `resolveActiveCourseIdUncached()` before the 503, working around `resolveCurrentStudentCourseId()`'s
+  `cache()` memoization. Residual: the row is still dropped if the retry also fails. Detail:
+  `DECISIONS.md` § "`events.lever` is a three-value vocabulary"; `HANDOFF.md` § 49.
 
 ## Open questions / blocked on
 
@@ -110,10 +116,6 @@ node --env-file=.env.local scripts/reset-test-pupil.mjs --course 8 --apply
 2. **When his decks arrive: create the Business Gamification course and roster, then immediately test
    the join route** using the recipe above against the new course, and confirm `comparison_arm` is
    non-NULL on a joined enrollment. This is the last unexercised path in P3.
-3. **Decide the crossword `503` gap** — on a normal solved-board complete, a lookup failure still
-   drops the row, contradicting the rule chosen this session. Documented under "KNOWN GAP" in
-   `DECISIONS.md` § "`events.lever` is a three-value vocabulary". Closing it means adopting the
-   anonymous-downgrade pattern in `app/api/crossword/submit/route.ts`; that is its own package.
 
 ## Do not redo
 
