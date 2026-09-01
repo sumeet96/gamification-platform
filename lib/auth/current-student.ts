@@ -284,10 +284,11 @@ export const resolveCurrentStudentCourseId = cache(
 
 /** The active course id, resolved WITHOUT React's per-request cache.
  *
- *  Exists for exactly one caller: app/api/crossword/submit/route.ts's abandon
- *  path, which needs a genuine second attempt after a transient Neon failure.
- *  Every cached export above would hand that retry the SAME memoized rejection
- *  instantly, so it has to run its own query.
+ *  Has two callers, both in app/api/crossword/submit/route.ts: the abandon
+ *  path, and the interactive-complete path's pre-503 retry -- both need a
+ *  genuine second attempt after a transient Neon failure. Every cached export
+ *  above would hand that retry the SAME memoized rejection instantly, so it
+ *  has to run its own query.
  *
  *  It lives here rather than being inlined at that call site -- which is what it
  *  used to be -- because the ordering below is what decides which of a student's

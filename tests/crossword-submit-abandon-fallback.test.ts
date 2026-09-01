@@ -49,8 +49,15 @@ test('the abandon signal is derived from kind + terminal_reason, not a made-up c
 })
 
 test("'check' and the interactive 'solved' path still hard-503 on a transient course-resolution error", () => {
+  // Widened from {0,700} (1 Sep 2026): the interactive path now makes one
+  // genuine resolveActiveCourseIdUncached() retry before giving up (see the
+  // test below), which pushed the eventual `status: 503` further from the
+  // branch's opening brace. This test's job was never "503 immediately, no
+  // retry" -- it is "still 503s if resolution never succeeds" -- so widening
+  // the window is not softening the assertion, it is de-coupling it from a
+  // retry-block length it never meant to constrain.
   assert.match(src,
-    /if \(courseResult\.reason === 'error' && !isAbandonComplete\) \{[\s\S]{0,700}status: 503 \}\)/,
+    /if \(courseResult\.reason === 'error' && !isAbandonComplete\) \{[\s\S]{0,2200}status: 503 \}\)/,
     `${ROUTE} must still return 503 when the failure is not on the abandon path -- 'check' and ` +
     `completeBoard('solved') both await the response and can retry.`)
 })
@@ -110,6 +117,32 @@ test('a still-failed abandon-path retry nulls student_id, never leaving student_
   assert.match(body, /if \(retryCourseId\) \{\s*courseId = retryCourseId\s*\} else \{[\s\S]*?studentIdForInsert = null/,
     'on a failed retry, courseId must stay null (its declared default) AND studentIdForInsert must be ' +
     "nulled in the same branch -- db/032's CHECK forbids student_id set with course_id null")
+})
+
+test("the interactive path retries via resolveActiveCourseIdUncached before 503-ing, and never nulls student_id", () => {
+  // Companion fix (1 Sep 2026): the interactive path used to hard-503 on the
+  // FIRST transient failure, because resolveCurrentStudentCourseId() is
+  // cache()-wrapped and a same-request second call would just replay the
+  // memoized rejection -- so it never even attempted a real retry. It now
+  // makes one genuine attempt via the same uncached resolver the abandon path
+  // uses, but -- unlike the abandon path -- must NEVER fall back to nulling
+  // studentIdForInsert: board_complete rows on this path are read back
+  // student_id-filtered by resolveCrosswordTimeWindowSeconds and by
+  // check_spent/board_served in crossword-serve-anchor.ts, so an anonymous
+  // row would be invisible to both and corrupt the time-dose record and the
+  // check-budget gate. A still-failed retry must still 503, exactly as before.
+  const block = src.match(/if \(courseResult\.reason === 'error' && !isAbandonComplete\) \{([\s\S]*?)\n      \} else if/)
+  assert.ok(block, `${ROUTE} must have the non-abandon hard-fail branch`)
+  const body = block![1]
+  assert.match(body, /resolveActiveCourseIdUncached\(/,
+    'the interactive path must retry via the uncached resolver before giving up')
+  assert.doesNotMatch(body, /await resolveCurrentStudentCourseId\(\)/,
+    'a second call to the cache()-wrapped resolver would just replay the same memoized rejection')
+  assert.doesNotMatch(body, /studentIdForInsert = null/,
+    'the interactive path must never anonymise on a failed retry -- that is deliberately the abandon ' +
+    "path's behaviour only; here the row must be dropped (503) rather than written unattributed")
+  assert.match(body, /if \(retryCourseId\) \{\s*courseId = retryCourseId\s*\} else \{[\s\S]*?status: 503/,
+    'on a failed retry the branch must still return 503, unchanged from the pre-fix behaviour')
 })
 
 test("'no-session' stays an unconditional hard 401, not gated by the abandon signal", () => {

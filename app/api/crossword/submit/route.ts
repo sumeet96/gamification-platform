@@ -597,15 +597,40 @@ export async function POST(req: Request) {
         return Response.json({ ok: false, error: 'cannot attribute event to a course', reason: courseResult.reason }, { status: 401 })
       }
       if (courseResult.reason === 'error' && !isAbandonComplete) {
-        console.error('crossword/submit: transient course-resolution failure, refusing to orphan a student_id-keyed crossword event', {
+        // One genuine retry before giving up. resolveCurrentStudentCourseId()
+        // is wrapped in React's cache() (lib/auth/current-student.ts), so a
+        // second call in this same request would return the SAME memoized
+        // rejection instantly -- the interactive path would get exactly one
+        // attempt no matter how many times it "retried". An independent,
+        // uncached query is the only way to actually try again.
+        //
+        // This must NEVER fall back to nulling studentIdForInsert the way the
+        // abandon branch below does. This board_complete row is read back
+        // student_id-filtered by resolveCrosswordTimeWindowSeconds
+        // (lib/games/crossword-lever.ts) and by check_spent/board_served in
+        // lib/games/crossword-serve-anchor.ts -- a null-attributed row is
+        // invisible to both and corrupts the time-dose record and the
+        // check-budget gate. If the retry also fails, drop the row (503, the
+        // client retries) exactly as before rather than writing a corrupting
+        // anonymous one.
+        console.warn('crossword/submit: transient course-resolution failure, retrying once before refusing to orphan a student_id-keyed crossword event', {
           student_id: studentIdForInsert,
-          reason: courseResult.reason,
           session_id: sessionId,
           board_id: tokenPayload.boardId,
         })
-        return Response.json({ ok: false, error: 'failed to resolve course, please retry', reason: courseResult.reason }, { status: 503 })
-      }
-      if (courseResult.reason === 'error' && isAbandonComplete) {
+        const retryCourseId = await resolveActiveCourseIdUncached(studentIdForInsert)
+        if (retryCourseId) {
+          courseId = retryCourseId
+        } else {
+          console.error('crossword/submit: transient course-resolution failure, refusing to orphan a student_id-keyed crossword event', {
+            student_id: studentIdForInsert,
+            reason: courseResult.reason,
+            session_id: sessionId,
+            board_id: tokenPayload.boardId,
+          })
+          return Response.json({ ok: false, error: 'failed to resolve course, please retry', reason: courseResult.reason }, { status: 503 })
+        }
+      } else if (courseResult.reason === 'error' && isAbandonComplete) {
         console.warn('crossword/submit: transient course-resolution failure on the abandon (fire-and-forget) path, retrying once before falling back to an anonymous write', {
           student_id: studentIdForInsert,
           session_id: sessionId,
