@@ -169,7 +169,7 @@ for (const { path, leverVar, timeLimitVar } of ROUND_BASED_ROUTES) {
     )
     assert.match(
       src,
-      new RegExp(`const resolvedArm = armResult\\.ok\\s*\\n\\s*\\? \\{ lever: resolveArmLever\\(armResult\\.arm\\), timeDose: resolveArmTimeDose\\(armResult\\.arm\\) \\}\\s*\\n\\s*: null\\s*\\n\\s*const ${leverVar} = resolvedArm\\?\\.lever \\?\\? 'unresolved'`),
+      new RegExp(`const resolvedArm = armResult\\.ok\\s*\\n\\s*\\? \\{ lever: resolveArmLever\\(armResult\\.arm\\), timeDose: resolveArmTimeDose\\(armResult\\.arm\\) \\}\\s*\\n\\s*: null\\s*\\n\\s*const ${leverVar}(?:: EventLever)? = resolvedArm\\?\\.lever \\?\\? 'unresolved'`),
       `${path} must derive ${leverVar} from resolvedArm?.lever ?? 'unresolved', so a failed lookup (resolvedArm === null) writes 'unresolved' rather than defaulting to resolveArmLever's own 'none'`
     )
   })
@@ -193,7 +193,7 @@ test("app/api/crossword/submit/route.ts: board_complete's lever also falls back 
   )
   assert.match(
     src,
-    /const boardCompleteArmResult = await getCurrentStudentArmResult\(\)\s*\n\s*const boardCompleteLever = boardCompleteArmResult\.ok \? resolveArmLever\(boardCompleteArmResult\.arm\) : 'unresolved'/,
+    /const boardCompleteArmResult = await getCurrentStudentArmResult\(\)\s*\n\s*const boardCompleteLever(?:: EventLever)? = boardCompleteArmResult\.ok \? resolveArmLever\(boardCompleteArmResult\.arm\) : 'unresolved'/,
     "crossword/submit's board_complete row must write lever:'unresolved' on a lookup error"
   )
 })

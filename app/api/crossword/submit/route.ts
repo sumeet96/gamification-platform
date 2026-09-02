@@ -3,6 +3,7 @@ import { getSql } from '@/lib/db/client'
 import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
 import { getCurrentStudent, getCurrentStudentArmResult, resolveActiveCourseIdUncached, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever } from '@/lib/game/experimental-arm'
+import type { EventLever } from '@/lib/game/engine'
 import {
   readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS,
 } from '@/lib/auth/board-token'
@@ -852,6 +853,9 @@ export async function POST(req: Request) {
     // math (see this file's 'complete' branch below, the ONE place the time
     // lever is actually resolved and applied), so 'none' stays accurate for
     // check_spent even though board_complete now genuinely writes 'time'.
+    // Pulled into a typed const (not inlined in the insert below) so the
+    // literal is checked against EventLever rather than inferred as `string`.
+    const checkSpentLever: EventLever = 'none'
     //
     // `corrected_cell_count`/`corrected_cells` (db/017) record how much and
     // where a HARD check's auto-correction actually revealed (always 0/[] on
@@ -877,7 +881,7 @@ export async function POST(req: Request) {
            question_id, board_id, content_item_id, is_correct, adapt_granularity, time_taken_ms,
            corrected_cell_count, corrected_cells, check_ordinal, check_tier, check_anchor_nonce)
         values
-          (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'check_spent', 'crossword', ${null}, 'none', ${round},
+          (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'check_spent', 'crossword', ${null}, ${checkSpentLever}, ${round},
            ${tokenPayload.nonce}, ${tokenPayload.boardId}, ${contentItemId}, ${correct}, 'board', ${timeTakenMs},
            ${correctedCells.length}, ${JSON.stringify(correctedCells)}::jsonb, ${checkOrdinal}, ${tier},
            ${anchor.nonce})
@@ -1019,7 +1023,7 @@ export async function POST(req: Request) {
   // stop the bonus decaying at all, a scoring ADVANTAGE, not a safe default.
   // Only the lever LABEL is uncertain on a lookup failure.
   const boardCompleteArmResult = await getCurrentStudentArmResult()
-  const boardCompleteLever = boardCompleteArmResult.ok ? resolveArmLever(boardCompleteArmResult.arm) : 'unresolved'
+  const boardCompleteLever: EventLever = boardCompleteArmResult.ok ? resolveArmLever(boardCompleteArmResult.arm) : 'unresolved'
   //
   // FIFTH FIX (9 Aug 2026, escalated review, HIGH finding): `question_id`
   // below is `anchor.nonce`, NOT `tokenPayload.nonce` -- this used to key

@@ -8,6 +8,7 @@ import { readBoardToken } from '@/lib/auth/board-token'
 import { resolveWordTokenAnchor, ITEM_TOKEN_TTL_SECONDS } from '@/lib/games/word-token-anchor'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
+import type { EventLever } from '@/lib/game/engine'
 
 const WORD_GAME_TYPE = 'choose-word'
 
@@ -330,7 +331,7 @@ export async function POST(req: Request) {
   const resolvedArm = armResult.ok
     ? { lever: resolveArmLever(armResult.arm), timeDose: resolveArmTimeDose(armResult.arm) }
     : null
-  const lever = resolvedArm?.lever ?? 'unresolved'
+  const lever: EventLever = resolvedArm?.lever ?? 'unresolved'
   // `null` whenever the arm lookup itself failed (`resolvedArm === null`):
   // resolveRoundLeverTimeLimit needs a real Lever, and an unresolved arm has
   // none to give it, so this skips straight to null rather than guess a time

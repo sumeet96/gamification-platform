@@ -5,6 +5,7 @@ import { attributeStudent, insertAnswerAtomic } from '@/lib/game/answer-commit'
 import { getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
+import type { EventLever } from '@/lib/game/engine'
 
 /** The subset of a committed `question_answered` row this route needs to
  *  reconstruct the response an earlier, successful commit already returned.
@@ -190,7 +191,7 @@ export async function POST(req: Request) {
   const resolvedArm = armResult.ok
     ? { lever: resolveArmLever(armResult.arm), timeDose: resolveArmTimeDose(armResult.arm) }
     : null
-  const serverLever = resolvedArm?.lever ?? 'unresolved'
+  const serverLever: EventLever = resolvedArm?.lever ?? 'unresolved'
 
   // The answer key, looked up server-side only -- never trusted from the client.
   let answerIndex: number | null = null

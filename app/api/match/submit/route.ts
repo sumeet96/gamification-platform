@@ -3,6 +3,7 @@ import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
 import { getCurrentStudent, getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
+import type { EventLever } from '@/lib/game/engine'
 import { readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
 import { getGame } from '@/lib/games/registry'
 import { BOARD_SIZE, boardSucceeded, scoreBoard, type BoardPair } from '@/lib/games/match'
@@ -365,7 +366,7 @@ export async function POST(req: Request) {
   const resolvedArm = armResult.ok
     ? { lever: resolveArmLever(armResult.arm), timeDose: resolveArmTimeDose(armResult.arm) }
     : null
-  const lever = resolvedArm?.lever ?? 'unresolved'
+  const lever: EventLever = resolvedArm?.lever ?? 'unresolved'
   // `null` whenever the arm lookup itself failed (`resolvedArm === null`):
   // resolveRoundLeverTimeLimit needs a real Lever, and an unresolved arm has
   // none to give it, so this skips straight to null rather than guess a time

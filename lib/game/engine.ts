@@ -15,6 +15,32 @@
 export type Mode = 'rapid' | 'normal' | 'none'
 export type Lever = 'adaptive' | 'time' | 'none'
 
+/** What may legally be written to `events.lever` (DECISIONS.md "`events.lever`
+ *  is a three-value vocabulary, not two", 1 Sep 2026) -- NOT the same set as
+ *  `Lever` above, and deliberately not merged into it. `Lever` is the
+ *  GAMEPLAY concept resolveLever()/advanceLeverState() operate on; AGENTS.md
+ *  requires every game consume resolveLever() and never branch on
+ *  config.lever itself, and widening Lever to include 'unresolved' would
+ *  make that a value game code could legally receive and act on. It isn't
+ *  one: 'unresolved' never describes a student's condition, only the
+ *  event-log write boundary's own uncertainty about it at the moment one row
+ *  is written.
+ *
+ *  - `'none'` means the student genuinely has no arm -- no enrollment, or
+ *    the legacy `'none'` value. Cleanly excludable from analysis.
+ *  - `'unresolved'` means the arm lookup itself failed and the write path
+ *    could not find out. Also excluded at analysis, but for a different
+ *    reason, and must never be collapsed into `'none'` -- doing so would
+ *    make a transient DB error indistinguishable from a genuinely-unassigned
+ *    student and silently count a lookup failure as the control group.
+ *
+ *  Use this type ONLY to annotate the value handed to the `events` insert at
+ *  the four write sites (`app/api/answer/route.ts`,
+ *  `app/api/match/submit/route.ts`, `app/api/word/answer/route.ts`,
+ *  `app/api/crossword/submit/route.ts`). Never use it for gameplay
+ *  branching -- that stays on `Lever`. */
+export type EventLever = Lever | 'unresolved'
+
 export interface GameConfig {
   mode: Mode
   lever: Lever
