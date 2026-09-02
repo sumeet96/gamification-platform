@@ -85,7 +85,11 @@ create table if not exists events (
   event_type        text not null,                    -- session_start | round_start | question_answered | round_continue | round_stop
   game_type         text,                             -- 'quiz' (future: crossword, word-search, ...)
   mode              text,                             -- rapid | normal
-  lever             text,                             -- adaptive | time
+  lever             text,                             -- adaptive | time | none | unresolved -- see
+                                                        -- events_lever_check below (db/041) for the
+                                                        -- full vocabulary; 'none' (genuinely
+                                                        -- unassigned/no lever) and 'unresolved'
+                                                        -- (arm lookup failed) must never be collapsed
   round             int,
   question_id       text,
   difficulty_level  int,
@@ -233,6 +237,31 @@ begin
     alter table events
       add constraint events_adapt_granularity_check
       check (adapt_granularity is null or adapt_granularity in ('item', 'board'));
+  end if;
+end $$;
+
+-- db/041_add_lever_check.sql: events.lever's vocabulary was settled 1 Sep
+-- 2026 (DECISIONS.md, "events.lever is a three-value vocabulary, not two")
+-- but nothing enforced it until this constraint. Four values (plus NULL):
+-- 'adaptive' (parked lever, not dead -- AGENTS.md -- reachable via the Lever
+-- type even though no live arm maps to it today), 'time', 'none' (genuinely
+-- no lever -- Connections always, or an arm resolving to 'time-off'/
+-- unassigned), and 'unresolved' (the arm LOOKUP ITSELF failed server-side --
+-- the four scoring routes' `resolvedArm?.lever ?? 'unresolved'` fallback).
+-- 'none' and 'unresolved' must never be collapsed -- "genuinely unassigned"
+-- and "we could not find out" are different rows for analysis. See that
+-- file for the full write-up and the write-path inventory that justifies
+-- this exact four-value list.
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'events_lever_check'
+      and conrelid = 'events'::regclass
+  ) then
+    alter table events
+      add constraint events_lever_check
+      check (lever is null or lever in ('adaptive', 'time', 'none', 'unresolved'));
   end if;
 end $$;
 

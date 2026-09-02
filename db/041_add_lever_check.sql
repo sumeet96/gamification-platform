@@ -1,0 +1,143 @@
+-- Migration 041: events_lever_check CHECK constraint -- enforces the
+-- three-value-plus-null vocabulary events.lever was already supposed to
+-- carry (DECISIONS.md, "events.lever is a three-value vocabulary, not two",
+-- 1 Sep 2026) but that nothing in the schema actually enforced. events.lever
+-- is plain `text` today (db/schema.sql), so a typo in a future write path
+-- would land silently in the research dataset -- the paper's deliverable.
+--
+-- THE FOUR VALUES
+--
+--   NULL          = this row's event_type doesn't carry a lever concept at
+--                    all (e.g. session_start), or predates the column.
+--   'adaptive'     = the adaptive-difficulty lever. Not reachable from any
+--                    LIVE experimental arm today (lib/game/experimental-arm.ts's
+--                    armToLever never returns it -- only 'time-tight' /
+--                    'time-generous' -> 'time' and 'time-off' -> 'none') but
+--                    kept in the Lever type and in this constraint because
+--                    the adaptive lever is PARKED deliberately, not dead
+--                    (AGENTS.md, "the adaptive lever is parked deliberately,
+--                    not dead"). Excluding it here would make a future
+--                    re-activation a migration instead of a code change.
+--   'time'         = the time-pressure lever is active for this row (arm
+--                    resolved to 'time-tight' or 'time-generous').
+--   'none'         = this student/row genuinely has no lever -- either
+--                    Connections (lever: 'none' always, by design, confirmed
+--                    by the user 6 Aug 2026), or an arm that resolved to
+--                    'time-off' or to no assignment at all (resolveArmLever
+--                    on a null arm).
+--   'unresolved'   = the arm LOOKUP ITSELF FAILED server-side (a transient
+--                    Neon error, not a real "no arm" answer) -- the four
+--                    scoring routes (app/api/answer/route.ts,
+--                    app/api/word/answer/route.ts, app/api/match/submit/
+--                    route.ts, app/api/crossword/submit/route.ts) all write
+--                    this literal via `resolvedArm?.lever ?? 'unresolved'`
+--                    when getCurrentStudentArmResult() reports a genuine
+--                    failure, per the P4 fix (1 Sep 2026, DECISIONS.md
+--                    "events.lever is a three-value vocabulary") that
+--                    replaced the old getCurrentStudentArm, which collapsed
+--                    a lookup ERROR into the same 'none' a genuinely
+--                    unassigned student gets.
+--
+-- 'none' (genuinely unassigned / no lever by design) and 'unresolved' (we
+-- could not find out) MUST NEVER BE COLLAPSED -- an analysis that treats an
+-- 'unresolved' row as a real control-condition 'none' row would silently
+-- pollute the very group a main effect is computed from. This is the same
+-- "we could not find out" vs "not assigned" distinction AGENTS.md already
+-- holds for time-off vs none and comparison-hidden vs NULL, applied to the
+-- lever label itself.
+--
+-- INVENTORY OF EVERY VALUE ANY WRITE PATH CAN EMIT (verified 2 Sep 2026 by
+-- grepping every insert into events across app/api/**, lib/**,
+-- neon-functions/**, scripts/** and tracing every variable to its source):
+--
+--   NULL         -- every insertEvent() call in app/api/events/route.ts
+--                    whose payload carries no `lever` key (session_start,
+--                    round_offer, board_reported_ambiguous from pages that
+--                    don't set it); GameEvent.lever is `string | null`.
+--   'none'       -- hardcoded literal: CONNECTIONS_CONFIG.lever in
+--                    app/games/connections/page.tsx (client, round_* events
+--                    and board actions); hardcoded literal in
+--                    app/api/connections/submit/route.ts:374 (guess_submitted)
+--                    and app/api/crossword/submit/route.ts:880 (check_spent);
+--                    resolveArmLever(null | 'time-off') in
+--                    lib/game/experimental-arm.ts:127 (armToLever maps
+--                    'time-off' -> 'none', and a null arm also resolves to
+--                    'none') -- reached via useExperimentalArm's UNRESOLVED/
+--                    failure fallback (lib/game/use-experimental-arm.ts:61,100,
+--                    both deliberately 'none', never 'unresolved', because a
+--                    CLIENT-side fetch failure is a UI state, not a scored
+--                    row) and via the server-side `resolvedArm?.lever` shape
+--                    in the four scoring routes when the arm lookup itself
+--                    succeeded and resolved to 'none'.
+--   'time'       -- hardcoded literal: CROSSWORD_CONFIG.lever in
+--                    app/games/crossword/page.tsx (client round_* events);
+--                    resolveArmLever('time-tight' | 'time-generous') in
+--                    lib/game/experimental-arm.ts:127 (armToLever, line 55).
+--   'adaptive'   -- reachable only via the Lever type / GameConfig.lever
+--                    (lib/game/engine.ts:16); no live code path assigns it --
+--                    no experimental arm maps to it (armToLever's switch has
+--                    no case producing it) and no hardcoded GameConfig in the
+--                    codebase sets lever: 'adaptive' today. Included in this
+--                    constraint, not because any row carries it yet, but
+--                    because the type and the parked-lever contract both
+--                    already promise it is a legal value the moment it is
+--                    reactivated.
+--   'unresolved' -- the four `?? 'unresolved'` fallbacks: app/api/answer/
+--                    route.ts:193, app/api/word/answer/route.ts:333,
+--                    app/api/match/submit/route.ts:368,
+--                    app/api/crossword/submit/route.ts:1022. Each fires only
+--                    when getCurrentStudentArmResult() (lib/auth/
+--                    current-student.ts) reports `ok: false` -- a genuine
+--                    lookup failure, never a successful "no arm" result.
+--
+-- No value outside these four (plus NULL) was found on any write path.
+-- resolveArmLever's return type (Lever = 'adaptive' | 'time' | 'none') and
+-- the four routes' literal 'unresolved' fallback together bound every
+-- server-side write; every client-side `lever:` literal in app/games/**/
+-- page.tsx and app/quiz/page.tsx is drawn from the same GameConfig.lever
+-- (Lever) type or from a hardcoded 'none'/'time' string matching a Lever
+-- member. This constraint therefore widens nothing beyond what the code
+-- already emits.
+--
+-- PREFLIGHT (read-only, already run against live Neon, 2 Sep 2026):
+--   select lever, count(*) from events group by lever order by 1;
+--     -- <NULL> 125 | 'none' 62 | 'time' 110  (297 rows total)
+--   select conname from pg_constraint where conrelid = 'events'::regclass;
+--     -- 5 existing CHECK constraints, none named events_lever_check
+-- No existing row violates the constraint below (no 'adaptive', no
+-- 'unresolved', no anything else live), so it is added VALID immediately --
+-- no NOT VALID + VALIDATE split needed, matching the shape every other
+-- small events CHECK in this file uses (events_adapt_granularity_check,
+-- events_check_tier_check, events_group_ordinal_check), not
+-- events_course_attribution's NOT VALID + VALIDATE pair (that one exists
+-- because of an apply-order gate against an in-flight app deploy, which does
+-- not apply here).
+--
+-- IDEMPOTENT
+--
+-- Guarded on pg_constraint by name, so re-running this file after a
+-- successful apply is a no-op.
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'events_lever_check'
+      and conrelid = 'events'::regclass
+  ) then
+    alter table events
+      add constraint events_lever_check
+      check (lever is null or lever in ('adaptive', 'time', 'none', 'unresolved'));
+  end if;
+end $$;
+
+-- Verify after running (read-only, safe to run anytime):
+--
+--   select conname, pg_get_constraintdef(oid) from pg_constraint
+--    where conrelid = 'events'::regclass and conname = 'events_lever_check';
+--     -- expect: CHECK (((lever IS NULL) OR (lever = ANY (ARRAY['adaptive'::text,
+--     -- 'time'::text, 'none'::text, 'unresolved'::text]))))
+--
+--   select lever, count(*) from events group by lever order by 1;
+--     -- expect the same distribution as the preflight above, unchanged --
+--     -- this migration adds no rows and modifies no existing ones.
