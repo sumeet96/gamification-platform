@@ -3160,3 +3160,90 @@ the old `/sync-batch` could never have been timer-driven regardless of what sche
 successful responses, zero errors**, submitted hours earlier. Google ran it to completion and every
 response was discarded, because nothing was registered to collect them. "Scaffolding, not a
 feature", with a bill attached.
+
+## 48. Slice 5 shipped, then three more silent-data-loss bugs found by running it (30–31 Aug 2026)
+
+**A false claim in the previous checkpoint, corrected first.** §47 (via `docs/CURRENT_STATE.md`)
+said the 280 vault items "carry the preview model as `generator_model`". Measured directly against
+`vault-dev`: `generator_model` is NULL for **all 644** `content_items`, live and retired, on every
+path. The column existed; nothing had ever written it. This false line caused a downstream error
+during this session. The pre-existing 644 rows are deliberately left NULL going forward — their
+model is not reliably known, and inventing provenance for research data is worse than a null.
+
+**Slice 5 shipped, commit `06a6ca5`.** `scripts/ingest-vault.ts` gets
+`--source/--zip/--strategy/--resume/--force/--dry-run/--limit`, isolation guard first.
+`restartProcessing()` plus `lib/instructor/reprocess-claim.ts` (`claimSource`, `releaseAsFailed`),
+and a "Restart processing" button in `pdf-uploader.tsx`. **The plan's `TURBO_PASSWORD` override was
+deliberately not built** — there is no `TURBO_PASSWORD` in the tree and batch is not selectable from
+the UI, so "run sync instead of batch" would have been sync-vs-sync. Recorded as a deviation from
+`~/.claude/plans/if-it-is-not-polymorphic-summit.md` so it doesn't get re-added by someone reading
+the plan literally.
+
+**The heartbeat bug.** `processing_updated_at` is the claim token that a stall-detector reads as a
+liveness lease, but it was stamped once at `s3-ok` and never again across a file upload, an
+unbounded poll, and three `generateContent` calls — so a healthy multi-hour run read as `stalled`
+after 5 minutes, and hitting Restart would have started a second concurrent run over the same
+source. Now beats every 60s under a per-path ceiling (PDF 28 min; vault sized from pending item
+count, 45 min floor, 4 h max), and the Gemini file poll is bounded at 5 min. **The claim token IS
+`processing_updated_at`** — the heartbeat is what makes `releaseAsFailed` correctly no-op while the
+run is alive. A static uuid token would let the failure write-back mark a healthy run failed; do not
+"simplify" this into one.
+
+**Also fixed in `06a6ca5`, found by review before commit:** `releaseAsFailed` threw `22023` on
+every call — the claim token was `String(new Date())` (`"GMT+0530 (India Standard Time)"`) compared
+against a microsecond `timestamptz`, and all 25 of its own tests passed because the fake `sql`
+round-tripped a plain string. Fixed with `::text` on both sides. `generateWithRetry`'s transient
+check was `/\x08(429|500|502|503|504)\x08/` — literal backspace bytes from a mangled `\b` — so
+**retries on 429/5xx had never fired, ever**. `batch_job_id` was never cleared by anything, so a
+wholesale batch failure left a source permanently unclaimable while the UI still said "already
+running". `--force` retired only the new plan's keys, orphaning old-plan items — misfiring on
+exactly the case it exists to handle.
+
+**`lib/vault-generation-io.ts`** unifies three separate copies of `insertClusterOutput`,
+`normalizePage`, and `generateWithRetry` that had drifted across the sync path, the batch path, and
+the CLI.
+
+**Deployed (function then app, mandated order, twice).** Function:
+`br-delicate-bar-axurxl93-contentprocessor…neon.tech`, verified 401 unauthenticated. App preview:
+`gamification-vault-qqt46qhf3-sumeet96s-projects.vercel.app`. `.neon` still pins `vault-dev`,
+isolation guard passed before every step, nothing deployed with `--prod`.
+
+**Then three more silent-data-loss bugs found by actually running the deployed pipeline, commit
+`be07e19`:**
+
+- **`generator_model` now actually populated**, from the real call site — the batch path reads
+  Google's `BatchJob.model` rather than `GEMINI_MODEL`, because the env var can change between
+  submit and sweep and the job object is the only thing that knows what really ran.
+- **A cluster whose response failed to parse was committed as `done` with zero items and a NULL
+  error** — observed live on `concepts/churn`, and the run printed "0 failed" over it. `--resume`
+  would have skipped that cluster forever, and a genuine zero-yield cluster was indistinguishable
+  from a swallowed parse failure. `parseClusterOutput` now reports `parseFailed` explicitly instead
+  of an empty success.
+- **`loadVaultSnapshot` split paths on `/` only.** A PowerShell `Compress-Archive` zip (backslash
+  separators) silently produced a degenerate graph: `EXCLUDE_FOLDERS` inert, no wikilinks resolved,
+  316 chunks but **0 edges and 27 fallback clusters instead of 39**. Paths are now normalised, and a
+  filtered graph that has chunks but zero edges now fails loudly instead of quietly degrading.
+  Verified: the same backslash zip now produces 137 edges and 39 clusters.
+
+**Measurements, stated with their caveat.** Real corpus: 316 chunks → 137 edges → 20 hubs → 39
+clusters; `corpus: book` is now 66 notes (was 62). `MCQS_PER_CLUSTER = 3`, MCQ target 117. First run
+on `gemini-3.5-flash-lite`: 210 items (146 term_definition, 64 mcq) = 55% MCQ yield. Prior runs on
+`gemini-3-flash-preview`: 259 (sync) / 280 (batch), ≈92% MCQ yield. **This is not a clean A/B** — it
+is also the first yield measurement taken on the correctly-filtered corpus, so the model and the
+corpus-filter fix are confounded in this comparison. Model probe (30 Aug):
+`gemini-3.7-flash` still returns 503 "high demand" after 37s; `gemini-3-flash-preview` 1.3s;
+`gemini-3.5-flash-lite` 0.8s; `gemini-3.6-flash` 31s. `gemini-3.6-flash-lite` does not exist — lite
+variants stop at 3.5. `.env.local`'s `GEMINI_MODEL` was changed to `gemini-3.5-flash-lite` this
+session; a rerun on `gemini-3-flash-preview` is in flight via a shell-level env override (shell env
+beats `--env-file`, verified) as this checkpoint is written — its outcome is not yet known. Flag for
+later: the deployed function's env carries whatever `.env.local` said at deploy time, so a UI upload
+and a CLI run can silently use different models.
+
+**Still open.** No browser verification of anything in Slice 5 — `spike-data/` is gitignored and
+absent from this worktree, so the walkthrough scripts referenced elsewhere aren't available here.
+The sweep still has no automatic trigger. The `deriveJobState` staleness rule for batch-parked
+sources is still unfixed (a batch-parked source displays as `stalled`, and Restart correctly refuses
+it rather than double-running). The parse-failure fix is verified at test level only, not yet in
+situ against a real parse failure. Duplicate concept notes (`churn` ↔ `attrition rate`, five
+case-variant pairs) remain unmerged — the user's call. `lib/instructor/upload-status.ts:71-72,131-133`
+has a duplicated `games_stalled` union member and a dead duplicate `case`; harmless, left uncleaned.
