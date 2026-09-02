@@ -15,16 +15,16 @@
 export type Mode = 'rapid' | 'normal' | 'none'
 export type Lever = 'adaptive' | 'time' | 'none'
 
-/** What may legally be written to `events.lever` (DECISIONS.md "`events.lever`
- *  is a three-value vocabulary, not two", 1 Sep 2026) -- NOT the same set as
- *  `Lever` above, and deliberately not merged into it. `Lever` is the
- *  GAMEPLAY concept resolveLever()/advanceLeverState() operate on; AGENTS.md
- *  requires every game consume resolveLever() and never branch on
- *  config.lever itself, and widening Lever to include 'unresolved' would
- *  make that a value game code could legally receive and act on. It isn't
- *  one: 'unresolved' never describes a student's condition, only the
- *  event-log write boundary's own uncertainty about it at the moment one row
- *  is written.
+/** The four values that may legally be written to `events.lever`
+ *  (DECISIONS.md "`events.lever` is a three-value vocabulary, not two",
+ *  1 Sep 2026) -- NOT the same set as `Lever` above, and deliberately not
+ *  merged into it. `Lever` is the GAMEPLAY concept resolveLever()/
+ *  advanceLeverState() operate on; AGENTS.md requires every game consume
+ *  resolveLever() and never branch on config.lever itself, and widening
+ *  Lever to include 'unresolved' would make that a value game code could
+ *  legally receive and act on. It isn't one: 'unresolved' never describes a
+ *  student's condition, only the event-log write boundary's own uncertainty
+ *  about it at the moment one row is written.
  *
  *  - `'none'` means the student genuinely has no arm -- no enrollment, or
  *    the legacy `'none'` value. Cleanly excludable from analysis.
@@ -34,12 +34,28 @@ export type Lever = 'adaptive' | 'time' | 'none'
  *    make a transient DB error indistinguishable from a genuinely-unassigned
  *    student and silently count a lookup failure as the control group.
  *
- *  Use this type ONLY to annotate the value handed to the `events` insert at
- *  the four write sites (`app/api/answer/route.ts`,
+ *  Declared as a runtime `as const` array (not a hand-written union type with
+ *  a separately-maintained runtime allowlist elsewhere) so `EventLever` below
+ *  is DERIVED from it -- same pattern as `CLIENT_EMITTABLE_EVENT_TYPES` /
+ *  `EventType` in lib/log/logEvent.ts. app/api/events/route.ts imports this
+ *  same array as the runtime validator for `events.lever` on client-emitted
+ *  rows, so the compile-time type and the runtime backstop cannot drift
+ *  apart the way two independently-maintained lists could.
+ *
+ *  The DB CHECK `events_lever_check` (db/041_add_lever_check.sql) is a THIRD
+ *  copy of this same four-value list that cannot be derived from this array
+ *  (it lives in SQL, not TypeScript) -- if this list ever changes, that
+ *  migration's constraint must be updated by hand to match.
+ *
+ *  Use this array/type ONLY to annotate/validate the value handed to the
+ *  `events` insert at the four server write sites (`app/api/answer/route.ts`,
  *  `app/api/match/submit/route.ts`, `app/api/word/answer/route.ts`,
- *  `app/api/crossword/submit/route.ts`). Never use it for gameplay
- *  branching -- that stays on `Lever`. */
-export type EventLever = Lever | 'unresolved'
+ *  `app/api/crossword/submit/route.ts`) and at the client-emitted ingest
+ *  route (`app/api/events/route.ts`). Never use it for gameplay branching --
+ *  that stays on `Lever`. */
+export const EVENT_LEVERS = ['adaptive', 'time', 'none', 'unresolved'] as const
+
+export type EventLever = (typeof EVENT_LEVERS)[number]
 
 export interface GameConfig {
   mode: Mode

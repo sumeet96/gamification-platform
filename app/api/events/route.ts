@@ -2,6 +2,7 @@ import { getSql } from '@/lib/db/client'
 import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
 import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { CLIENT_EMITTABLE_EVENT_TYPES } from '@/lib/log/logEvent'
+import { EVENT_LEVERS } from '@/lib/game/engine'
 
 type Sql = NonNullable<ReturnType<typeof getSql>>
 
@@ -17,6 +18,11 @@ type Sql = NonNullable<ReturnType<typeof getSql>>
 // separate list kept in sync by comment -- so the type-level guard and this runtime
 // backstop cannot diverge the way two independently-maintained lists could.
 const ALLOWED_EVENT_TYPES = new Set<string>(CLIENT_EMITTABLE_EVENT_TYPES)
+
+// Same idiom, for events.lever: the SAME runtime array EventLever (lib/game/engine.ts)
+// is derived from, not a separately maintained copy -- see the validation block
+// below for why this column needed one at all.
+const ALLOWED_EVENT_LEVERS = new Set<string>(EVENT_LEVERS)
 
 // courseId is passed in separately, never read off `e` -- see the header
 // comment on POST below for why: a client-supplied course would be exactly
@@ -100,6 +106,47 @@ export async function POST(req: Request) {
   // delete block above guards against for the columns that actually score.
   if (typeof e.board_id !== 'string' || e.board_id.length === 0) {
     delete e.board_id
+  }
+
+  // `lever` was the one field this route wrote straight from the request body
+  // with NO validation at all -- board_id (FIX 6 above) and event_type
+  // (ALLOWED_EVENT_TYPES) both got a validator, this didn't, and insertEvent
+  // below writes `${e.lever ?? null}` verbatim. A forged or buggy client
+  // could put any string into events.lever, a column in the research
+  // dataset. Blast radius, stated accurately: scored events
+  // (question_answered, board_complete) are rejected by this route above
+  // with a 403 and have their lever derived server-side from
+  // course_enrollments.experimental_arm at the four write sites named on
+  // EventLever's own comment in lib/game/engine.ts -- this route only ever
+  // reaches NON-scored, client-emitted rows, so this cannot touch the
+  // authoritative arm or the main-effect analysis. It can still mislabel an
+  // engagement-tile row (round_start/round_stop/etc.) in the dataset, which
+  // is reason enough to close it.
+  //
+  // Same idiom as board_id: validated against EVENT_LEVERS and DROPPED to
+  // NULL when illegal -- never rejected. Rejecting is wrong here for the
+  // reason already stated in this route's own header comment: logEvent is
+  // fire-and-forget, the client never reads the response, so a 4xx would
+  // silently lose the WHOLE row instead of just the bad field
+  // (AGENTS.md's over-rejecting-validator rule; this file already reversed
+  // exactly that mistake once -- see the 21 Aug 2026 course_id note above).
+  // A row surviving with lever: NULL is also now safe at the DB layer:
+  // events_lever_check (db/041_add_lever_check.sql) permits NULL.
+  //
+  // The dropped value is logged TRUNCATED: this route is reachable
+  // unauthenticated, and lever is wholly client-controlled, so logging it
+  // verbatim would let a script post multi-megabyte strings and have every
+  // one written to the server log. 200 chars is ample to identify the
+  // realistic case, an arm value like 'time-tight' leaking into the field.
+  if (typeof e.lever !== 'string' || !ALLOWED_EVENT_LEVERS.has(e.lever)) {
+    if (e.lever !== undefined && e.lever !== null) {
+      console.warn('events: dropping illegal lever value, writing null instead', {
+        lever: String(e.lever).slice(0, 200),
+        session_id: e.session_id,
+        event_type: e.event_type,
+      })
+    }
+    delete e.lever
   }
 
   const sql = getSql()
