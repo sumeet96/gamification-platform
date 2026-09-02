@@ -67,6 +67,21 @@ export interface BoardTokenPayload {
   // don't carry which route is allowed to accept it. Deliberately NOT read
   // by anything else: match and connections never set or check it.
   gameType?: string
+  // Crossword `board_complete` last-resort attribution fallback (1 Sep 2026,
+  // closing the window `8e60821` narrowed but did not close) -- undefined
+  // for every match/connections token, and optional even for crossword: match
+  // and Connections tokens never carry it at all, and crossword tokens issued
+  // before this change (still redeemable for up to BOARD_TOKEN_TTL_SECONDS
+  // after deploy) don't have it either. app/api/crossword/board/route.ts:233
+  // stamps the courseId it already resolved server-side (guaranteed non-null
+  // past that route's own early return -- see the comment at its line 272)
+  // at issue time; submit/route.ts reads it back ONLY after both the cached
+  // and uncached course lookups have failed. Because the whole payload is
+  // HMAC-signed and verified with timingSafeEqual (this module's header), a
+  // stamped value here is server-asserted, not client-forgeable -- reading it
+  // back is not "trusting the client", it is trusting this route's own
+  // earlier, already-verified assertion.
+  courseId?: string
 }
 
 /** Issue a signed token binding a board to the item ids actually served, the
@@ -94,7 +109,8 @@ export function issueBoardToken(
   difficultyHonored: boolean,
   boardId?: string,
   gameType?: string,
-  iatOverride?: number
+  iatOverride?: number,
+  courseId?: string
 ): string {
   const payload: BoardTokenPayload = {
     itemIds: [...itemIds].sort(),
@@ -108,6 +124,7 @@ export function issueBoardToken(
     // either field existed. Verified in tests/board-token.test.ts.
     boardId,
     gameType,
+    courseId,
   }
   return signPayload(payload)
 }
@@ -126,7 +143,8 @@ export function readBoardToken(token: string | undefined | null): BoardTokenPayl
     typeof payload?.iat !== 'number' ||
     typeof payload?.difficultyHonored !== 'boolean' ||
     (payload?.boardId !== undefined && typeof payload.boardId !== 'string') ||
-    (payload?.gameType !== undefined && typeof payload.gameType !== 'string')
+    (payload?.gameType !== undefined && typeof payload.gameType !== 'string') ||
+    (payload?.courseId !== undefined && typeof payload.courseId !== 'string')
   ) {
     return null
   }

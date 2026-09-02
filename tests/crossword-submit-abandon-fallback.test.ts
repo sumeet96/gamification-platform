@@ -49,15 +49,16 @@ test('the abandon signal is derived from kind + terminal_reason, not a made-up c
 })
 
 test("'check' and the interactive 'solved' path still hard-503 on a transient course-resolution error", () => {
-  // Widened from {0,700} (1 Sep 2026): the interactive path now makes one
-  // genuine resolveActiveCourseIdUncached() retry before giving up (see the
-  // test below), which pushed the eventual `status: 503` further from the
-  // branch's opening brace. This test's job was never "503 immediately, no
-  // retry" -- it is "still 503s if resolution never succeeds" -- so widening
-  // the window is not softening the assertion, it is de-coupling it from a
-  // retry-block length it never meant to constrain.
-  assert.match(src,
-    /if \(courseResult\.reason === 'error' && !isAbandonComplete\) \{[\s\S]{0,2200}status: 503 \}\)/,
+  // Was a {0,N} char-distance window, bumped twice (700 -> 2200) as the branch
+  // grew a retry and then a token fallback -- a number that has to be raised
+  // every time the code lengthens is a test that will eventually be widened
+  // until it asserts nothing. Extracting the branch body and asserting the 503
+  // lies INSIDE it is strictly tighter than any window (it cannot match a 503
+  // belonging to a later branch) and does not rot.
+  const block = src.match(/if \(courseResult\.reason === 'error' && !isAbandonComplete\) \{([\s\S]*?)\n      \} else if/)
+  assert.ok(block, `${ROUTE} must have the non-abandon branch`)
+  assert.match(block![1],
+    /status: 503 \}\)/,
     `${ROUTE} must still return 503 when the failure is not on the abandon path -- 'check' and ` +
     `completeBoard('solved') both await the response and can retry.`)
 })
@@ -114,9 +115,14 @@ test('a still-failed abandon-path retry nulls student_id, never leaving student_
   const block = src.match(/if \(courseResult\.reason === 'error' && isAbandonComplete\) \{([\s\S]*?)\n      \} else \{/)
   assert.ok(block)
   const body = block![1]
-  assert.match(body, /if \(retryCourseId\) \{\s*courseId = retryCourseId\s*\} else \{[\s\S]*?studentIdForInsert = null/,
-    'on a failed retry, courseId must stay null (its declared default) AND studentIdForInsert must be ' +
-    "nulled in the same branch -- db/032's CHECK forbids student_id set with course_id null")
+  // Three-step order, pinned exactly (2 Sep 2026): DB retry, then the signed
+  // token's serve-time course, and only then anonymise. Anonymising before
+  // consulting the token would throw away a verified attribution we already
+  // hold -- and an anonymous crossword row is invisible to the student_id-
+  // filtered read-backs in crossword-lever.ts and crossword-serve-anchor.ts.
+  assert.match(body, /if \(retryCourseId\) \{\s*courseId = retryCourseId\s*\} else if \(tokenPayload\.courseId\) \{[\s\S]*?courseId = tokenPayload\.courseId\s*\} else \{[\s\S]*?studentIdForInsert = null/,
+    'on a failed retry the abandon path must try the signed token before anonymising, and only then ' +
+    "null studentIdForInsert -- db/032's CHECK forbids student_id set with course_id null")
 })
 
 test("the interactive path retries via resolveActiveCourseIdUncached before 503-ing, and never nulls student_id", () => {
@@ -141,8 +147,9 @@ test("the interactive path retries via resolveActiveCourseIdUncached before 503-
   assert.doesNotMatch(body, /studentIdForInsert = null/,
     'the interactive path must never anonymise on a failed retry -- that is deliberately the abandon ' +
     "path's behaviour only; here the row must be dropped (503) rather than written unattributed")
-  assert.match(body, /if \(retryCourseId\) \{\s*courseId = retryCourseId\s*\} else \{[\s\S]*?status: 503/,
-    'on a failed retry the branch must still return 503, unchanged from the pre-fix behaviour')
+  assert.match(body, /if \(retryCourseId\) \{\s*courseId = retryCourseId\s*\} else if \(tokenPayload\.courseId\) \{[\s\S]*?courseId = tokenPayload\.courseId\s*\} else \{[\s\S]*?status: 503/,
+    'on a failed retry the branch must consult the signed token, and 503 only when that is absent too -- ' +
+    'the 503 itself is unchanged from the pre-fix behaviour')
 })
 
 test("'no-session' stays an unconditional hard 401, not gated by the abandon signal", () => {

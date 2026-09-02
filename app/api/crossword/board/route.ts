@@ -230,7 +230,14 @@ export async function GET(req: Request) {
   // field and a genuinely-false field must read the same to the client, but
   // the client's own default must never be relied on for that.
   const difficultyHonored = false
-  const boardToken = issueBoardToken(allItemIds, student.id, difficultyHonored, selection.boardId)
+  // courseId is snapshotted into the token (7th arg -- gameType and iatOverride
+  // are skipped, hence the two undefineds) so crossword/submit can attribute a
+  // board_complete row with NO database lookup when its own course resolution
+  // fails. The payload is HMAC-signed and verified with timingSafeEqual, so
+  // reading it back there is trusting this route's own earlier, server-side
+  // assertion -- not a client claim. courseId is guaranteed non-null here by
+  // the early return above.
+  const boardToken = issueBoardToken(allItemIds, student.id, difficultyHonored, selection.boardId, undefined, undefined, courseId)
   const nonce = readBoardToken(boardToken)?.nonce
   if (!nonce) {
     console.error('crossword/board: freshly issued token failed to decode, refusing to serve it')

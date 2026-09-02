@@ -622,6 +622,16 @@ export async function POST(req: Request) {
         const retryCourseId = await resolveActiveCourseIdUncached(studentIdForInsert)
         if (retryCourseId) {
           courseId = retryCourseId
+        } else if (tokenPayload.courseId) {
+          // LAST RESORT, reached only after BOTH database attempts failed: the
+          // course this board was actually SERVED under, snapshotted into the
+          // signed token at issue time (app/api/crossword/board/route.ts). The
+          // payload is HMAC-verified, so this is this server's own earlier
+          // assertion, not a client claim. It keeps FULL attribution --
+          // student_id and course_id both set -- where the only alternative
+          // left is dropping the row. Absent on tokens issued before 2 Sep
+          // 2026, which still fall through to the 503 below.
+          courseId = tokenPayload.courseId
         } else {
           console.error('crossword/submit: transient course-resolution failure, refusing to orphan a student_id-keyed crossword event', {
             student_id: studentIdForInsert,
@@ -645,6 +655,15 @@ export async function POST(req: Request) {
         const retryCourseId = await resolveActiveCourseIdUncached(studentIdForInsert)
         if (retryCourseId) {
           courseId = retryCourseId
+        } else if (tokenPayload.courseId) {
+          // Same last-resort as the interactive branch above, and it matters
+          // more here: this branch's alternative is an ANONYMOUS row, which
+          // for crossword is not merely unattributed but invisible to
+          // resolveCrosswordTimeWindowSeconds and crossword-serve-anchor.ts
+          // (both read these rows back student_id-filtered), corrupting the
+          // time-dose record and the check-budget gate. A verified serve-time
+          // course beats anonymising.
+          courseId = tokenPayload.courseId
         } else {
           // Still unresolved (no enrollment row, or the retry query itself
           // failed) -- null BOTH student_id and course_id together, never

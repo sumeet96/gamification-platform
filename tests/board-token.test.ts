@@ -276,3 +276,44 @@ test('iatOverride: an already-expired override iat produces a token readBoardTok
   // not just cosmetic payload content.
   assert.equal(readBoardToken(token), null)
 })
+
+// courseId (2 Sep 2026): snapshotted at issue time by
+// app/api/crossword/board/route.ts so crossword/submit can attribute a
+// board_complete row with no DB lookup when its own course resolution fails.
+// Optional, because match/Connections tokens never carry it and crossword
+// tokens issued before that change stay redeemable for up to
+// BOARD_TOKEN_TTL_SECONDS.
+
+test('courseId round-trips when stamped at issue time', () => {
+  const token = issueBoardToken(['a', 'b'], 's_student1', false, 'board-9', undefined, undefined, '8')
+  const payload = readBoardToken(token)
+  assert.ok(payload)
+  assert.equal(payload!.courseId, '8')
+  // The other optional fields are untouched by its presence.
+  assert.equal(payload!.boardId, 'board-9')
+  assert.equal(payload!.gameType, undefined)
+})
+
+test('a token issued without courseId still verifies, with courseId undefined', () => {
+  // The backward-compatibility case that matters in production: every token
+  // already in flight at deploy time, plus every match/Connections token.
+  const token = issueBoardToken(['a', 'b'], 's_student1', false)
+  const payload = readBoardToken(token)
+  assert.ok(payload)
+  assert.equal(payload!.courseId, undefined)
+})
+
+test('a non-string courseId is rejected outright, not coerced', () => {
+  // Signed by us, so this is not a forgery scenario -- it is the shape guard
+  // that stops a malformed payload reaching the events insert, where course_id
+  // participates in db/032's CHECK and an FK to courses.
+  const token = signTokenWithIat({
+    itemIds: ['a'],
+    studentId: 's_student1',
+    iat: Math.floor(Date.now() / 1000),
+    difficultyHonored: false,
+    // @ts-expect-error -- deliberately the wrong type, which is what is under test
+    courseId: 8,
+  })
+  assert.equal(readBoardToken(token), null)
+})
