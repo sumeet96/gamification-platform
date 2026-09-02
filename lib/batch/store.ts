@@ -88,11 +88,41 @@ export async function planRun(
 }
 
 /**
- * Commit one work item's results and mark it done, atomically.
+ * Commit one work item's results and mark it done, atomically -- and safe against a SECOND,
+ * OVERLAPPING call for the same (sourceId, itemKey).
  *
- * `write` runs inside the transaction and returns the ids it inserted. If it throws, the
- * whole item rolls back and stays resumable -- no half-written cluster, no `done` row
- * pointing at rows that are not there.
+ * Two overlapping `/sweep` invocations (a cron and a manual "run now" click, or two open
+ * tabs) can both read the same 'submitted' item via `openJobs` before either commits. Without
+ * a claim, both would run `write()` and insert duplicate `content_items` -- corrupting the
+ * research dataset. This is closed by claiming the row with a conditional
+ * `UPDATE ... WHERE status <> 'done' RETURNING` as the FIRST statement in the transaction,
+ * before `write()` runs at all -- the same shape as `lib/instructor/reprocess-claim.ts`'s
+ * `claimSource`: a single statement that both takes Postgres's row lock and decides the race,
+ * rather than a read-then-write with a window between them.
+ *
+ * A second, overlapping call for the same item blocks on that UPDATE until the first call's
+ * transaction commits or rolls back, then re-evaluates the WHERE clause against the
+ * now-committed row:
+ *   - first call succeeded (row is now 'done') -> second call's claim matches zero rows.
+ *     It commits its own no-op transaction and returns `{ resultIds: [], claimed: false }`
+ *     WITHOUT calling `write()` a second time and WITHOUT throwing -- the loser exits cleanly.
+ *   - first call's `write()` threw and rolled back (row is back to its pre-claim status) ->
+ *     the second call's claim now matches, and it proceeds to write, exactly like an ordinary
+ *     sequential retry.
+ *
+ * The guard is `status <> 'done'`, not `status = 'submitted'`: the sync generation path
+ * (`neon-functions/content-processor.ts`, `scripts/ingest-vault.ts`) calls this directly on
+ * `planRun`'s 'pending' items and never passes through `markSubmitted`, so a `= 'submitted'`
+ * guard would reject every sync-path item as "already claimed" and silently skip all of it --
+ * a worse bug than the one this closes. `<> 'done'` still closes the batch/sweep race while
+ * leaving 'pending' and 'failed' items claimable, which retries depend on.
+ *
+ * `write` runs inside the transaction, after the claim, and returns the ids it inserted. If it
+ * throws, the whole item (claim included) rolls back and stays resumable -- no half-written
+ * cluster, no `done` row pointing at rows that are not there. This is what keeps the "never
+ * mark done without content written" and "never insert content twice" invariants both true at
+ * once: the claim makes a second writer impossible, and the shared transaction makes a claim
+ * without a successful write impossible.
  *
  * `begin`/`commit`/`rollback` are issued through the same injected `query`, so the caller
  * decides what a transaction means (a `pg` client, or a no-op in tests).
@@ -100,20 +130,34 @@ export async function planRun(
 export async function commitWorkItem(
   query: Query,
   args: { sourceId: string; itemKey: string; write: () => Promise<string[]> }
-): Promise<{ resultIds: string[] }> {
+): Promise<{ resultIds: string[]; claimed: boolean }> {
   const { sourceId, itemKey, write } = args
   await query('BEGIN')
   try {
+    const claim = await query(
+      `update generation_work_items
+          set status = 'done', updated_at = now()
+        where source_id = $1 and item_key = $2 and status <> 'done'
+        returning item_key`,
+      [sourceId, itemKey]
+    )
+    if (claim.rows.length === 0) {
+      // Lost the race (or nothing to claim): another call already finished this item. Nothing
+      // was written here, so this is a clean no-op, not a failure -- commit the empty
+      // transaction and let the caller move on without double-counting it as new work.
+      await query('COMMIT')
+      return { resultIds: [], claimed: false }
+    }
+
     const resultIds = await write()
     await query(
       `update generation_work_items
-          set status = 'done', result_ids = $3::jsonb, error = null,
-              attempts = attempts + 1, updated_at = now()
+          set result_ids = $3::jsonb, error = null, attempts = attempts + 1, updated_at = now()
         where source_id = $1 and item_key = $2`,
       [sourceId, itemKey, JSON.stringify(resultIds)]
     )
     await query('COMMIT')
-    return { resultIds }
+    return { resultIds, claimed: true }
   } catch (e) {
     await query('ROLLBACK')
     throw e

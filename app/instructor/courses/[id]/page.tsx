@@ -6,9 +6,10 @@ import { ChevronLeft, Upload, Search, Users, Puzzle, Layers } from 'lucide-react
 import Link from 'next/link'
 import ReviewQueue from './review-queue'
 import PdfUploader from './pdf-uploader'
+import type { TrackedJob } from './pdf-uploader'
 import RebuildGamesButton from './rebuild-games-button'
 import RecomposeBoardsButton from './recompose-boards-button'
-import { deriveGamesState, getGamesMessage } from '@/lib/instructor/upload-status'
+import { deriveGamesState, getGamesMessage, deriveJobState } from '@/lib/instructor/upload-status'
 
 export const dynamic = 'force-dynamic'
 
@@ -173,14 +174,57 @@ export default async function CourseManagementPage({
   // in pdf-uploader.tsx uses -- this list is not polled (it is a plain server
   // render, refreshed via router.refresh() after a rebuild), so "now" here is
   // just the request time, not a live clock.
+  // Extra columns beyond what the Game Boards panel below needs (dbStatus, createdAt,
+  // processingMessage, processingUpdatedAt, hasSubmittedBatchWork) exist so this one query can also
+  // seed the upload tracker (`initialJobs` below) -- one round trip rather than a second query
+  // duplicating status-actions.ts's shape.
   const sourceRows = await sql`
     select
       s.id, s.title, s.games_status as "gamesStatus",
-      s.games_built_at as "gamesBuiltAt", s.games_report as "gamesReport", s.lint_warnings as "lintWarnings"
+      s.games_built_at as "gamesBuiltAt", s.games_report as "gamesReport", s.lint_warnings as "lintWarnings",
+      s.status as "dbStatus", s.created_at as "createdAt",
+      s.processing_message as "processingMessage", s.processing_updated_at as "processingUpdatedAt",
+      exists (
+        select 1 from generation_work_items w
+        where w.source_id = s.id and w.status = 'submitted'
+      ) as "hasSubmittedBatchWork"
     from sources s
     where s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
     order by s.created_at desc
   `
+
+  // Seeds the client-side upload tracker with any source still mid-pipeline when the page loads.
+  // Without this, `jobs` in pdf-uploader.tsx starts empty on every reload -- populated only by an
+  // upload made in that same browser session -- so the "Run sweep now" button (which only renders
+  // while a tracked job is batch_parked) had no way to ever come back for a batch parked in a
+  // previous session (review HIGH 1: the one control that rescues a parked batch vanished on
+  // reload, in the exact case -- a multi-hour park -- it exists for). Scoped to 'pending' and
+  // 'processing' only: a 'ready' or 'failed' source has nothing left for the tracker to show or the
+  // sweep button to act on. deriveJobState/deriveGamesState are the SAME functions the client
+  // poller (pdf-uploader.tsx) and status-actions.ts's poll response use, so a freshly loaded page
+  // can never disagree with a live poll about what state a source is in.
+  const initialJobs: TrackedJob[] = sourceRows
+    .filter(s => s.dbStatus === 'pending' || s.dbStatus === 'processing')
+    .map(s => ({
+      fileName: s.title as string,
+      sourceId: s.id as string,
+      state: deriveJobState(
+        s.dbStatus,
+        s.createdAt.toISOString(),
+        Date.now(),
+        s.processingUpdatedAt ? s.processingUpdatedAt.toISOString() : undefined,
+        s.hasSubmittedBatchWork
+      ),
+      // Unknown until the first client-side poll -- content_items isn't joined into this query,
+      // and getJobMessage never reads itemCount for a non-'ready' state, so this is never shown.
+      itemCount: 0,
+      processingMessage: s.processingMessage,
+      processingUpdatedAt: s.processingUpdatedAt ? s.processingUpdatedAt.toISOString() : null,
+      hasSubmittedBatchWork: s.hasSubmittedBatchWork,
+      gamesState: deriveGamesState(s.gamesStatus, s.gamesBuiltAt ? s.gamesBuiltAt.toISOString() : null, Date.now()),
+      connectionsDrafted: s.gamesReport?.connections?.drafted ?? 0,
+    }))
+
   const gamesRows = sourceRows.map(s => {
     const gamesState = deriveGamesState(s.gamesStatus, s.gamesBuiltAt ? s.gamesBuiltAt.toISOString() : null, Date.now())
     const connectionsDrafted = s.gamesReport?.connections?.drafted ?? 0
@@ -248,7 +292,7 @@ export default async function CourseManagementPage({
                 Upload your lecture slides or course PDFs. The AI will process these to generate new quiz questions and vocabulary terms.
               </p>
               
-              <PdfUploader courseId={courseId} courseJoinCode={course.join_code} />
+              <PdfUploader courseId={courseId} courseJoinCode={course.join_code} initialJobs={initialJobs} />
             </GlassPanel>
 
             <GlassPanel className="p-6">

@@ -1,10 +1,11 @@
-export type JobState = 'uploading' | 'queued' | 'queued_stale' | 'working' | 'ready' | 'failed' | 'stalled'
+export type JobState = 'uploading' | 'queued' | 'queued_stale' | 'working' | 'ready' | 'failed' | 'stalled' | 'batch_parked'
 
 export function deriveJobState(
   dbStatus: 'pending' | 'processing' | 'ready' | 'failed',
   createdAtIso: string,
   nowMs: number,
-  processingUpdatedAtIso?: string
+  processingUpdatedAtIso?: string,
+  hasSubmittedBatchWork: boolean = false
 ): JobState {
   const createdMs = new Date(createdAtIso).getTime()
   const elapsedMs = nowMs - createdMs
@@ -18,6 +19,13 @@ export function deriveJobState(
   }
 
   if (dbStatus === 'processing') {
+    // A source with an open ('submitted') generation_work_items row is parked in the
+    // provider's batch queue -- the compute function has already returned, so no
+    // heartbeat is beating processing_updated_at, and the batch job may legitimately
+    // take hours. That is not staleness, so this check must come BEFORE it. Same
+    // predicate reprocess-claim.ts's claimSource uses to refuse a restart, so UI and
+    // server guard cannot drift apart.
+    if (hasSubmittedBatchWork) return 'batch_parked'
     const updatedMs = processingUpdatedAtIso ? new Date(processingUpdatedAtIso).getTime() : createdMs;
     if (nowMs - updatedMs >= 5 * 60 * 1000) return 'stalled'
     return 'working'
@@ -44,6 +52,8 @@ export function getJobMessage(state: JobState, itemCount: number = 0, processing
       return 'Generation failed. Nothing was saved. If several uploads failed today you may have hit the daily AI limit (~6 decks/day) — try tomorrow.'
     case 'stalled':
       return 'Still generating after 5 minutes. Usually the daily AI limit (~6 decks/day). Nothing is lost — the file is uploaded.'
+    case 'batch_parked':
+      return 'Queued with the AI provider for batch processing. This can take a few hours — nothing is lost, and the results are collected automatically.'
     default:
       return ''
   }

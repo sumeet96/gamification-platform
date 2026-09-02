@@ -226,6 +226,40 @@ Vercel second, never the reverse.
 on `@neon/config` v1). `neonctl branches create` worked on 24 Aug, so it is aliased, but
 `checkout` / `status` / `config plan` are newer — if `neonctl` does not recognise them, use `neon`.
 
+### 7. **[you]** Point the external sweep scheduler at SWEEP_TOKEN
+
+`POST /sweep` reconciles batch generation jobs and needs to run on a timer — nothing else in this
+repo has a queue, a cron, or `waitUntil`. The chosen driver is a free external scheduler
+(cron-job.org style), which means a third party ends up holding a credential for this function.
+Giving it `CONTENTPROCESSOR_TOKEN` — the same secret that authorises `POST /process` — would let
+that scheduler trigger arbitrary content processing, which is more authority than a timer needs.
+`SWEEP_TOKEN` (`neon-functions/content-processor.ts`, added alongside `CONTENTPROCESSOR_TOKEN` in
+step 6) is a separate credential that authorises `/sweep` ONLY:
+
+- **URL:** the same host as `CONTENTPROCESSOR_URL`, with `/process` swapped for `/sweep` — e.g.
+  `https://br-delicate-bar-axurxl93-contentprocessor.compute.c-4.us-east-2.aws.neon.tech/sweep`.
+- **Method:** `POST`, no body required.
+- **Header:** `Authorization: Bearer <SWEEP_TOKEN>` — the value in the vault `.env.local`, not
+  `CONTENTPROCESSOR_TOKEN`.
+- **Interval:** every 15 minutes.
+- **Safety:** calling it again AFTER a previous call has finished is safe — it only reconciles
+  batch jobs that are actually pending, so a second scheduler, a manual curl, or a sequential
+  retry does no harm. Two OVERLAPPING calls (a cron tick racing a manual "run now" click, or two
+  open tabs) are also safe as of the fix in `lib/batch/store.ts`'s `commitWorkItem`: each work
+  item is claimed with a conditional `UPDATE ... WHERE status <> 'done'` before its content is
+  written, in the same transaction as the write, so the losing concurrent call finds the item
+  already claimed, writes nothing, and returns cleanly rather than erroring or double-inserting
+  `content_items`. Before that fix, two overlapping sweeps could both read the same `submitted`
+  item and both insert — this was a real gap, not a theoretical one.
+- **Blast radius if this credential leaks:** the scheduler (or anyone with the token) can trigger
+  `/sweep` as often as they like and nothing more. It is rejected with 401 on `/process` and
+  `/boards`, which check `CONTENTPROCESSOR_TOKEN` alone — see `tests/sweep-auth.test.ts`.
+
+**The function must be redeployed (`neon deploy`, step 6 above) before `SWEEP_TOKEN` takes effect.**
+Until then `/sweep` still works via `CONTENTPROCESSOR_TOKEN` (unset `SWEEP_TOKEN` never falls back
+to accepting an unauthenticated request — it just means the old shared-token path is the only one
+live yet), but the scheduler should be issued `SWEEP_TOKEN` from the start rather than the wider one.
+
 ---
 
 ## Daily discipline

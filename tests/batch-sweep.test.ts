@@ -5,12 +5,40 @@ import { parseClusterOutput } from '../lib/vault-generation.ts'
 import type { BatchProvider, BatchResult, JobStatus } from '../lib/batch/types.ts'
 import type { Query } from '../lib/batch/store.ts'
 
+/**
+ * Extracts the actual status predicate from the claim statement's WHERE clause and evaluates it
+ * against the row's real status, instead of hardcoding a guess at what the guard says -- see the
+ * identical helper in tests/batch-commit-concurrency.test.ts for why this matters.
+ */
+function matchesStatusGuard(q: string, currentStatus: string): boolean {
+  const whereClause = q.slice(q.indexOf(' where '))
+  const m = whereClause.match(/status\s*(<>|=)\s*'(\w+)'/)
+  if (!m) throw new Error(`fakeDb: claim query missing a status guard in its WHERE clause: ${q}`)
+  const [, op, value] = m
+  return op === '<>' ? currentStatus !== value : currentStatus === value
+}
+
 /** Minimal fake of the work-item table, covering only what the sweep touches. */
 function fakeDb(rows: { source_id: string; item_key: string; status: string; job_ref: string | null }[]) {
-  const items = new Map(rows.map(r => [`${r.source_id}::${r.item_key}`, { ...r, result_ids: [] as string[], error: null as string | null }]))
+  const items = new Map(rows.map(r => [`${r.source_id}::${r.item_key}`, { ...r, result_ids: [] as string[], error: null as string | null } as any]))
+  // Single-connection fake (these tests exercise sequential per-item commits within one sweep,
+  // not overlapping sweeps -- that concurrency is covered separately in
+  // tests/batch-commit-concurrency.test.ts): one pending claim at a time is enough here.
+  let pendingClaimKey: string | null = null
   const query: Query = async (sql, params = []) => {
     const q = sql.trim().replace(/\s+/g, ' ').toLowerCase()
-    if (q === 'begin' || q === 'commit' || q === 'rollback') return { rows: [] }
+    if (q === 'begin' || q === 'commit') return { rows: [] }
+    if (q === 'rollback') {
+      if (pendingClaimKey) {
+        const it = items.get(pendingClaimKey)
+        if (it && it._preClaim !== undefined) {
+          it.status = it._preClaim
+          delete it._preClaim
+        }
+        pendingClaimKey = null
+      }
+      return { rows: [] }
+    }
     if (q.startsWith('select job_ref, source_id')) {
       const open = [...items.values()].filter(r => r.status === 'submitted' && r.job_ref)
       const grouped = new Map<string, any>()
@@ -21,9 +49,22 @@ function fakeDb(rows: { source_id: string; item_key: string; status: string; job
       }
       return { rows: [...grouped.values()] }
     }
-    if (q.startsWith("update generation_work_items set status = 'done'")) {
+    if (q.startsWith("update generation_work_items set status = 'done', updated_at")) {
+      // The claim step: commitWorkItem's first statement, issued before ingest()/write() runs.
+      const key = `${params[0]}::${params[1]}`
+      const it = items.get(key)
+      if (!it || !matchesStatusGuard(q, it.status)) return { rows: [] } // nothing to claim
+      it._preClaim = it.status
+      it.status = 'done'
+      pendingClaimKey = key
+      return { rows: [{ item_key: params[1] }] }
+    }
+    if (q.startsWith('update generation_work_items set result_ids')) {
+      // The finalize step: only reached after a successful claim, once write() has resolved.
       const it = items.get(`${params[0]}::${params[1]}`)!
-      Object.assign(it, { status: 'done', result_ids: JSON.parse(params[2] as string) })
+      Object.assign(it, { result_ids: JSON.parse(params[2] as string) })
+      delete it._preClaim
+      pendingClaimKey = null
       return { rows: [] }
     }
     if (q.startsWith("update generation_work_items set status = 'failed'")) {

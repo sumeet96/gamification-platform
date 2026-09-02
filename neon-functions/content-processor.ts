@@ -7,7 +7,7 @@ import { GoogleAIFileManager } from '@google/generative-ai/server'
 import { writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { randomBytes, createHash } from 'crypto'
+import { randomBytes, createHash, timingSafeEqual } from 'crypto'
 // esbuild bundles this function from its entry file, following relative imports anywhere on
 // disk and inlining them into the uploaded bundle (docs/deployment -- Neon Functions bundling
 // notes) -- so importing a plain .mjs module from outside neon-functions/ works at deploy time
@@ -33,8 +33,8 @@ import {
 // module under scripts/lib/ may call loadEnv() at import time -- only CLI entrypoints do -- and
 // createClient itself only ever reads process.env directly, never touches fs.
 import { createClient } from '../scripts/lib/llm-client.mjs'
-import { loadVaultSnapshot, lintVaultGraph } from '../lib/vault-loader'
-import { partitionGraphIntoClusters } from '../lib/vault-cluster'
+import { loadVaultSnapshot, lintVaultGraph } from '../lib/vault-loader.ts'
+import { partitionGraphIntoClusters } from '../lib/vault-cluster.ts'
 import { buildClusterPrompt, parseClusterOutput } from '../lib/vault-generation.ts'
 // normalizePage/insertClusterOutput/generateWithRetry used to be defined here AND, separately,
 // in scripts/ingest-vault.ts (plus a third inline copy of the insert logic further down in this
@@ -205,6 +205,48 @@ function startHeartbeat(sourceId: string): { stop: () => void; setCeiling: (ms: 
 
 const app = new Hono()
 
+// A configured expected token must be a real secret, never the textual stand-in for a missing
+// one. Investigated 2 Sep 2026: @neon/config's functionEnvValueSchema (node_modules/@neon/config/
+// dist/lib/schema.js) requires every `preview.functions.*.env` value to be a *defined* string --
+// an unset `process.env.SWEEP_TOKEN` (neon.ts's `!`-asserted `process.env.SWEEP_TOKEN!`) fails
+// `defineConfig`'s zod parse at `neon.ts` load time with "Environment variable ... is undefined",
+// not silently stringified into the literal `"undefined"`. So THIS specific @neon/config version
+// cannot produce the exact bypass this ticket named -- `neon deploy` would refuse to deploy at all
+// rather than ship a live `"undefined"` token. That is a property of the deploy tool, not of this
+// function, and does not cover every path an env value reaches this process: a misconfigured CI
+// step, a shell that exports a template-interpolation miss as the literal text "undefined", or a
+// future @neon/config version that drops rather than rejects an unset value could all still hand
+// `expected` the string "undefined". Rejecting it structurally costs nothing and removes the
+// dependency on today's schema behaviour never changing.
+const BOGUS_TOKEN_VALUES = new Set(['undefined', 'null'])
+function isBogusToken(expected: string): boolean {
+  const trimmed = expected.trim()
+  return trimmed.length === 0 || BOGUS_TOKEN_VALUES.has(trimmed.toLowerCase())
+}
+
+// Timing-safe check of a presented Authorization header against one expected bearer token.
+// timingSafeEqual throws on a length mismatch instead of returning false, so lengths are compared
+// first. An empty/unconfigured/bogus `expected` never matches -- two zero-length buffers would
+// otherwise compare equal, which is the opposite of fail-closed (see the /process comment below).
+export function bearerMatches(header: string | undefined, expected: string): boolean {
+  if (isBogusToken(expected) || !header) return false
+  const presented = Buffer.from(header)
+  const wanted = Buffer.from(`Bearer ${expected}`)
+  return presented.length === wanted.length && timingSafeEqual(presented, wanted)
+}
+
+// Fail fast and loud at startup rather than silently serving /process and /boards with auth that
+// can never succeed (or, worse in a hypothetical future @neon/config, auth that always succeeds).
+// CONTENTPROCESSOR_TOKEN has no fallback credential -- unlike SWEEP_TOKEN, which is optional by
+// design and correctly falls back to CONTENTPROCESSOR_TOKEN in /sweep below -- so a missing or
+// bogus value here is always a misconfiguration worth crashing on, never a valid deployment state.
+if (isBogusToken(process.env.CONTENTPROCESSOR_TOKEN || '')) {
+  throw new Error(
+    'CONTENTPROCESSOR_TOKEN is missing or invalid (empty, whitespace-only, or the literal string ' +
+    '"undefined"/"null") -- refusing to start with /process and /boards effectively unauthenticated.'
+  )
+}
+
 app.post('/process', async (c) => {
   // This used to compare against SESSION_SECRET -- the same secret that signs
   // student session cookies. That meant the cookie-signing key was transmitted to
@@ -215,7 +257,7 @@ app.post('/process', async (c) => {
   const expected = process.env.CONTENTPROCESSOR_TOKEN || ''
   const auth = c.req.header('authorization')
   // Fail closed when unconfigured, rather than accepting `Bearer `.
-  if (expected.length === 0 || auth !== `Bearer ${expected}`) {
+  if (!bearerMatches(auth, expected)) {
     return c.json({ error: 'Unauthorized' }, 401)
   }
 
@@ -296,8 +338,16 @@ async function insertSweepClusterOutput(client: any, sourceId: string, out: { qu
 // Takes NO sourceId: a cron has no way to know which sources are outstanding. That is why the old
 // /sync-batch, which required one, could never have been driven by a timer.
 app.post('/sweep', async (c) => {
-  const expected = process.env.CONTENTPROCESSOR_TOKEN || ''
-  if (expected.length === 0 || c.req.header('authorization') !== `Bearer ${expected}`) {
+  // Accepts SWEEP_TOKEN (issued to the external cron scheduler -- docs/architecture/
+  // vault-branch-isolation.md) OR CONTENTPROCESSOR_TOKEN (the instructor-UI path and any existing
+  // caller). SWEEP_TOKEN authorises ONLY this route -- /process and /boards check
+  // CONTENTPROCESSOR_TOKEN alone. If SWEEP_TOKEN is unset, bearerMatches on an empty expected
+  // value always returns false, so this correctly falls back to CONTENTPROCESSOR_TOKEN rather
+  // than accepting anything.
+  const auth = c.req.header('authorization')
+  const sweepOk = bearerMatches(auth, process.env.SWEEP_TOKEN || '')
+  const processorOk = bearerMatches(auth, process.env.CONTENTPROCESSOR_TOKEN || '')
+  if (!sweepOk && !processorOk) {
     return c.json({ error: 'Unauthorized' }, 401)
   }
 
@@ -316,6 +366,33 @@ app.post('/sweep', async (c) => {
   // breaking the transaction boundary the durability design rests on. The sweep is sequential,
   // so a single client is both sufficient and simplest.
   const sweepClient = await pool.connect()
+
+  // Serialize concurrent sweeps: a manual "Run sweep now" button plus a 15-minute cron can both
+  // reach this route, and `insertSweepClusterOutput`/`rebuildClusters` take a SECOND connection
+  // (via `pool.query`) from inside `commitWorkItem`'s already-open transaction on this dedicated
+  // client -- five overlapping sweeps would hold all five of `pool`'s (`max: 5`) connections while
+  // each waits for a sixth, deadlocking the instance. A session-level advisory lock on this same
+  // connection makes overlapping sweeps impossible rather than merely unlikely.
+  //
+  // Issued as its OWN standalone statement whose result is read and branched on -- not folded
+  // into a CTE. Scar tissue: an advisory lock placed inside an unreferenced CTE in
+  // lib/games/connections-group-solved.ts was silently pruned dead by Postgres (`SS_process_ctes`
+  // drops a non-data-modifying CTE with zero references at plan time) while 608 tests passed over
+  // it, and `EXPLAIN VERBOSE` confirmed no advisory-lock node ever appeared in the plan. There is
+  // no CTE here for Postgres to prune this into -- `pg_try_advisory_lock` is the entire statement.
+  const SWEEP_LOCK_KEY = `hashtext('vault-content-processor-sweep')`
+  const lockResult = await sweepClient.query<{ locked: boolean }>(
+    `select pg_try_advisory_lock(${SWEEP_LOCK_KEY}) as locked`
+  )
+  const lockAcquired = lockResult.rows[0]?.locked === true
+  console.log('[sweep] advisory lock acquire attempt ->', lockAcquired)
+  if (!lockAcquired) {
+    sweepClient.release()
+    // 200, not an error: a caller racing the cron (or the cron racing the manual button) has done
+    // nothing wrong. The response is a structured "try again later", not a failure.
+    return c.json({ ok: true, skipped: true, reason: 'a sweep is already running' })
+  }
+
   const sweepQuery = (sql: string, params?: unknown[]) => sweepClient.query(sql, params as any[])
   const clusterCache = new Map<string, Map<string, any>>()
 
@@ -376,6 +453,14 @@ app.post('/sweep', async (c) => {
   console.log('[sweep] report', JSON.stringify(report))
   return c.json({ ...report, finalised })
   } finally {
+    // Release the advisory lock BEFORE releasing the connection back to the pool: the lock is
+    // session-scoped to this specific backend, and a throw anywhere above must not strand it held
+    // for the rest of this connection's life in the pool (which would wedge every future sweep).
+    try {
+      await sweepClient.query(`select pg_advisory_unlock(${SWEEP_LOCK_KEY})`)
+    } catch (err) {
+      console.warn('[sweep] failed to release advisory lock:', err)
+    }
     sweepClient.release()
   }
 })
@@ -388,7 +473,7 @@ app.post('/sweep', async (c) => {
 app.post('/boards', async (c) => {
   const expected = process.env.CONTENTPROCESSOR_TOKEN || ''
   const auth = c.req.header('authorization')
-  if (expected.length === 0 || auth !== `Bearer ${expected}`) {
+  if (!bearerMatches(auth, expected)) {
     return c.json({ error: 'Unauthorized' }, 401)
   }
 

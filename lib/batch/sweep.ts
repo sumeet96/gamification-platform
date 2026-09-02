@@ -8,8 +8,11 @@
  * Two properties the sweep depends on:
  *   - It takes NO source id. A cron has no way to know which sources are outstanding, which is
  *     why the previous /sync-batch (which required one) could never have been driven by a timer.
- *   - Ingestion is idempotent per work item: `commitWorkItem` marks the item `done` in the same
- *     transaction as its rows, so a sweep that runs twice over the same job cannot double-insert.
+ *   - Ingestion is safe against duplication per work item, including between two OVERLAPPING
+ *     sweeps (a cron and a manual "run now" click racing, or two open tabs): `commitWorkItem`
+ *     claims the row with a conditional UPDATE before writing, in the same transaction as its
+ *     rows, so a second concurrent call for the same item finds it already claimed, does not
+ *     insert, and returns `claimed: false` instead of erroring. See `lib/batch/store.ts`.
  */
 import type { BatchProvider, BatchResult, JobRef } from './types.ts'
 import { openJobs, commitWorkItem, failWorkItem, type Query } from './store.ts'
@@ -93,12 +96,14 @@ export async function sweepBatchJobs(deps: SweepDeps, opts: { maxJobs?: number }
         continue
       }
       try {
-        await commitWorkItem(query, {
+        const { claimed } = await commitWorkItem(query, {
           sourceId: job.sourceId,
           itemKey: r.key,
           write: () => ingest({ sourceId: job.sourceId, itemKey: r.key, text: r.text, model: r.model }),
         })
-        report.itemsIngested++
+        // `claimed: false` means an overlapping sweep already committed this item first --
+        // nothing was written by this call, so it must not be double-counted as new ingestion.
+        if (claimed) report.itemsIngested++
       } catch (e: any) {
         await failWorkItem(query, { sourceId: job.sourceId, itemKey: r.key, error: String(e?.message ?? e) })
         report.itemsFailed++

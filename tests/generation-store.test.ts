@@ -12,6 +12,19 @@ import {
 } from '../lib/batch/store.ts'
 
 /**
+ * Extracts the actual status predicate from the claim statement's WHERE clause and evaluates it
+ * against the row's real status, instead of hardcoding a guess at what the guard says -- see the
+ * identical helper in tests/batch-commit-concurrency.test.ts for why this matters.
+ */
+function matchesStatusGuard(q: string, currentStatus: string): boolean {
+  const whereClause = q.slice(q.indexOf(' where '))
+  const m = whereClause.match(/status\s*(<>|=)\s*'(\w+)'/)
+  if (!m) throw new Error(`fakeDb: claim query missing a status guard in its WHERE clause: ${q}`)
+  const [, op, value] = m
+  return op === '<>' ? currentStatus !== value : currentStatus === value
+}
+
+/**
  * A fake Postgres just capable enough for these queries. Deliberately hand-rolled rather
  * than mocked: the point is to exercise the real SQL-shaped control flow (including
  * BEGIN/COMMIT/ROLLBACK ordering) without a database.
@@ -21,6 +34,10 @@ function fakeDb() {
   const sources = new Map<string, { plan_fingerprint: string | null }>()
   const log: string[] = []
   let failNextWrite = false
+  // This fakeDb is single-connection (unlike tests/batch-commit-concurrency.test.ts, which
+  // models overlapping transactions on purpose): one pending claim at a time is enough to
+  // exercise rollback-undoes-the-claim for these sequential tests.
+  let pendingClaimKey: string | null = null
 
   const k = (s: string, i: string) => `${s}::${i}`
 
@@ -28,7 +45,18 @@ function fakeDb() {
     const q = sql.trim().replace(/\s+/g, ' ').toLowerCase()
     log.push(q.slice(0, 40))
 
-    if (q === 'begin' || q === 'commit' || q === 'rollback') return { rows: [] }
+    if (q === 'begin' || q === 'commit') return { rows: [] }
+    if (q === 'rollback') {
+      if (pendingClaimKey) {
+        const it = items.get(pendingClaimKey)
+        if (it && it._preClaim !== undefined) {
+          it.status = it._preClaim
+          delete it._preClaim
+        }
+        pendingClaimKey = null
+      }
+      return { rows: [] }
+    }
 
     if (q.startsWith('select plan_fingerprint from sources')) {
       const s = sources.get(params[0] as string)
@@ -55,10 +83,23 @@ function fakeDb() {
     if (q.startsWith('select item_key, status from generation_work_items')) {
       return { rows: [...items.values()].filter(r => r.source_id === params[0]) }
     }
-    if (q.startsWith("update generation_work_items set status = 'done'")) {
+    if (q.startsWith("update generation_work_items set status = 'done', updated_at")) {
+      // The claim step: commitWorkItem's first statement, issued before write() runs.
+      const key = k(params[0] as string, params[1] as string)
+      const it = items.get(key)
+      if (!it || !matchesStatusGuard(q, it.status)) return { rows: [] } // nothing to claim
+      it._preClaim = it.status
+      it.status = 'done'
+      pendingClaimKey = key
+      return { rows: [{ item_key: params[1] }] }
+    }
+    if (q.startsWith('update generation_work_items set result_ids')) {
+      // The finalize step: only reached after a successful claim, once write() has resolved.
       if (failNextWrite) throw new Error('simulated write failure')
       const it = items.get(k(params[0] as string, params[1] as string))
-      Object.assign(it, { status: 'done', result_ids: JSON.parse(params[2] as string), error: null, attempts: it.attempts + 1 })
+      Object.assign(it, { result_ids: JSON.parse(params[2] as string), error: null, attempts: it.attempts + 1 })
+      delete it._preClaim
+      pendingClaimKey = null
       return { rows: [] }
     }
     if (q.startsWith("update generation_work_items set status = 'failed'")) {

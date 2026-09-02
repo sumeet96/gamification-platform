@@ -5,6 +5,7 @@ import { Upload, FileText, Loader2, X, CheckCircle2, AlertCircle } from 'lucide-
 import { createUploadSession, confirmUpload } from './upload-actions'
 import { getSourceStatuses } from './status-actions'
 import { restartProcessing } from './reprocess-actions'
+import { runSweep } from './sweep-actions'
 import {
   JobState,
   deriveJobState,
@@ -17,13 +18,16 @@ import {
 } from '@/lib/instructor/upload-status'
 import Link from 'next/link'
 
-type TrackedJob = {
+// Exported so page.tsx (the server component that renders this) can type the seed list it builds
+// from a plain DB read -- see the `initialJobs` prop below.
+export type TrackedJob = {
   fileName: string
   sourceId: string | null
   state: JobState
   itemCount: number
   processingMessage?: string | null
   processingUpdatedAt?: string | null
+  hasSubmittedBatchWork?: boolean
   // 'not_attempted' until the first status poll returns a games_status --
   // that read is correct for a job that hasn't even started uploading yet
   // (there is no source row to have a games_status), and deriveGamesState
@@ -33,14 +37,18 @@ type TrackedJob = {
   connectionsDrafted: number
 }
 
-export default function PdfUploader({ courseId, courseJoinCode }: { courseId: number, courseJoinCode: string }) {
+export default function PdfUploader({ courseId, courseJoinCode, initialJobs }: { courseId: number, courseJoinCode: string, initialJobs?: TrackedJob[] }) {
   const [stagedFiles, setStagedFiles] = useState<File[]>([])
   const [isUploading, setIsUploading] = useState(false)
   const [progress, setProgress] = useState(0)
   const [sourceKind, setSourceKind] = useState<'pdf'|'docx'|'pptx'|'vault_snapshot'>('pdf')
   const fileInputRef = useRef<HTMLInputElement>(null)
-  
-  const [jobs, setJobs] = useState<TrackedJob[]>([])
+
+  // Seeded from the server (page.tsx) with any source still mid-pipeline when the page loaded --
+  // without this, the tracker starts empty on every reload and the "Run sweep now" button (which
+  // only renders while a tracked job is batch_parked) has no way to ever come back for a batch
+  // parked in a previous browser session (review HIGH 1).
+  const [jobs, setJobs] = useState<TrackedJob[]>(initialJobs ?? [])
   const resetTimeoutRef = useRef<NodeJS.Timeout | null>(null)
 
   // Restart-processing UI state, keyed by sourceId. Separate from `jobs` because it tracks the
@@ -49,16 +57,47 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
   const [restarting, setRestarting] = useState<Record<string, boolean>>({})
   const [restartNotice, setRestartNotice] = useState<Record<string, string>>({})
 
+  // "Run sweep now" state -- course-level, not keyed by sourceId like restarting/restartNotice
+  // above, because /sweep itself takes no source id: one click reconciles every open batch job for
+  // this instructor's whole account (sweep-actions.ts), not just the sources tracked on this page.
+  const [sweeping, setSweeping] = useState(false)
+  // `isError` drives the styling below -- distinct colour from a clean success, same pattern the
+  // job list already uses for 'failed'/'queued_stale' (text-red-400 vs text-slate-400).
+  const [sweepNotice, setSweepNotice] = useState<{ text: string; isError: boolean } | null>(null)
+  // Set only after a timed-out sweep (res.timedOut from sweep-actions.ts). `sweeping` itself already
+  // goes false once the fetch settles -- this is a SEPARATE lock so the button stays disabled a
+  // while longer instead of re-enabling the instant the outbound fetch gives up. Without it, an
+  // aborted-but-still-running sweep on the server looked "finished" to the button and an impatient
+  // instructor could stack sweeps against it (review issue 2).
+  const [sweepCooldown, setSweepCooldown] = useState(false)
+  const sweepCooldownRef = useRef<NodeJS.Timeout | null>(null)
+  // 60s: the same backoff this file already uses for polling a batch_parked job (see pollIntervalMs
+  // below) -- long enough that a sweep which was merely slow, not stuck, has a real chance to land
+  // server-side before the button opens back up.
+  const SWEEP_TIMEOUT_COOLDOWN_MS = 60000
+
   // B2/B3 Polling logic
   useEffect(() => {
     let timeoutId: NodeJS.Timeout
     let mounted = true
     let currentReq: Promise<any> | null = null
 
+    // Computed once per effect run (from the same `jobs` this effect already depends on), not
+    // recomputed inside poll() -- jobs can't change mid-effect; only a setJobs call re-runs this
+    // whole effect with a fresh `jobs` closure, which is what already drives the polling loop (see
+    // the comment at the setJobs call below).
+    const activeJobs = jobs.filter(j => j.sourceId && !isPipelineTerminal(j.state, j.gamesState))
+    // Back off to 60s once EVERY active job is batch_parked -- a park can legitimately run for
+    // hours, and polling it every 5s was ~720 Neon round-trips/hour (each carrying the
+    // hasSubmittedBatchWork exists subquery) just to keep finding nothing new (review MED 2). Any
+    // other non-terminal state keeps the fast interval: those resolve in seconds to minutes and the
+    // instructor is likely still watching.
+    const pollIntervalMs = activeJobs.length > 0 && activeJobs.every(j => j.state === 'batch_parked')
+      ? 60000
+      : 5000
+
     const poll = async () => {
       if (!mounted || document.hidden) return
-      
-      const activeJobs = jobs.filter(j => j.sourceId && !isPipelineTerminal(j.state, j.gamesState))
       if (activeJobs.length === 0) return
 
       const sourceIds = activeJobs.map(j => j.sourceId!)
@@ -77,10 +116,10 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
           const updated = res.sources!.find(s => s.sourceId === job.sourceId)
           if (!updated) return job
 
-          const newState = deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now(), updated.processingUpdatedAt)
+          const newState = deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now(), updated.processingUpdatedAt, updated.hasSubmittedBatchWork)
           const newGamesState = deriveGamesState(updated.gamesStatus as any, updated.gamesBuiltAt, Date.now())
           const drafted = updated.gamesReport?.connections?.drafted ?? 0
-          return { ...job, state: newState, itemCount: updated.itemCount || 0, gamesState: newGamesState, connectionsDrafted: drafted, processingMessage: updated.processingMessage, processingUpdatedAt: updated.processingUpdatedAt }
+          return { ...job, state: newState, itemCount: updated.itemCount || 0, gamesState: newGamesState, connectionsDrafted: drafted, processingMessage: updated.processingMessage, processingUpdatedAt: updated.processingUpdatedAt, hasSubmittedBatchWork: updated.hasSubmittedBatchWork }
         }))
       } else if (mounted) {
         // A failed request must reschedule explicitly. Rescheduling only
@@ -90,7 +129,7 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
         // effect never re-ran, and polling stopped dead for the rest of the
         // session with the row frozen on "Generating questions…" and nothing
         // surfaced to the instructor.
-        timeoutId = setTimeout(poll, 5000)
+        timeoutId = setTimeout(poll, pollIntervalMs)
       }
     }
 
@@ -103,9 +142,8 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
 
     document.addEventListener('visibilitychange', handleVisibilityChange)
 
-    const hasActive = jobs.some(j => j.sourceId && !isPipelineTerminal(j.state, j.gamesState))
-    if (hasActive) {
-      timeoutId = setTimeout(poll, 5000)
+    if (activeJobs.length > 0) {
+      timeoutId = setTimeout(poll, pollIntervalMs)
     }
 
     return () => {
@@ -119,6 +157,7 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
   useEffect(() => {
     return () => {
       if (resetTimeoutRef.current) clearTimeout(resetTimeoutRef.current)
+      if (sweepCooldownRef.current) clearTimeout(sweepCooldownRef.current)
     }
   }, [])
 
@@ -154,30 +193,34 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
     setStagedFiles(prev => prev.filter((_, i) => i !== index))
   }
 
-  const forceCheck = async (sourceId: string) => {
-    const res = await getSourceStatuses(courseId, [sourceId])
+  // Shared by forceCheck (one source) and handleSweep's post-sweep refresh (every tracked source)
+  // -- getSourceStatuses already accepts a sourceIds[] array, so a multi-source refresh is one round
+  // trip, not N (review LOW 4).
+  const forceCheckMany = async (sourceIds: string[]) => {
+    if (sourceIds.length === 0) return
+    const res = await getSourceStatuses(courseId, sourceIds)
     if (res.success && res.sources) {
       setJobs(prev => prev.map(job => {
-        if (job.sourceId === sourceId) {
-          const updated = res.sources!.find(s => s.sourceId === sourceId)
-          if (updated) {
-            return {
-              ...job,
-              // Same fourth argument as the poll loop above (:80) -- omitting it made
-              // deriveJobState fall back to createdAt, deriving 'stalled' for any healthy
-              // source created more than 5 minutes ago and revealing a Restart button that
-              // then correctly refused the claim ("Already running", defect 4).
-              state: deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now(), updated.processingUpdatedAt),
-              itemCount: updated.itemCount || 0,
-              gamesState: deriveGamesState(updated.gamesStatus as any, updated.gamesBuiltAt, Date.now()),
-              connectionsDrafted: updated.gamesReport?.connections?.drafted ?? 0
-            }
-          }
+        if (!job.sourceId || !sourceIds.includes(job.sourceId)) return job
+        const updated = res.sources!.find(s => s.sourceId === job.sourceId)
+        if (!updated) return job
+        return {
+          ...job,
+          // Same fourth argument as the poll loop above (:80) -- omitting it made
+          // deriveJobState fall back to createdAt, deriving 'stalled' for any healthy
+          // source created more than 5 minutes ago and revealing a Restart button that
+          // then correctly refused the claim ("Already running", defect 4).
+          state: deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now(), updated.processingUpdatedAt, updated.hasSubmittedBatchWork),
+          itemCount: updated.itemCount || 0,
+          gamesState: deriveGamesState(updated.gamesStatus as any, updated.gamesBuiltAt, Date.now()),
+          connectionsDrafted: updated.gamesReport?.connections?.drafted ?? 0,
+          hasSubmittedBatchWork: updated.hasSubmittedBatchWork
         }
-        return job
       }))
     }
   }
+
+  const forceCheck = (sourceId: string) => forceCheckMany([sourceId])
 
   // "Restart processing" -- restartProcessing (reprocess-actions.ts) reclaims a 'failed' or
   // stalled-'processing' source and re-triggers /process. On success, optimistically flip the job
@@ -208,6 +251,59 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
       }
     } finally {
       setRestarting(prev => ({ ...prev, [sourceId]: false }))
+    }
+  }
+
+  // "Run sweep now" -- the in-app manual fallback for POST /sweep (sweep-actions.ts's runSweep).
+  // Shown only while at least one tracked job is 'batch_parked' (see the JSX below): every other
+  // job state is unaffected by a sweep, since it only reconciles submitted batch work items. After
+  // a successful call, force-check every source with a sourceId through the SAME forceCheck path
+  // the "Check again" button already uses, rather than inventing a second refresh mechanism -- a
+  // source the sweep just finalised then flips to 'ready' without a manual reload.
+  const handleSweep = async () => {
+    setSweeping(true)
+    setSweepNotice(null)
+    try {
+      const res = await runSweep(courseId)
+      if (res.success) {
+        const ingestedPart = res.itemsIngested > 0
+          ? `${res.itemsIngested} item${res.itemsIngested === 1 ? '' : 's'} ingested`
+          : 'nothing new yet'
+        // Surfaced, not swallowed (review LOW 3): a sweep whose provider batch job expired can
+        // ingest some items and still fail others in the same pass -- reporting only jobsChecked
+        // and itemsIngested read as unconditional success even when work was lost. Only a COUNT of
+        // errors, never the error text itself: /sweep is global, so that text can name another
+        // instructor's job (review HIGH 1) -- the full detail lands in the server log instead
+        // (sweep-actions.ts).
+        const failedPart = res.itemsFailed > 0
+          ? ` -- ${res.itemsFailed} item${res.itemsFailed === 1 ? '' : 's'} failed` +
+            (res.errorCount > 0 ? ` (${res.errorCount} error${res.errorCount === 1 ? '' : 's'} logged server-side)` : '')
+          : ''
+        // "across the whole system", not "your results": jobsChecked/itemsIngested/itemsFailed
+        // reconcile every open batch job for every instructor, not just this course's (review HIGH
+        // 1's second half) -- sweep-actions.ts has no per-instructor breakdown to scope this to.
+        setSweepNotice({
+          text: `Checked ${res.jobsChecked} job${res.jobsChecked === 1 ? '' : 's'} across the whole system (not just this course) -- ${ingestedPart}.${failedPart}`,
+          isError: res.itemsFailed > 0,
+        })
+        await forceCheckMany(jobs.filter(j => j.sourceId).map(j => j.sourceId!))
+      } else if (res.timedOut) {
+        // The outbound fetch gave up; the sweep itself is still running server-side (sweep-actions
+        // .ts's comment on SweepResult). Do not present this as a finished, safely-retriable
+        // operation -- lock the button for a cooldown instead of letting `finally` below re-enable
+        // it immediately (review issue 2).
+        setSweepNotice({
+          text: 'Sweep is taking longer than expected -- it is likely still running on the server. Please wait before trying again.',
+          isError: true,
+        })
+        setSweepCooldown(true)
+        if (sweepCooldownRef.current) clearTimeout(sweepCooldownRef.current)
+        sweepCooldownRef.current = setTimeout(() => setSweepCooldown(false), SWEEP_TIMEOUT_COOLDOWN_MS)
+      } else {
+        setSweepNotice({ text: res.error || 'Sweep failed.', isError: true })
+      }
+    } finally {
+      setSweeping(false)
     }
   }
 
@@ -381,7 +477,27 @@ export default function PdfUploader({ courseId, courseJoinCode }: { courseId: nu
       {/* Jobs Tracker */}
       {jobs.length > 0 && (
         <div className="flex flex-col gap-3 mt-4">
-          <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">Upload Jobs</h4>
+          <div className="flex items-center justify-between mb-1 gap-2">
+            <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider">Upload Jobs</h4>
+            {/* Shown only while something is actually parked -- every other job state is
+                unaffected by a sweep (it only reconciles submitted batch work items), so surfacing
+                this unconditionally would offer a control that does nothing most of the time. */}
+            {jobs.some(j => j.state === 'batch_parked') && (
+              <button
+                onClick={handleSweep}
+                disabled={sweeping}
+                className="shrink-0 flex items-center gap-1.5 text-blue-400 hover:underline hover:text-blue-300 text-xs font-semibold transition-colors disabled:opacity-50"
+              >
+                {sweeping && <Loader2 className="w-3 h-3 animate-spin" />}
+                {sweeping ? 'Sweeping…' : 'Run sweep now'}
+              </button>
+            )}
+          </div>
+          {sweepNotice && (
+            <span className={`text-xs -mt-2 ${sweepNotice.isError ? 'text-red-400' : 'text-slate-400'}`}>
+              {sweepNotice.text}
+            </span>
+          )}
           {jobs.map((job, i) => (
             <div key={i} className="flex flex-col p-4 bg-slate-900/60 rounded-xl border border-slate-700/50 shadow-inner">
               <div className="flex justify-between items-center mb-3">

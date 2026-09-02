@@ -42,7 +42,11 @@ export async function getSourceStatuses(courseId: number, sourceIds: string[]) {
         s.games_built_at as "gamesBuiltAt",
         s.games_report as "gamesReport",
         s.processing_message as "processingMessage",
-        s.processing_updated_at as "processingUpdatedAt"
+        s.processing_updated_at as "processingUpdatedAt",
+        exists (
+          select 1 from generation_work_items w
+          where w.source_id = s.id and w.status = 'submitted'
+        ) as "hasSubmittedBatchWork"
       from sources s
       left join item_counts c on c.source_id = s.id
       where s.id = any(${sourceIds}::text[])
@@ -60,7 +64,8 @@ export async function getSourceStatuses(courseId: number, sourceIds: string[]) {
         gamesBuiltAt: r.gamesBuiltAt ? r.gamesBuiltAt.toISOString() : null,
         gamesReport: r.gamesReport,
         processingMessage: r.processingMessage,
-        processingUpdatedAt: r.processingUpdatedAt ? r.processingUpdatedAt.toISOString() : null
+        processingUpdatedAt: r.processingUpdatedAt ? r.processingUpdatedAt.toISOString() : null,
+        hasSubmittedBatchWork: r.hasSubmittedBatchWork
       }))
     }
   } catch (err: any) {

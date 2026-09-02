@@ -18,6 +18,11 @@ export default defineConfig({
           // header would have allowed forging any student's or instructor's session.
           // The function's own credential rotates independently of student sessions.
           CONTENTPROCESSOR_TOKEN: process.env.CONTENTPROCESSOR_TOKEN!,
+          // Read at neon-functions/content-processor.ts:317 to authorize the external
+          // scheduler's sweep call, separately from CONTENTPROCESSOR_TOKEN so the
+          // scheduler and the instructor's manual "Run sweep now" button can rotate
+          // independently.
+          SWEEP_TOKEN: process.env.SWEEP_TOKEN!,
           GEMINI_API_KEY: process.env.GEMINI_API_KEY!,
           // createClient('gemini', ...) (scripts/lib/llm-client.mjs) hard-errors without a model --
           // the model is configuration, never a script edit (CLAUDE.md). /boards' crossword clue

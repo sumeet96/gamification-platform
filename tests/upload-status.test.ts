@@ -25,6 +25,52 @@ test('deriveJobState - processing', () => {
   assert.equal(deriveJobState('processing', new Date().toISOString(), Date.now()), 'working')
 })
 
+// --- batch_parked --------------------------------------------------------
+// A source with an open ('submitted') generation_work_items row is parked in the
+// provider's batch queue, not stalled -- same predicate reprocess-claim.ts's
+// claimSource uses to refuse a restart (HANDOFF.md), so UI and server cannot drift.
+
+test('deriveJobState - processing, stale, with submitted batch work is batch_parked, not stalled', () => {
+  const staleUpdate = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+  assert.equal(
+    deriveJobState('processing', new Date().toISOString(), Date.now(), staleUpdate, true),
+    'batch_parked'
+  )
+})
+
+test('deriveJobState - processing, stale, without submitted batch work is still stalled', () => {
+  const staleUpdate = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+  assert.equal(
+    deriveJobState('processing', new Date().toISOString(), Date.now(), staleUpdate, false),
+    'stalled'
+  )
+})
+
+test('deriveJobState - processing, fresh, with submitted batch work is batch_parked', () => {
+  const freshUpdate = new Date().toISOString()
+  assert.equal(
+    deriveJobState('processing', new Date().toISOString(), Date.now(), freshUpdate, true),
+    'batch_parked'
+  )
+})
+
+test('deriveJobState - omitting hasSubmittedBatchWork reproduces old behaviour exactly', () => {
+  const staleUpdate = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+  assert.equal(
+    deriveJobState('processing', new Date().toISOString(), Date.now(), staleUpdate),
+    'stalled'
+  )
+  const freshUpdate = new Date().toISOString()
+  assert.equal(
+    deriveJobState('processing', new Date().toISOString(), Date.now(), freshUpdate),
+    'working'
+  )
+})
+
+test('isJobTerminal - batch_parked is not terminal', () => {
+  assert.equal(isJobTerminal('batch_parked'), false)
+})
+
 test('getJobMessage - ready', () => {
   assert.equal(getJobMessage('ready', 5), '5 questions ready.')
   assert.equal(getJobMessage('ready', 0), '0 questions generated — the deck may be mostly images.')
