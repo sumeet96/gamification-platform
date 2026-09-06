@@ -3366,11 +3366,31 @@ unclaimed.
 `kind: 'complete'` scoring path — the board token reissues on refetch and reaching `complete` from
 outside the UI was abandoned rather than forced.
 
-**OPEN QUESTION, under investigation, do not settle it from this entry.** A wrong connections guess
-shows the student `-10` on screen, but the `guess_submitted` row stores `is_correct: false` with
-`points_delta: NULL`. The penalty appears to be tallied only at board completion, which would mean a
-student who abandons a board leaves no record of points they were shown — and the per-question log is
-the deliverable. This is inference, not measurement: the `complete` path was never reached. The
-decision (record the penalty per guess, leave it on completion only, or make abandonment write a
-terminal row) is **deferred until `kind: 'complete'` has actually been exercised and what it writes
-is known.** Ruling requested and explicitly postponed by the user on 6 Sep.
+**RESOLVED by measurement, 7 Sep 2026 (`spike-data/connections-complete-probe.mjs`).** The entry
+above originally left this open on the inference that a wrong connections guess showed the student
+`-10` while the `guess_submitted` row stored `points_delta: NULL`, so the penalty might never be
+recorded. Both terminal paths were then driven for real:
+
+| | four wrong guesses → `complete` | four groups solved → `complete` |
+|---|---|---|
+| `complete` returns | `accrual 0, mistakeCost -40, floor -30, net -70` | `accrual 80, bonus 20, net 100, perfect true` |
+| `guess_submitted` | ×4, `points_delta` NULL | ×4, `points_delta` NULL |
+| `group_solved` | — | ×4, `points_delta` **20** each |
+| `board_complete` | ×1, `points_delta` **-70** | ×1, `points_delta` **20** (the bonus alone) |
+
+**The accounting is correct and must not be "fixed".** Points are booked to `group_solved` as they
+are earned; `board_complete` carries only the remainder — the bonus on a win, the mistake cost plus
+floor on a loss. Summing `points_delta` over the log reproduces the true net either way (80 + 20 =
+100; 0 + −70 = −70) with no double-counting. `guess_submitted` is deliberately a BEHAVIOURAL row, not
+a scoring row. Do not add `points_delta` to it: that would double-count every mistake against
+`board_complete`'s `mistakeCost`.
+
+**The real gap is narrower, and is abandonment.** All of the above depends on `complete` firing. It
+does not always: the 6 Sep browser run abandoned a connections board and left FIVE `guess_submitted`
+rows and NO `board_complete` at all, so mistakes shown on screen are absent from the log entirely. A
+started-but-abandoned board therefore contributes behavioural rows with no scoring row. For a 2×2
+factorial this is an analysis hazard rather than a cosmetic one — dropout may itself differ by arm,
+and the students most likely to abandon are plausibly the ones the timer condition is acting on, so
+the missing rows would not be missing at random. **Proposed direction: leave the scoring shape alone
+and make abandonment write a terminal `board_complete` with its own `terminal_reason`, so every
+board that starts has exactly one scoring row.** Not yet built, not yet approved.
