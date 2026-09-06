@@ -13,9 +13,19 @@
 // docs/architecture/vault-branch-isolation.md.
 
 import { execSync } from 'node:child_process';
+import {
+  extractBranchId,
+  branchIdsAgree,
+  bucketFunctionAgreementFailure,
+  appendFailure,
+  VAULT_BRANCH_ID,
+} from './lib/branch-agreement.mjs';
 
 const PILOT_BRANCHES = ['main', 'business-gamification'];
 const PILOT_DB = 'main'; // the Neon branch the pilot uses
+// VAULT_BRANCH_ID lives in ./lib/branch-agreement.mjs (verified 6 Sep 2026 against the live
+// vault-dev branch) so the pure agreement logic and the constant it's checked against travel
+// together and are unit-testable without this script's git/env side effects.
 
 const gitBranch = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8' }).trim();
 const neonBranch = process.env.NEON_BRANCH ?? '(unset)';
@@ -45,6 +55,41 @@ if (isVaultLine && onPilotDb) {
   console.log(`\nNOTE: "${gitBranch}" is neither a known pilot branch nor a vault branch.`);
   console.log('      No rule applies. Check by hand which database you mean to touch.');
 }
+
+// --- Bucket / function-URL agreement -------------------------------------------------------
+// The incident this guards against (24 Aug 2026): scripts/make-vault-env.mjs hand-enumerated four
+// variables to swap and missed AWS_ENDPOINT_URL_S3, leaving the vault line's bucket pointed at
+// the PILOT's bucket -- a vault upload would have written an object into the pilot's storage.
+// Both the compute function and the storage bucket are branch-scoped and their hostnames embed
+// the Neon branch id (docs/architecture/vault-branch-isolation.md step 6); if the two disagree,
+// one of them is pointed at the wrong branch and an upload would land in the OTHER line's bucket.
+const functionUrl = process.env.CONTENTPROCESSOR_URL;
+const storageUrl = process.env.AWS_ENDPOINT_URL_S3;
+const functionBranchId = extractBranchId(functionUrl, { functionName: 'contentprocessor' });
+const storageBranchId = extractBranchId(storageUrl);
+
+const missing = [];
+if (!functionUrl) missing.push('CONTENTPROCESSOR_URL is unset');
+else if (functionBranchId === null) missing.push('CONTENTPROCESSOR_URL is unparseable');
+if (!storageUrl) missing.push('AWS_ENDPOINT_URL_S3 is unset');
+else if (storageBranchId === null) missing.push('AWS_ENDPOINT_URL_S3 is unparseable');
+
+if (missing.length > 0) {
+  // A skip is not a pass. On the pilot (or an unclassified) line we still just skip and move on
+  // -- these two vars are legitimately unset in plenty of dev setups. On the vault line this is
+  // exactly the check that would have caught the 24 Aug 2026 incident, so a skip there is promoted
+  // to a hard failure rather than silently passing.
+  console.log(`\nbucket/function check: SKIPPED (${missing.join(', ')})`);
+} else if (branchIdsAgree(functionBranchId, storageBranchId)) {
+  console.log(`bucket/function branch: "${functionBranchId}" (agree)`);
+} else {
+  console.log(`bucket/function branch: "${functionBranchId}" vs "${storageBranchId}" (MISMATCH)`);
+}
+
+// Decision logic lives in scripts/lib/branch-agreement.mjs so it is unit-testable without git/env
+// side effects -- see bucketFunctionAgreementFailure's doc comment for the three outcomes,
+// including the pilot/unclassified-line-pointed-at-vault case (Fix, 6 Sep 2026).
+fail = appendFailure(fail, bucketFunctionAgreementFailure(isVaultLine, functionBranchId, storageBranchId, missing));
 
 if (fail) {
   console.error(`\nISOLATION CHECK FAILED\n  ${fail}\n`);

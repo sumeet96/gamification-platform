@@ -218,6 +218,11 @@ plan reads correctly:
 
 Re-run `scripts/check-isolation.mjs` afterwards — `deploy` also pulls env.
 
+**[you]** Then run `node --env-file=.env.local scripts/check-deployed-secrets.mjs`. `check-isolation.mjs`
+only checks that local config points at the right branch; this instead probes the DEPLOYED function
+itself, because on 6 Sep 2026 the deployed SWEEP_TOKEN silently did not match `.env.local` while every
+static check and all 840 tests passed. It has a side effect (a real sweep runs) — see its header.
+
 **The pilot's `.neon` must keep saying `"branch": "main"`.** Never run `neon checkout` in
 `Gamification/` without meaning it. Deploy order for the pilot is unchanged: Neon function first,
 Vercel second, never the reverse.
