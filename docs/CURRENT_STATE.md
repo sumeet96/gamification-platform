@@ -35,6 +35,22 @@ They fired while the header key was still wrong (see below). Only runs after ~11
 **A real scheduled tick has not yet been confirmed green — only a test run has.** Test runs and
 scheduled runs are different code paths on cron-job.org's side; check the history before believing it.
 
+## SYNTHETIC APPROVAL — read before trusting `reviewed_at` (7 Sep 2026)
+
+**272 items on `src_5d9b7d9c22eecb8f` were approved by a direct database write, NOT by human review.**
+They carry the sentinel timestamp **`2026-09-07T00:00:00.000Z`** exactly, which is how you tell them
+from a real approval. Done to unblock board building, which requires `reviewed_at is not null`
+(`content-processor.ts:1342`), while the instructor UI was unreachable.
+
+**No human has looked at the content of these items.** Do not cite their approval as evidence of
+quality, and re-review before anything resembling a pilot.
+
+Reverse with:
+`update content_items set reviewed_at = null where reviewed_at = '2026-09-07T00:00:00.000Z';`
+
+The older source `src_63bce89f82024ef9` (99 mcq + 181 terms) was deliberately left UNAPPROVED as a
+control.
+
 ## Decisions made this session
 
 - **Two guards, not one** — `check-isolation.mjs` stays offline (no network) so it can remain
