@@ -23,15 +23,17 @@ job is not registered, and **no part of slice 5 or the sweep path has ever been 
 
 **Nothing is half-finished.** The session ended at a clean commit, pushed, with 871 tests passing.
 
-The one task that was attempted and blocked: registering the external cron job. `console.cron-job.org`
-redirected to a sign-in page and signing in is not something Claude does. A browser tab was left open
-on that login screen. Everything needed is in `docs/architecture/vault-branch-isolation.md` step 7;
-the exact values are:
+**The cron trigger is registered and verified working (6 Sep 2026).** cron-job.org job id **8395327**,
+"vault-dev batch sweep", `*/15 * * * *` UTC, POST, no body, header `Authorization: Bearer <SWEEP_TOKEN>`.
+A test run returned **200 OK in 1.44 s** with
+`{"jobsChecked":0,"jobsPending":0,"itemsIngested":0,"itemsFailed":0,"errors":[],"finalised":[]}`.
+Registered via the browser; free tier offers **no retry setting and a fixed 30 s timeout** — both
+tolerable because the sweep is idempotent and reruns every 15 minutes.
 
-- URL `https://br-delicate-bar-axurxl93-contentprocessor.compute.c-4.us-east-2.aws.neon.tech/sweep`
-- `POST`, no body, header `Authorization: Bearer <SWEEP_TOKEN>` (the 64-char value in `.env.local`)
-- every 15 minutes; enable retries if offered (see the transient note below)
-- use `SWEEP_TOKEN`, **never** `CONTENTPROCESSOR_TOKEN`
+**Scheduled runs from ~10:15–11:00 PM UTC on 6 Sep will show as 401 failures in the job history.**
+They fired while the header key was still wrong (see below). Only runs after ~11:10 PM are valid.
+**A real scheduled tick has not yet been confirmed green — only a test run has.** Test runs and
+scheduled runs are different code paths on cron-job.org's side; check the history before believing it.
 
 ## Decisions made this session
 
@@ -55,7 +57,12 @@ the exact values are:
 
 ## Open questions / blocked on
 
-- **Cron registration — blocked on you.** Requires signing in to cron-job.org.
+- **Confirm one REAL scheduled cron tick returns 200**, not just the test run. Job history at
+  `console.cron-job.org/jobs/8395327`.
+- **`SWEEP_TOKEN` rotation is optional and unresolved.** The token was never typed or transcribed by
+  Claude, but it did appear in one browser screenshot during the 6 Sep session. If rotating: change
+  `.env.local`, `npx neon deploy --env .env.local`, then `scripts/check-deployed-secrets.mjs`, then
+  update the cron-job.org header. Nothing is blocked either way.
 - **`roster_paste.csv` is untracked and NOT gitignored** — 110 roll numbers, in a repo that has
   already had one accidental commit, and roll numbers are what signup claims identity against.
   Offered to add it to `.gitignore`; the user has not answered. Unresolved.
@@ -71,16 +78,22 @@ the exact values are:
 
 ## Next 3 actions
 
-1. **Register the cron job** (values above), then confirm with
-   `node --env-file=.env.local scripts/check-deployed-secrets.mjs` and by watching a tick land.
-2. **Open a browser as a student and as an instructor** against the preview deployment. Six tiles
-   have never been played; slice 5 and the sweep UI have never been seen. This is the oldest and
+1. **Open a browser as a student and as an instructor** against the preview deployment. Six tiles
+   have never been played; slice 5 and the sweep UI have never been seen. This is now the oldest and
    most dangerous outstanding gap, not a formality.
+2. **Check one real scheduled cron tick went green** at `console.cron-job.org/jobs/8395327`
+   (ignore the 401s before ~11:10 PM UTC on 6 Sep).
 3. **Decide on `roster_paste.csv`** — gitignore it or delete it. One line of work, real downside if
    forgotten.
 
 ## Do not redo
 
+- **Do not suspect cron-job.org of stripping the `Authorization` header.** That hypothesis was
+  investigated on 6 Sep and is WRONG. The 401s were a malformed header key (`Bearer` instead of
+  `Authorization`), caused by a browser `form_input` call that wrote the DOM value without firing an
+  input event, so the page framework's state kept the old value and the save persisted it. Set such
+  fields via the native setter plus dispatched `input`/`change` events, and verify against a FRESH
+  PAGE LOAD, never the in-memory form — a screenshot confirmed a fix that had not happened.
 - **Do not re-measure the rerun yield.** 93 mcq + 179 terms = 272 items, 79%, 39/39 work items done,
   measured directly against `vault-dev` on 6 Sep. Recorded in `HANDOFF.md` §49.
 - **Do not cite 92% MCQ yield** — pre-fix corpus. See Decisions above.

@@ -3358,3 +3358,39 @@ request of a run, never on a retry. That is a cold-start connection reset on an 
 flakiness. **The 15-minute scheduler will be the first request after idle nearly every time it fires**,
 so it must be configured to retry or at least not alert on a single failure, or a healthy sweep path
 will look broken every few hours. The guard tolerates it by design (`scripts/lib/probe-result.mjs`).
+
+### Addendum: the cron trigger, registered the same day
+
+Registered on cron-job.org (job **8395327**, `*/15 * * * *` UTC, POST, no body,
+`Authorization: Bearer <SWEEP_TOKEN>`), verified by test run: **200 OK in 1.44 s**, response
+`{"jobsChecked":0,"jobsPending":0,"itemsIngested":0,"itemsFailed":0,"errors":[],"finalised":[]}`.
+The free tier has no retry setting and a fixed 30 s timeout; both are tolerable because the sweep is
+idempotent and reruns every 15 minutes, and `commitWorkItem`'s conditional claim makes an overlapping
+tick safe.
+
+Getting there took six failed attempts and produced a lesson worth more than the job itself.
+
+Repeated 401s led to a plausible and **wrong** hypothesis: that cron-job.org strips custom
+`Authorization` headers, reserving them for its own HTTP-auth toggle. It was labelled as inferred
+rather than proven, which is the only reason it did not become a documented "fact". Two options were
+drafted on top of it (add an `X-Sweep-Token` header to the function; move to GitHub Actions). Both
+would have been solutions to a problem that did not exist.
+
+The real cause: the operator's paste landed in the header **Key** box, producing `Bearer: <token>`
+with no `Authorization` header at all. The repair used the browser tool's `form_input`, which writes
+`element.value` directly. The page framework never received an input event, so its internal model kept
+the old value while the screen showed the new one — and the save persisted the model, not the screen.
+**A screenshot confirmed a fix that had not happened**, twice.
+
+What finally worked: set the value through
+`Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set` and dispatch `input` and
+`change`, then verify by **reloading the page from the server** rather than reading the form in memory.
+
+Diagnosis was done by comparing SHA-256 fingerprints of the token in the form against the one in
+`.env.local` (`3017d530ad75`, matching) rather than by reading the secret — which proved the credential
+was correct and moved suspicion to the header shape, where it belonged.
+
+This is the same failure mode as the dead `SWEEP_TOKEN` earlier the same day, one layer up: **the
+rendering of a thing is not the thing.** Green tests did not mean a live credential; a correct-looking
+form field did not mean correct saved state. Both were only caught by exercising the deployed artifact
+and reading back what the server actually held.
