@@ -3247,3 +3247,114 @@ it rather than double-running). The parse-failure fix is verified at test level 
 situ against a real parse failure. Duplicate concept notes (`churn` ↔ `attrition rate`, five
 case-variant pairs) remain unmerged — the user's call. `lib/instructor/upload-status.ts:71-72,131-133`
 has a duplicated `games_stalled` union member and a dead duplicate `case`; harmless, left uncleaned.
+
+## 49. A deployed credential was dead while every check passed (6 Sep 2026)
+
+The session began as a routine `/resume`. The checkpoint's three "next actions" turned out to be
+two-thirds already done — commit `3c8242f` had landed after the checkpoint was written and shipped
+the sweep trigger path and the `batch_parked` staleness fix. **Lesson: `git log` is ground truth,
+CURRENT_STATE.md is a claim.** The only genuinely open action was measuring the in-flight rerun.
+
+### The rerun yield, and a correction to how it should be cited
+
+Measured directly against `vault-dev`: the `gemini-3-flash-preview` rerun finished 31 Aug 03:48,
+all 39 work items `done`, source `ready`. **93 mcq + 179 term_definition = 272 items, 79% MCQ yield**
+against a real denominator (39 clusters x `MCQS_PER_CLUSTER` 3 = 117).
+
+The previous checkpoint called the comparison "not a clean A/B". That caveat was right about the
+older 259/280 runs but wrong about these two: `gemini-3.5-flash-lite` (64 mcq, 55%) and
+`gemini-3-flash-preview` (93 mcq, 79%) ran against **the same source snapshot** `src_5d9b7d9c22eecb8f`
+and the same 39 clusters, so the model is the only variable. That comparison is clean.
+
+**The 92% figure from the pre-fix runs must not be carried forward.** It was measured on the corpus
+that the PowerShell-zip backslash bug had mangled. On the corrected corpus the same model yields 79%.
+The corpus filter fix cost roughly 13 points of MCQ yield; it did not come free.
+
+Also confirmed: retire-and-replace works (the lite run's 210 items all carry `retired_at`, the
+preview run's 272 are live, no duplication), and `generator_model` is populated on exactly the 482
+rows written since that fix (64+146+93+179), with the older 644 still NULL as intended.
+
+### The defect: a correct commit, green tests, and a dead credential
+
+`3c8242f` added `POST /sweep`, a sweep-only `SWEEP_TOKEN`, and runbook step 7 telling the operator to
+register an external scheduler with that token. Everything about it was correct. 840 tests passed.
+
+Probing the **deployed** function found `SWEEP_TOKEN` returned **401**, while `CONTENTPROCESSOR_TOKEN`
+returned 200 on the same route. A 404 on a deliberately nonexistent route proved the 401 was real
+routing and not a catch-all.
+
+Root cause: `neon.ts:25` bakes `process.env.SWEEP_TOKEN` into the function's environment **at deploy
+time**, and `neon deploy` does not read `.env.local` unless passed `--env .env.local` (already
+recorded as "gotcha 1" in the isolation runbook). The deployed function therefore carried a value
+that did not match the local one.
+
+**Why this mattered more than it looked.** Had the scheduler been registered per step 7, every sweep
+would have 401'd forever, silently — batch jobs parked, nothing ingested, instructor UI showing
+nothing wrong. And the likely field workaround (give the scheduler `CONTENTPROCESSOR_TOKEN` instead)
+would have silently discarded the least-privilege property the commit existed to create. Blast radius
+was narrow only by luck: the manual button sends `CONTENTPROCESSOR_TOKEN` (`sweep-actions.ts:80`), so
+it worked, and the scheduler had not been registered yet.
+
+Fixed with `npx neon deploy --env .env.local`. Verified 200 afterwards, 3/3 stable.
+
+**This is the eighth entry in the "passed every static check while broken" list, and the first found
+before it cost anything.** The instrument that found it was an HTTP probe against the deployed
+artifact — nothing in the repo could have.
+
+### Least-privilege, verified rather than assumed
+
+With `SWEEP_TOKEN` working, its scoping became testable for the first time: 200 on `/sweep`, 401 on
+`/process` and `/boards`. Before the fix those two 401s proved nothing, because the token
+authenticated nowhere — a rejection gate with no capability control, exactly what `AGENTS.md` warns
+against. Both halves now pass on the same instrument.
+
+### The guards (`1ea235d`)
+
+Two, deliberately split. `check-isolation.mjs` is offline and mandated before every migration and
+generation run; folding an HTTP probe into it would make that guard slow and make it fail when the
+function is merely down. So the bucket check went in there, and the token probe became a separate
+post-deploy script.
+
+`check-isolation.mjs` gained a bucket/function agreement check: both the compute function and the
+storage bucket are branch-scoped and embed the Neon branch id in their hostname, so
+`CONTENTPROCESSOR_URL` and `AWS_ENDPOINT_URL_S3` must name the same branch. Derived from the env, not
+hardcoded, so no pilot hostname had to be invented. This closes the blind spot that made the guard
+unable to see the 24 Aug `make-vault-env.mjs` incident.
+
+`check-deployed-secrets.mjs` probes the deployed function. It includes a 404-on-nonexistent-route
+control so a blanket catch-all cannot make every "correctly refused" line pass vacuously, and it
+**never sends `CONTENTPROCESSOR_TOKEN` to `/process` or `/boards`** — that token is authorised there
+and the probe would trigger real work. That constraint reads as an omission; it is commented as
+deliberate so nobody "completes the matrix".
+
+### What the review caught, and a suggestion deliberately not taken
+
+`reviewer` found a MED false pass: the agreement check enforced the known vault branch id only on the
+vault line. On the pilot line (or a detached HEAD) both URLs set to the **vault** ids agree with each
+other, so the guard printed `(agree)` and exited 0. A pilot upload would have landed in the vault
+bucket and been processed into `vault-dev` while the `sources` row stayed on `main` — silent on both
+sides, the same shape as the bug the guard was built to prevent. Fixed.
+
+The reviewer also suggested adding a `PILOT_BRANCH_ID` mirror constant. **Deliberately not done.** The
+pilot's branch id is not knowable from this worktree without entering the pilot directory, which
+`AGENTS.md` forbids, and a fabricated value inside an isolation guard is worse than a documented gap —
+it would make the guard confidently wrong. The mirror direction is already covered by the vault-line
+check. Recorded in a comment so a later reader does not complete it with a guess.
+
+Two lower findings also fixed: the bearer token was being copied into every probe result object (no
+leak today, one stray `console.log` away from one), and the probe `fetch` had no timeout, so a hung
+sweep would have been classed as "no response" and retried into three real sweeps over ~15 minutes.
+
+### A stale fact and a misattributed date
+
+The builder's comments blamed the bucket incident on 6 Sep. It is documented under runbook step 6 as
+resolved **24 Aug 2026**; 6 Sep is the `SWEEP_TOKEN` incident. Corrected in three places. The other
+6 Sep dates in those files are correct and were left alone.
+
+### The cold-start transient is a pattern, not noise
+
+A probe returning no HTTP response at all fired on **three of three** runs today, always on the first
+request of a run, never on a retry. That is a cold-start connection reset on an idle function, not
+flakiness. **The 15-minute scheduler will be the first request after idle nearly every time it fires**,
+so it must be configured to retry or at least not alert on a single failure, or a healthy sweep path
+will look broken every few hours. The guard tolerates it by design (`scripts/lib/probe-result.mjs`).

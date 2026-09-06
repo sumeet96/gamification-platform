@@ -109,7 +109,9 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
   serving scopes on `course_id`, resolved server-side from `course_enrollments` (`HANDOFF.md` §40).
 - **Deploy the Neon function BEFORE the app, never after.** `npx neonctl deploy` then Vercel. The
   reverse leaves the old function composing boards the new serving filter cannot see, while the
-  instructor sees `gamesStatus = 'ready'` — silent on both sides.
+  instructor sees `gamesStatus = 'ready'` — silent on both sides. **Pass `--env .env.local`** — a
+  deploy without it bakes stale/empty secrets into the function, and on 6 Sep 2026 shipped a dead
+  `SWEEP_TOKEN` past 840 green tests. Run `scripts/check-deployed-secrets.mjs` after every deploy.
 - **Two lines, one project (24 Aug 2026).** `main` is the protected pilot line. Vault work lives on
   `feat/vault-ingestion` in a SEPARATE WORKTREE (`../Gamification-vault`, its own `.env.local`,
   `.vercel/` and `node_modules/`) against Neon branch `vault-dev`. A git branch isolates code, NOT
@@ -160,7 +162,7 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 ## Conventions
 
 - `npm test` runs `node --test tests/*.test.ts`. **No external test framework** — do not add vitest
-  or jest. 641 tests as of 21 Aug 2026. `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
+  or jest. 871 tests as of 6 Sep 2026. `npm run build` is NOT a type gate (`ignoreBuildErrors: true`) — run `npx tsc --noEmit`.
 - Prefer small, verifiable increments. Match the existing style; do not reformat unrelated files.
 - Both adaptivity levers must never be active at once, enforced structurally: games consume
   `resolveLever()` from `lib/game/engine.ts` and never branch on `config.lever` themselves.

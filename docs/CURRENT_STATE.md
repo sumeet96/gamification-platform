@@ -1,118 +1,106 @@
-# Current state — 31 August 2026
+# Current state — 6 September 2026
 
 ## Where we are
 
-**Slice 5 shipped, then three more silent-data-loss bugs were found by actually running the
-deployed pipeline.** Commits `06a6ca5` (Slice 5: CLI + restart action + heartbeat fix) and
-`be07e19` (three bugs found in situ). Full account: `HANDOFF.md` §48.
-
-**Correction to a false claim in the previous checkpoint.** This file previously said the 280
-vault items "carry the preview model as `generator_model`". That was false — measured directly
-against `vault-dev`, `generator_model` is NULL for **all 644** `content_items`, live and retired,
-on every path. The column existed; nothing had ever written it. The pre-existing 644 rows are
-deliberately left NULL — their model is not reliably known, and inventing provenance for research
-data is worse than a null. `generator_model` now gets written going forward (see below), but
-**do not trust anything this file says about `generator_model` on rows written before 31 Aug 2026**
-without re-checking the database.
-
-Slices 1–5 of `~/.claude/plans/if-it-is-not-polymorphic-summit.md` are now complete and committed.
-What remains: the sweep's automatic trigger, and the staleness rule for batch-parked sources.
+The vault ingestion line is code-complete through slice 5 and the sweep trigger path, and — for the
+first time — the deployed artifact has been probed rather than assumed. Commit `3c8242f` (sweep
+trigger, `batch_parked`, sweep-only token) had already landed before this session began, so two of
+the previous checkpoint's three "next actions" were done on arrival. This session measured the rerun
+yield, **found and fixed a dead `SWEEP_TOKEN` in the deployed function**, and shipped two isolation
+guards (`1ea235d`). What remains unbuilt: nothing in the plan. What remains undone: the external cron
+job is not registered, and **no part of slice 5 or the sweep path has ever been opened in a browser.**
 
 ## Working tree
 
-- Branch `feat/vault-ingestion`, worktree `../Gamification-vault`, Neon branch `vault-dev`
-  (isolation check passes).
-- Last commits: `be07e19` (three deploy-found defects) then `06a6ca5` (Slice 5) then `7d493ca`
-  (batch architecture).
-- One untracked file: `roster_paste.csv`.
+- Branch `feat/vault-ingestion`, worktree `../Gamification-vault`, Neon branch `vault-dev`.
+  Isolation guard passes, including the new bucket check.
+- Last commit `1ea235d` "feat: isolation guards for branch-scoped buckets and deployed secrets",
+  pushed to origin. Before it, `3c8242f`.
+- Uncommitted: **nothing** except untracked `roster_paste.csv` (see Open questions).
 - **Never `git add -A`** — course-material PDFs live in this tree.
 
 ## In progress right now
 
-A generation rerun is in flight, started via a shell-level `GEMINI_MODEL=gemini-3-flash-preview`
-override (shell env beats `--env-file`, verified) — its outcome is **not yet known** as this is
-written. Do not assume a result for it; check `vault-dev` directly before citing a number.
+**Nothing is half-finished.** The session ended at a clean commit, pushed, with 871 tests passing.
 
-Also open, deliberately left as-is:
+The one task that was attempted and blocked: registering the external cron job. `console.cron-job.org`
+redirected to a sign-in page and signing in is not something Claude does. A browser tab was left open
+on that login screen. Everything needed is in `docs/architecture/vault-branch-isolation.md` step 7;
+the exact values are:
 
-1. **`.env.local`'s `GEMINI_MODEL` was changed to `gemini-3.5-flash-lite` this session.** The
-   deployed function's env still carries whatever `.env.local` said at its last deploy — a UI
-   upload and a CLI run can therefore use different models without anything flagging it.
-2. **The sweep only runs when called manually.** No trigger is wired.
-3. **`deriveJobState` staleness rule is still unfixed** — a batch-parked source displays as
-   `stalled`, and the new Restart button correctly refuses to act on it rather than double-running.
+- URL `https://br-delicate-bar-axurxl93-contentprocessor.compute.c-4.us-east-2.aws.neon.tech/sweep`
+- `POST`, no body, header `Authorization: Bearer <SWEEP_TOKEN>` (the 64-char value in `.env.local`)
+- every 15 minutes; enable retries if offered (see the transient note below)
+- use `SWEEP_TOKEN`, **never** `CONTENTPROCESSOR_TOKEN`
 
 ## Decisions made this session
 
-- **The `TURBO_PASSWORD` override in the plan was deliberately not built.** There is no
-  `TURBO_PASSWORD` anywhere in the tree, and batch is not selectable from the UI — "run sync
-  instead of batch" would have been sync-vs-sync. Do not re-add it from a literal reading of the
-  plan file.
-- **The claim token IS `processing_updated_at`.** The heartbeat now beats every 60s (per-path
-  ceiling: PDF 28 min; vault sized from pending item count, 45 min floor, 4 h max) specifically so
-  that `releaseAsFailed` no-ops while a run is genuinely alive. A static uuid token would let the
-  failure write-back mark a healthy run failed — do not "simplify" this into one.
-- **`generator_model` is read from the actual call site, not `GEMINI_MODEL`.** The batch path uses
-  Google's returned `BatchJob.model`, because the env var can change between submit and sweep.
-
-## Measurements this session (stated with their caveat)
-
-- Real corpus: 316 chunks → 137 edges → 20 hubs → 39 clusters. `corpus: book` is now 66 notes (was
-  62). `MCQS_PER_CLUSTER = 3` → MCQ target 117.
-- First run, `gemini-3.5-flash-lite`: 210 items (146 term_definition, 64 mcq) = 55% MCQ yield.
-- Prior runs, `gemini-3-flash-preview`: 259 (sync) / 280 (batch) ≈ 92% MCQ yield.
-- **Not a clean A/B** — this is also the first yield measurement on the correctly-filtered corpus
-  (the PowerShell-zip backslash bug below was live for the earlier runs too), so model and
-  corpus-filter fix are confounded here.
-- Model probe (30 Aug): `gemini-3.7-flash` still 503s ("high demand") after 37s.
-  `gemini-3-flash-preview` 1.3s, `gemini-3.5-flash-lite` 0.8s, `gemini-3.6-flash` 31s.
-  `gemini-3.6-flash-lite` does not exist — lite variants stop at 3.5.
-
-## Deploy state
-
-Function then app, mandated order, twice. Function:
-`br-delicate-bar-axurxl93-contentprocessor…neon.tech`, verified 401 unauthenticated. App preview:
-`gamification-vault-qqt46qhf3-sumeet96s-projects.vercel.app`. `.neon` still pins `vault-dev`,
-isolation guard passed before every step. Nothing deployed with `--prod`.
+- **Two guards, not one** — `check-isolation.mjs` stays offline (no network) so it can remain
+  mandatory before every migration and generation run; the HTTP token probe went into a separate
+  `check-deployed-secrets.mjs` run after deploys. Folding them would make the pre-migration guard slow
+  and make it fail whenever the function is merely down.
+- **The bucket check is derived from the env, not hardcoded** — `CONTENTPROCESSOR_URL` and
+  `AWS_ENDPOINT_URL_S3` both embed the Neon branch id, so requiring they agree catches the 24 Aug
+  incident without inventing a pilot hostname.
+- **No `PILOT_BRANCH_ID` constant, though the reviewer asked for one.** The pilot's branch id is not
+  knowable from this worktree without entering the pilot directory (forbidden), and a guessed value
+  inside an isolation guard is worse than a documented gap. The mirror direction is already covered.
+  Do not "complete" this from a literal reading of the review.
+- **`check-deployed-secrets.mjs` never sends `CONTENTPROCESSOR_TOKEN` to `/process` or `/boards`.**
+  That token IS authorised there; the probe would trigger real content processing. It looks like an
+  omission in the matrix and is commented as deliberate.
+- **The 92% MCQ yield figure is retired.** It was measured on the corpus mangled by the PowerShell-zip
+  backslash bug. Cite 79% (`gemini-3-flash-preview`) and 55% (`gemini-3.5-flash-lite`), which is a
+  clean A/B — same source snapshot `src_5d9b7d9c22eecb8f`, same 39 clusters, model the only variable.
 
 ## Open questions / blocked on
 
-- **No browser verification of anything in Slice 5.** `spike-data/` is gitignored and absent from
-  this worktree, so the walkthrough scripts referenced elsewhere aren't available here.
-- **The parse-failure fix (`parseClusterOutput` reporting `parseFailed`) is verified at test level
-  only**, not yet observed against a real in-situ parse failure post-fix.
-- **Duplicate concept notes** — `churn` ↔ `attrition rate` and five case-variant pairs. Reported,
-  deliberately not auto-merged. The user's call.
-- **The book itself.** ~15% written, `corpus: book` now 66 notes.
+- **Cron registration — blocked on you.** Requires signing in to cron-job.org.
+- **`roster_paste.csv` is untracked and NOT gitignored** — 110 roll numbers, in a repo that has
+  already had one accidental commit, and roll numbers are what signup claims identity against.
+  Offered to add it to `.gitignore`; the user has not answered. Unresolved.
+- **Still no browser verification of slice 5 or the sweep path.** `spike-data/` is gitignored and
+  absent from this worktree. This remains the single largest gap; `AGENTS.md` is explicit that
+  API-level verification is structurally blind to UI failure.
+- **The cold-start transient.** A probe got no HTTP response at all on 3 of 3 runs today, always the
+  first request of a run, never a retry. Almost certainly a cold-start connection reset on an idle
+  function. Not diagnosed further. It matters because the 15-min scheduler will nearly always BE the
+  first request after idle.
+- **Duplicate concept notes** — `churn` ↔ `attrition rate` plus five case-variant pairs. Reported
+  earlier, deliberately not auto-merged. Still the user's call.
 
 ## Next 3 actions
 
-1. **Check the in-flight `gemini-3-flash-preview` rerun and record its actual yield** before citing
-   a number for it — nothing above should be assumed.
-2. **Wire the sweep trigger.** GitHub Actions schedule (every 15 min) POSTing `/sweep` with the
-   bearer token — Vercel Hobby cron is ~daily and cannot drive this. Add a manual button too; never
-   depend on a single trigger.
-3. **Fix the staleness rule.** `deriveJobState` (`lib/instructor/upload-status.ts:22`) flips a
-   batch-parked source to `stalled` after 5 minutes though a job may legitimately run for hours.
-   Exempt sources with a live `batch_job_id`, or key the threshold to the batch window.
+1. **Register the cron job** (values above), then confirm with
+   `node --env-file=.env.local scripts/check-deployed-secrets.mjs` and by watching a tick land.
+2. **Open a browser as a student and as an instructor** against the preview deployment. Six tiles
+   have never been played; slice 5 and the sweep UI have never been seen. This is the oldest and
+   most dangerous outstanding gap, not a formality.
+3. **Decide on `roster_paste.csv`** — gitignore it or delete it. One line of work, real downside if
+   forgotten.
 
 ## Do not redo
 
-- **Do not trust "the 280 items carry `generator_model`" or any similar provenance claim about
-  rows written before 31 Aug 2026** — it was checked and found false; see above.
-- **Do not measure against `Ideaverse Lite 1.5.zip`.** Generic starter vault, not the corpus. The
-  real corpus is 316 chunks → 39 clusters at k=2.
-- **Report overlap by CHARACTERS, not chunk count.**
-- **Fire-and-forget is NOT broken** — confirmed by probe in the previous session; the real causes
-  of earlier silent stalls were a pool connection held across the LLM call and an un-timed-out S3
-  fetch.
-- **Do not build a static/uuid claim token for `releaseAsFailed`** — the live-vs-stale check
-  depends on it being `processing_updated_at`, which the heartbeat updates.
-- **Do not zip the vault with a tool that emits backslash separators without checking
-  `loadVaultSnapshot`'s path normalisation is actually running** — a PowerShell
-  `Compress-Archive` zip silently produced 0 edges and 27 fallback clusters instead of 39 before
-  the fix in `be07e19`; a filtered graph with chunks but zero edges now fails loudly instead.
-- **`retired_reason` is an allowlist** (`db/009`), and `sources.status` permits only
+- **Do not re-measure the rerun yield.** 93 mcq + 179 terms = 272 items, 79%, 39/39 work items done,
+  measured directly against `vault-dev` on 6 Sep. Recorded in `HANDOFF.md` §49.
+- **Do not cite 92% MCQ yield** — pre-fix corpus. See Decisions above.
+- **Do not trust `generator_model` on rows written before 31 Aug 2026** — NULL by design on the older
+  644 rows; populated on exactly the 482 written since.
+- **Do not add `PILOT_BRANCH_ID`** with a guessed value — see Decisions.
+- **Do not "complete" the probe matrix** in `check-deployed-secrets.mjs` by sending
+  `CONTENTPROCESSOR_TOKEN` to `/process` or `/boards` — it would trigger real work.
+- **Do not remove the 404-on-nonexistent-route probe.** Without it a blanket catch-all would make
+  every "correctly refused" line pass while proving nothing.
+- **Do not run `neon deploy` without `--env .env.local`** — that is exactly how the dead
+  `SWEEP_TOKEN` shipped past 840 green tests.
+- **Do not build a static/uuid claim token for `releaseAsFailed`** — the live-vs-stale check depends
+  on it being `processing_updated_at`, which the heartbeat updates.
+- **Do not re-add the `TURBO_PASSWORD` override** from a literal reading of the plan file. Note the
+  previous checkpoint's supporting claim was wrong — `TURBO_PASSWORD` DOES exist in `.env.local` —
+  but the decision stands on its other reason: batch is not selectable from the UI.
+- **Do not measure against `Ideaverse Lite 1.5.zip`** — generic starter vault, not the corpus.
+- **Do not zip the vault with PowerShell `Compress-Archive`** without checking path normalisation.
+- **Rejected: separate `batch-resolver` function**; **rejected: GCS/`gcsUri` batch submission**
+  (Vertex-only; this project is on the Developer API).
+- **`retired_reason` is an allowlist** (`db/009`); `sources.status` permits only
   `pending|processing|ready|failed`.
-- **Rejected: separate `batch-resolver` function** — that is exactly what went unregistered before.
-- **Rejected: GCS/`gcsUri` batch submission** — Vertex-only; this project is on the Developer API.
