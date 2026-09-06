@@ -3084,11 +3084,12 @@ Plus deliberate test data: **110 dummy roster rows, 3 dummy students, 133 self-t
 it is real. **No real student has signed up. The point of no return has not passed.** Do not read the
 roster, the events, or any arm value on those rows as research data.
 
-**Tile verification status (as of the 20 Aug browser run, §38).** Browser-verified at desktop and
-phone viewports: the instructor flow, signup, the dashboard, and one crossword board played through.
-Screenshots in `spike-data/shots/`. **The other five tiles have never been opened as a student** and
-remain API-level claims — the failure mode §38 and §42 both document is precisely that API checks
-pass while the UI is broken.
+**Tile verification status (as of the 20 Aug browser run, §38) — superseded.** Browser-verified at
+desktop and phone viewports: the instructor flow, signup, the dashboard, and one crossword board
+played through. Screenshots in `spike-data/shots/`. **The other five tiles have never been opened as
+a student** and remain API-level claims — the failure mode §38 and §42 both document is precisely
+that API checks pass while the UI is broken. **Superseded 6 Sep 2026 by §50**, which opened all six
+enabled tiles as a student at both viewports.
 
 **Content shape at that date.** Crossword: 3 boards, pooled across every deck rather than bound to
 one (`scope='subject'`, `source_id` null; §37). Connections: 3 boards plus 6 auto-proposed draft
@@ -3240,3 +3241,53 @@ runtime-only string literal written by hand at four event-writing routes, and `e
 `text` with no CHECK constraint (`db/schema.sql:88`). A typo at a fifth write path, or at one of the
 existing four, would land silently in the research dataset. Recorded in `DECISIONS.md` at the end of
 the three-value-vocabulary entry; no package proposed yet.
+
+## 50. All six tiles opened as a student, and a 404 that was not a bug (6 Sep 2026)
+
+AGENTS.md and §47 recorded that five of the six enabled tiles had never been opened as a student and
+were API-level claims only. That gap is now closed. All six enabled tiles (quiz-normal, quiz-rapid,
+match, choose-word, connections, crossword) were opened and played as a real signed-up student at
+both a 1280x900 desktop and a 390x844 phone viewport, against a local dev server pointed at the pilot
+Neon DB.
+
+**Harness:** `spike-data/all-tiles-recon.mjs` (new, gitignored). It signs up against a reserved
+roster row, opens every tile, clicks the start affordance, and dumps per-tile button/input inventory,
+body text, horizontal-overflow measurement, console errors and any >=400 responses. Screenshots in
+`spike-data/shots/all-tiles/`.
+
+**Preconditions checked first**, so an empty tile could not be mistaken for a broken one: 14
+servable MCQs (reviewed, not retired), 54 servable term_definition rows, 3 live connection boards
+with all 12 groups linked, 3 live crossword boards.
+
+**Result:** all six tiles render and are playable at both viewports. No horizontal page overflow
+anywhere. Zero non-2xx responses server-side on the clean run. Event logging fired correctly:
+round_start, round_stop, session_start, board_served, board_token_issued. No `'unresolved'` lever was
+written, so the crossword course-resolution fix (§49) held.
+
+**The 404 that was not a bug** — recorded as the cautionary item. The first run showed
+`/api/match/board` returning a 404 HTML page, so the client's JSON parse threw and the student saw
+"Could not load a board." Both `/api/match/*` routes 404'd while every sibling game route served 200.
+The route file exists, exports only GET, has no 404 path in it at all, imports all resolve, no
+name/encoding oddity, nothing in `next.config` or `.gitignore` excludes it. It reproduced
+deterministically under curl, and the RSC payload showed Next resolving the request to `/_not-found`
+— the segment was genuinely unregistered. Cause: a stale Turbopack dev cache. Deleting `.next` and
+restarting made `/api/match/board` serve a real board immediately. Nothing was wrong with the code
+and no fix was needed.
+
+Also recorded, because it is the reusable lesson: the sibling routes were first tested
+unauthenticated and returned 401 from all of them, which was misread as proof the match route was
+registered. It proved nothing — `proxy.ts` is deny-by-default and answers 401 before routing, so
+every path under the gate returns 401 whether or not a route exists behind it. An authenticated
+request is the only probe that distinguishes them.
+
+**One real finding, not fixed, logged for later:** the quiz setup screen advertises "Normal Mode -
+20 questions" but the round runs "QUESTION 1 OF 14", because only 14 approved MCQs exist. Rapid mode
+(10) is consistent because 10 <= 14. The promised count is not reconciled against the servable pool.
+Cosmetic today on the retired DT-2026 corpus; it will mislead students if the Business Gamification
+pool is ever smaller than the advertised round length.
+
+**Test data:** one student on reserved roll T808C8, purged afterwards with
+`scripts/reset-test-pupil.mjs --course 8 --apply`. Database returned exactly to its 3 students / 297
+events baseline. The 2x2 draw produced `time-tight` + `comparison-shown` this run; combined with the
+1 Sep run (`time-off` + `comparison-hidden`), both the treatment-side and control-side cells have now
+been observed writing correctly.
