@@ -3394,3 +3394,84 @@ and the students most likely to abandon are plausibly the ones the timer conditi
 the missing rows would not be missing at random. **Proposed direction: leave the scoring shape alone
 and make abandonment write a terminal `board_complete` with its own `terminal_reason`, so every
 board that starts has exactly one scoring row.** Not yet built, not yet approved.
+
+## 52. Match records abandoned boards, and three things the design missed (7 Sep 2026)
+
+§51 measured connections' completion path and found the real gap was not the per-guess penalty but
+ABANDONMENT: a board that never sends a terminal call leaves behavioural rows and no scoring row.
+Surveying the three board games showed match was the worst case — `exitMidRound()` wrote nothing at
+all, not even on the header Exit button, where connections and crossword both already fired
+`completeBoard('abandoned', { keepalive: true })`. Commit `be057f7` closes it.
+
+**The scoring decision, made by the user.** `scoreBoard` gains a REQUIRED
+`terminalReason: 'submitted' | 'abandoned'` and an abandoned board scores NET ZERO — no accrual, no
+bonus, no floor — while `total`, `correctCount` and `pairs` survive for the record. This DIVERGES
+from connections, which keeps accrual on abandon, and the divergence is deliberate. Match has no
+mistake budget, so abandonment is the only non-submission exit; keeping accrual while dropping the
+floor would make quitting strictly dominate submitting on any weak board (2/6 correct scores +30
+either way, but Exit would dodge the −20). The parameter is required rather than
+optional-with-a-default so that no future call site can silently inherit the ungated behaviour.
+`'submitted'` is stored as NULL because `db/011`'s CHECK predates match and admits only
+`('solved','budget','abandoned')`. No migration was needed.
+
+**Three defects the ORCHESTRATOR's design missed, each caught by a different source.** This is the
+part worth reading; the diff itself is unremarkable.
+
+1. **The builder, exceeding its brief.** The brief said gate `scoreBoard`. That alone was not
+   enough: `app/api/stats/route.ts` sums `points_delta` over `question_answered` as well as
+   `board_complete`, so an abandoned board would still have paid out through its six per-pair rows
+   while `board_complete` read zero — silently reinstating the exact exploit net-zero exists to
+   close. The builder gated those too and SAID it had gone beyond the brief rather than burying it.
+   Verified independently before acceptance.
+2. **The internal reviewer.** `exitMidRound`'s new guard was `phase === 'playing'`, but `Phase`
+   includes `'timedOut'`, entered when a timed auto-submit itself FAILS (transient 500, dropped
+   connection, superseded-token 409). That screen's Exit button calls the same function, so the one
+   board most in need of preservation was still dropped — the original bug, surviving in the single
+   phase the fix did not cover. The predicate is now `'playing' || 'timedOut'`; `revealing`,
+   `boardResult` and `roundResult` are excluded because reaching them means a submit already
+   succeeded, and the server's nonce-keyed `on conflict do nothing` is the real double-submit
+   backstop regardless.
+3. **Codex, and ONLY Codex.** Writing rows where none existed before fed COUNT-based statistics that
+   never look at points: `lib/games/potential.ts`'s `'board'` case is
+   `answered * perPair + boards * perfectBonus`, so an abandoned board added 6×15 + 30 = **120** to
+   the dashboard's POTENTIAL while NET correctly showed 0, and its six rows diluted ACCURACY. A
+   regression introduced BY this change, invisible to the internal review. The rule adopted: an
+   abandoned board is a research record and is excluded from every student-facing statistic, which
+   required writing `terminal_reason` on the per-pair rows too so the filter is expressible. The
+   stats exclusion is scoped to `game_type = 'match'` specifically — connections and crossword
+   ALREADY write `terminal_reason = 'abandoned'` on their own `board_complete` rows, so a blanket
+   filter would have silently changed their existing contribution.
+
+**A stated bound that was wrong, twice.** The route's own comment claimed the residual exploit could
+"turn a 0-correct board's −20 into 0, and nothing more", and that any board with a correct pair
+scores strictly worse when claimed abandoned. Both false, and the orchestrator repeated the claim to
+the user before either review ran. With the live table (`perPair 15, floorAtOrBelow 2,
+floorPenalty −20`) a 1-correct board nets 15 − 20 = **−5** honestly and **0** when claimed abandoned,
+so lying still pays there. `tests/match.test.ts` had `[1, -5]` pinned in plain sight the whole time.
+The true bound is: **any board whose honest net is negative collapses to 0.** Still bounded and never
+positive, which is why it is accepted and documented rather than defended against — match genuinely
+has no server-side state from which to derive the terminal reason, unlike connections, which verifies
+against `boardProgress()`.
+
+**Verified live, per the rule that static review is necessary and not sufficient.** Abandoning a
+board in a real browser (`spike-data/match-abandon-live.mjs`, gitignored) wrote `board_complete`
+(`terminal_reason 'abandoned'`, `points_delta 0`, `is_correct false`) and six `question_answered`
+rows (same reason, `points_delta 0`), with the stats exclusion taking `answered 6 → 0` and
+`boards 1 → 0`. The abandon submit carried all six board keys, which matters: the route rejects any
+submission not covering exactly `BOARD_SIZE`, so had the client sent only filled slots every
+abandonment would have 400'd and the whole change would have been inert — and silently so, since the
+call is fire-and-forget with nobody reading the response. 798 tests pass; `npx tsc --noEmit` clean;
+the database returned to its 3 students / 297 events baseline.
+
+**NOT verified, do not record as covered.** The `'timedOut'` exit path is reasoned and unit-covered
+but was never exercised live — forcing it needs a submit failure while the time lever runs. Codex
+reported nothing on test coverage, the keepalive/fire-and-forget fetch mechanics, or the DB write
+ordering and FK-retry paths; per §50's standing note an unsteered codex review picks its own focus,
+so those topics are UNREVIEWED rather than cleared.
+
+**Listed, not fixed.** Connections has a milder version of the same incentive hole this change closed
+for match: quitting at 3 mistakes costs −30, while making the fourth costs −70 (mistake cost plus the
+floor), so leaving is rewarded. It is pre-existing and shipped, not introduced here. Separately,
+connections and crossword abandoned boards ARE still counted in the student-facing statistics that
+match now excludes — the two tiles are inconsistent with each other until someone decides which
+behaviour is correct.
