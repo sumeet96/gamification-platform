@@ -3291,3 +3291,86 @@ pool is ever smaller than the advertised round length.
 events baseline. The 2x2 draw produced `time-tight` + `comparison-shown` this run; combined with the
 1 Sep run (`time-off` + `comparison-hidden`), both the treatment-side and control-side cells have now
 been observed writing correctly.
+
+## 51. Scoring and submission verified, and a defect I invented myself (6 Sep 2026)
+
+§50 closed the rendering gap and was explicit that it closed nothing else: it proved boards render,
+not that finishing one scores correctly. This closes most of that second gap, and records a mistake
+that matters more than the verification does.
+
+**No answer key reaches the client.** Checked on the live payloads, not by reading the code:
+`/api/questions` ships `{id, difficulty, stem, options, topic}` with no `answer`; `/api/word/question`
+ships options with no correct index; `/api/match/board` ships `clues[]` (itemId + clue) and `terms[]`
+as plain strings with no mapping between them; `/api/connections/board` ships `tiles[]` (contentItemId
++ text) with no group membership. The clue→term and tile→group mappings exist only on the server.
+
+**No submit route reads a client-supplied score.** True of all four by inspection
+(`app/api/answer`, `app/api/word/answer`, `app/api/match/submit`, `app/api/connections/submit`), and
+confirmed empirically by sending `score`/`points`/`net`/`net_after` all set to `999999` alongside a
+deliberately empty board. The server ignored every one and computed `net: -20`, which is the
+documented "2 correct or fewer" floor for match.
+
+**What was exercised, with the observed result:**
+
+- match: replay of an already-redeemed board token → `409 already answered`; tampered token →
+  `400 invalid or expired board token`; empty board → `net -20`, `correctCount 0`.
+- connections: four wrong guesses tracked `mistakesAfter` 1→4, each `pointsDelta: 0`; the fifth →
+  `409 mistake budget exhausted`, `terminalReason: "budget"`.
+- choose-word: ten questions served in sequence, all distinct items, scoring `+15` correct and `-5`
+  wrong — exactly the rules card.
+- quiz: answered through the browser, `points_delta: -10` persisted to `events`, and the dashboard
+  then read `NET -10`, `LOST TO PENALTIES 10`, `ROUNDS 1`, `ACCURACY 0%`.
+
+Harnesses (gitignored, in `spike-data/`): `play-round-walkthrough.mjs` drives rounds to their
+terminal screen in a browser; `score-integrity.mjs` is the forged-score/replay/tamper probe;
+`match-attribution-control.mjs` is the control described below.
+
+**§50's 404 has a sharper trigger than that entry gives.** It recurred here on a FRESH build, which
+"stale cache" alone does not explain. The reliable trigger is restarting the dev server against an
+existing `.next`: API route handlers stop being registered, and because `proxy.ts` answers 401 before
+routing, only the handful of PUBLIC routes (`/api/auth/login`, `/api/auth/signup`, `/api/auth/logout`)
+show the 404 at all — every gated route returns a healthy-looking 401 whether or not it is
+registered. `rm -rf .next` before starting the dev server, every time, and do not diagnose from
+unauthenticated probes.
+
+**THE DEFECT I INVENTED.** Partway through, seven `events` rows appeared with `student_id` NULL —
+one `board_complete` carrying `points_delta: -20` and six `question_answered` rows — all
+`game_type: match`, while `board_token_issued` from the same request was attributed normally. Every
+other game attributed correctly. It reproduced deterministically with the database healthy. It was
+reported as a serious data-integrity defect: the match tile scoring a student but writing
+unattributable research rows.
+
+It was not a defect. `app/api/match/submit/route.ts` (the `client_student_id` guard, ~line 266)
+deliberately writes a NULL `student_id` when the client-supplied `client_student_id` disagrees with
+the session cookie — keeping the row rather than dropping it, which is the over-rejecting-validator
+rule applied correctly. `score-integrity.mjs` was sending `client_student_id: 's_fake_student'` as
+part of the forgery payload. The guard fired exactly as designed, seven times, and the result was
+misread as breakage.
+
+`match-attribution-control.mjs` settles it: an otherwise identical submit with no `client_student_id`
+writes all eight rows attributed. **This is the repo's own rule, ignored and then relearned — "a
+rejection gate is meaningless until a capability control has passed on the same instrument." The
+control existed as a rule in AGENTS.md before this session and was not run first.** Run the control
+before believing the gate, and before reporting a defect found while probing one. The cost here was
+only wasted effort and a wrong report; the same mistake on a real gate would have had someone
+"fixing" a guard that was working.
+
+**Test-data note.** `scripts/reset-test-pupil.mjs` deletes by `student_id`, so it cannot reach rows
+the anonymising guard produced — they survive the purge and quietly accrete. Fourteen such rows
+predate this session; the fourteen are real self-test residue and were left alone. The ones created
+today were removed with `spike-data/purge-anon-test-events.mjs`, which is scoped to a timestamp
+window on purpose. The database is back at its exact baseline: 3 students, 297 events, `T808C8`
+unclaimed.
+
+**Still unverified, and deliberately not claimed:** crossword submission, and the connections
+`kind: 'complete'` scoring path — the board token reissues on refetch and reaching `complete` from
+outside the UI was abandoned rather than forced.
+
+**OPEN QUESTION, under investigation, do not settle it from this entry.** A wrong connections guess
+shows the student `-10` on screen, but the `guess_submitted` row stores `is_correct: false` with
+`points_delta: NULL`. The penalty appears to be tallied only at board completion, which would mean a
+student who abandons a board leaves no record of points they were shown — and the per-question log is
+the deliverable. This is inference, not measurement: the `complete` path was never reached. The
+decision (record the penalty per guess, leave it on completion only, or make abandonment write a
+terminal row) is **deferred until `kind: 'complete'` has actually been exercised and what it writes
+is known.** Ruling requested and explicitly postponed by the user on 6 Sep.
