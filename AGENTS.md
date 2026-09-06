@@ -21,8 +21,8 @@ any tile is unapproved. **Crossword boards are pooled across every deck** rather
 (`scope='subject'`, `source_id` null; `db/029`, `docs/architecture/pooled-crossword-boards.md`) — the
 shape that lets heterogeneous sources feed one board set. A "keep going → next round" loop drives
 persistence. **Per-question event logging is the research dataset** — the deliverable, not a
-byproduct. **Most tiles have never been opened as a student**: what is browser-verified, what is
-still an API-level claim, and the pre-pilot database inventory are in `HANDOFF.md` §47.
+byproduct. **All six tiles were opened as a student at desktop and phone on 6 Sep 2026** (`HANDOFF.md`
+§50); the pre-pilot database inventory is in §47. Rendering is verified, not scoring or submission.
 
 Pilot: **an elective on Business Gamification**. Prof. Singh supervises, ~110 students, from
 mid-Sept 2026. Content comes from **two source kinds combined** — Prof. Singh's own PDF decks, and
@@ -150,8 +150,11 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
   broken — A5 passed eleven live API checks while unplayable, an advisory lock in an unreferenced CTE
   was pruned dead by Postgres while 608 tests passed over it, and two round-token builds were clean
   and fully exploitable (all seven: `HANDOFF.md` §43). **API-level verification is structurally blind
-  to UI failure — open a browser**; `spike-data/browser-walkthrough.mjs` and
-  `spike-data/student-crossword-walkthrough.mjs` drive both flows (gitignored, present locally).
+  to UI failure — open a browser**; `browser-walkthrough.mjs` (instructor),
+  `student-crossword-walkthrough.mjs` and `all-tiles-recon.mjs` (student, all six tiles) drive the
+  flows, in `spike-data/` (gitignored, present locally). **A dev 404 is not a defect until `.next`
+  is cleared** — a stale Turbopack cache unregistered a route segment on 6 Sep, and `proxy.ts` 401s
+  before routing, so an unauthenticated probe cannot tell a missing route from a gated one (§50).
 - **An over-rejecting validator is not automatically the safe direction.** A guard that is too
   strict destroys yield as surely as a loose one lets bad data through. Check yield, not just
   precision. Five instances so far — the fifth dropped event rows rather than keeping them
