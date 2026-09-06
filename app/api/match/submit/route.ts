@@ -6,7 +6,7 @@ import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
 import type { EventLever } from '@/lib/game/engine'
 import { readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
 import { getGame } from '@/lib/games/registry'
-import { BOARD_SIZE, boardSucceeded, scoreBoard, type BoardPair } from '@/lib/games/match'
+import { BOARD_SIZE, boardCompleteIsCorrect, scoreBoard, type BoardPair, type MatchTerminalReason } from '@/lib/games/match'
 
 // POST /api/match/submit -- scores one match-the-following board (package A1).
 // Mirrors app/api/answer/route.ts closely: server-side scoring off the DB
@@ -143,6 +143,8 @@ async function insertBoardCompleteAtomic(
   }
 }
 
+const TERMINAL_REASONS = ['submitted', 'abandoned'] as const
+
 export async function POST(req: Request) {
   let body: Record<string, unknown>
   try {
@@ -170,6 +172,41 @@ export async function POST(req: Request) {
   const itemIds = Object.keys(submission)
   if (itemIds.length !== BOARD_SIZE) {
     return Response.json({ ok: false, error: 'submission must cover exactly one board' }, { status: 400 })
+  }
+
+  // `terminal_reason` gates scoreBoard's net-zero-on-abandon path (see
+  // lib/games/match.ts for why match diverges from Connections here). A
+  // MISSING value defaults to 'submitted' for backwards compatibility -- other
+  // callers of this route still post without it. A PRESENT but invalid value
+  // is a 400, mirroring app/api/connections/submit/route.ts's TERMINAL_REASONS
+  // check.
+  //
+  // Known residual, unlike Connections: match has no server-side state that
+  // can DERIVE the terminal reason -- there is no mistake budget and no
+  // per-guess event stream to reconstruct it from, so this value IS
+  // client-supplied and cannot be verified the way Connections' board_complete
+  // path verifies it against boardProgress(). The bound that actually holds:
+  // any board whose HONEST net is negative collapses to exactly 0 when claimed
+  // 'abandoned' (scoreBoard zeroes accrual on 'abandoned' too, not only the
+  // floor) -- i.e. every board at or below floorAtOrBelow correct pairs whose
+  // accrual doesn't outweigh the floor penalty. With the live table (perPair:
+  // 15, floorAtOrBelow: 2, floorPenalty: -20) that is 0 AND 1 correct pairs
+  // (honest net -20 and -5 respectively, tests/match.test.ts pins the [1, -5]
+  // case), not just the 0-correct board -- a 1-correct board genuinely gains
+  // from lying. What remains true, and is the actual reason this is accepted:
+  // the exploit is bounded and never positive -- a liar can push a board's net
+  // UP TO 0, never above it, so any board with a positive honest net (3 or
+  // more correct here) scores STRICTLY WORSE claimed abandoned than claimed
+  // submitted, and there is never an incentive to lie about a board that was
+  // going well (see lib/games/match.ts's scoreBoard comment on the
+  // Exit-dominates exploit this closes).
+  const terminalReasonRaw = body.terminal_reason
+  let terminalReason: MatchTerminalReason = 'submitted'
+  if (terminalReasonRaw !== undefined) {
+    if (typeof terminalReasonRaw !== 'string' || !(TERMINAL_REASONS as readonly string[]).includes(terminalReasonRaw)) {
+      return Response.json({ ok: false, error: 'invalid terminal_reason' }, { status: 400 })
+    }
+    terminalReason = terminalReasonRaw as MatchTerminalReason
   }
 
   const game = getGame('match')
@@ -337,7 +374,7 @@ export async function POST(req: Request) {
     term: r.term,
     variants: Array.isArray(r.variants) ? r.variants : [],
   }))
-  const scored = scoreBoard(pairs, submission, points)
+  const scored = scoreBoard(pairs, submission, points, terminalReason)
 
   const mode = typeof body.mode === 'string' ? body.mode : null
 
@@ -403,17 +440,35 @@ export async function POST(req: Request) {
   // SELECT trusted -- see insertBoardCompleteAtomic above for why, and why
   // that reverses the old check-then-insert's meaning without reversing its
   // order.
+  // terminal_reason: db/011_add_connections.sql's CHECK only allows
+  // ('solved', 'budget', 'abandoned') or NULL -- 'submitted' predates match
+  // and is not in that vocabulary, so a submitted board deliberately writes
+  // NULL here rather than the string 'submitted'. Do not "fix" this to write
+  // 'submitted' -- it would violate the CHECK. `insertBoardComplete` is one
+  // closure reused for both the first attempt and insertBoardCompleteAtomic's
+  // null-student_id retry (below), so this value is identical on both -- it
+  // is captured from the outer `terminalReason`, not threaded as a separate
+  // arg that the two call sites could disagree on.
+  //
+  // is_correct: gated through boardCompleteIsCorrect (lib/games/match.ts), not
+  // a bare boardSucceeded(...) -- an abandoned board scores net zero
+  // regardless of correctCount, so it must not ALSO record as a successful
+  // board here. Nothing reads is_correct for match today, but an ungated
+  // value would mislead anyone building calibration off it later (a mid-fill
+  // Exit with more than half the pairs correct would otherwise log as a clean
+  // win). Per-pair pair.correct below is untouched -- that factual signal
+  // must survive an abandon; only this board-level rollup is gated.
   const insertBoardComplete = (studentId: string | null) =>
     sql`
       insert into events
         (session_id, student_id, course_id, event_type, game_type, mode, lever, round, question_id,
          adapt_granularity, boards_completed, difficulty_level, time_limit, time_taken_ms,
-         is_correct, points_delta, negative_applied, net_after)
+         is_correct, points_delta, negative_applied, net_after, terminal_reason)
       values
         (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'board_complete', 'match', ${mode}, ${lever}, ${round}, ${tokenPayload.nonce},
          'board', ${boardsCompleted}, ${difficultyLevel}, ${timeLimit}, ${timeTakenMs},
-         ${boardSucceeded(scored.correctCount, scored.total)}, ${scored.bonus + scored.floor},
-         ${scored.floor !== 0}, ${netAfter})
+         ${boardCompleteIsCorrect(terminalReason, scored.correctCount, scored.total)}, ${scored.bonus + scored.floor},
+         ${scored.floor !== 0}, ${netAfter}, ${terminalReason === 'abandoned' ? 'abandoned' : null})
       on conflict (question_id) where event_type = 'board_complete' do nothing
       returning id
     ` as unknown as Promise<Array<{ id: unknown }>>
@@ -446,16 +501,35 @@ export async function POST(req: Request) {
   // `selected_option = null` on every row was discarding. `selected_option`
   // stays null: it is an int column for MCQ option indices and a term string
   // does not belong there.
+  //
+  // terminalReason gate (net-zero-on-abandon): app/api/stats/route.ts sums
+  // points_delta over question_answered rows straight into the student's
+  // score, so writing `points.perPair` here unconditionally would silently
+  // resurrect the exploit scoreBoard's zeroed accrual is meant to close -- an
+  // abandoned board with correct pairs would still pay out through these
+  // per-pair rows even though board_complete's own points_delta (bonus+floor)
+  // is 0. `pair.correct` and `is_correct` below stay untouched either way --
+  // that's the factual per-pair research signal that must survive an abandon;
+  // only the payout is gated.
+  //
+  // terminal_reason (adversarial-review fix): before this, only the
+  // board_complete row carried terminal_reason -- the six per-pair rows had no
+  // way to tell which board they came from, so app/api/stats/route.ts could
+  // not filter an abandoned board's pairs out of the answered/correct counts
+  // that feed potential and accuracy. Same expression as board_complete above
+  // (terminalReason === 'abandoned' ? 'abandoned' : null); 'submitted' is
+  // still not a legal value under db/011's CHECK, same reasoning as that row.
   for (const pair of scored.pairs) {
     const insertPairEvent = (studentId: string | null) => sql`
       insert into events
         (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
          content_item_id, selected_option, submitted_text, adapt_granularity, boards_completed,
-         difficulty_level, is_correct, points_delta)
+         difficulty_level, is_correct, points_delta, terminal_reason)
       values
         (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'question_answered', 'match', ${mode}, ${lever}, ${round},
          ${pair.itemId}, ${null}, ${pair.submitted}, 'board', ${boardsCompleted},
-         ${difficultyLevel}, ${pair.correct}, ${pair.correct ? points.perPair : 0})
+         ${difficultyLevel}, ${pair.correct}, ${terminalReason === 'submitted' && pair.correct ? points.perPair : 0},
+         ${terminalReason === 'abandoned' ? 'abandoned' : null})
     `
     await insertWithFkRetry(insertPairEvent, studentIdForInsert, `pair ${pair.itemId}`)
   }

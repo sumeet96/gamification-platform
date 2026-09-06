@@ -46,6 +46,11 @@ export interface ScoredBoard {
   pairs: PairResult[]
 }
 
+/** Why a board ended. Match has no mistake budget (unlike Connections'
+ *  'solved' | 'budget' | 'abandoned'), so the vocabulary here is exactly two
+ *  values -- there is no analogue of Connections' 'budget'. */
+export type MatchTerminalReason = 'submitted' | 'abandoned'
+
 /** Compare-time normalisation: case, quote style, and punctuation/whitespace only.
  *  Deliberately NOT stemming or fuzzy matching — "which other spellings count" is a
  *  content decision that belongs in the item's `variants` column where a human can
@@ -72,11 +77,32 @@ export function matchesTerm(submitted: string | null | undefined, pair: BoardPai
 
 /** Score a submitted board. `submission` maps item id -> the term string the student put
  *  against that clue. Pure: it reads nothing but its arguments, so the submit route can
- *  be trusted to produce the same number the tests assert. */
+ *  be trusted to produce the same number the tests assert.
+ *
+ *  `terminalReason` is REQUIRED, not optional-with-a-default -- an optional param would
+ *  let a future call site silently keep the old ungated behaviour this param exists to
+ *  close (see the exploit below). Ported from lib/games/connections.ts's FIX 4
+ *  (gate the floor on terminalReason so an abandoned board isn't floored invisibly), but
+ *  with ONE deliberate divergence: Connections keeps accrual on an abandoned board;
+ *  match zeroes it too.
+ *
+ *  Why match diverges: match has no mistake budget, so "abandoned" is the ONLY way a
+ *  board can end without a submission, and it's on every board, not just a busted-budget
+ *  one. If an abandoned board kept accrual while dropping the floor (Connections'
+ *  approach), quitting would strictly beat submitting on a weak board -- e.g. 2/6 correct
+ *  scores +30 accrual either way, but submitting also eats the -20 floor while exiting
+ *  dodges it, so Exit is a strictly dominant strategy the moment a student sees they're
+ *  below the floor line. Zeroing accrual too removes that: an abandoned board is worth
+ *  nothing, so there is never a reason to prefer quitting over submitting.
+ *
+ *  The research record still survives an abandon: `total`, `correctCount` and `pairs`
+ *  are computed identically regardless of `terminalReason` -- only the POINTS collapse
+ *  to zero. */
 export function scoreBoard(
   pairs: readonly BoardPair[],
   submission: Readonly<Record<string, string | null>>,
-  points: BoardPoints
+  points: BoardPoints,
+  terminalReason: MatchTerminalReason
 ): ScoredBoard {
   const results: PairResult[] = pairs.map((p) => {
     const submitted = typeof submission[p.itemId] === 'string' ? (submission[p.itemId] as string) : null
@@ -85,10 +111,11 @@ export function scoreBoard(
 
   const total = pairs.length
   const correctCount = results.filter((r) => r.correct).length
-  const perfect = total > 0 && correctCount === total
-  const accrual = correctCount * points.perPair
+  const perfect = terminalReason === 'submitted' && total > 0 && correctCount === total
+  const accrual = terminalReason === 'submitted' ? correctCount * points.perPair : 0
   const bonus = perfect ? points.perfectBonus : 0
-  const floor = total > 0 && correctCount <= points.floorAtOrBelow ? points.floorPenalty : 0
+  const floor =
+    terminalReason === 'submitted' && total > 0 && correctCount <= points.floorAtOrBelow ? points.floorPenalty : 0
 
   return {
     total,
@@ -112,4 +139,21 @@ export function scoreBoard(
  *  board can never both ramp difficulty up and charge the failure penalty. */
 export function boardSucceeded(correctCount: number, total: number): boolean {
   return total > 0 && correctCount * 2 > total
+}
+
+/** Whether a board's completion should be logged as a success on its board_complete row
+ *  (the `is_correct` column app/api/match/submit/route.ts writes). Gated on terminalReason
+ *  for the same reason scoreBoard's points are: an abandoned board scores net zero no
+ *  matter how many pairs were correct, so it must not ALSO record as a successful board --
+ *  otherwise a mid-fill Exit with, say, 5/6 correct logs as a clean win, which is a
+ *  misleading research signal for anyone building calibration off is_correct even though
+ *  nothing reads it for match today. This is board-LEVEL only: each pair's own `is_correct`
+ *  (pair.correct in ScoredBoard.pairs) is untouched either way -- that stays the factual
+ *  per-pair signal and must survive an abandon. */
+export function boardCompleteIsCorrect(
+  terminalReason: MatchTerminalReason,
+  correctCount: number,
+  total: number
+): boolean {
+  return terminalReason === 'submitted' && boardSucceeded(correctCount, total)
 }

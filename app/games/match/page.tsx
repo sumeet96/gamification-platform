@@ -233,9 +233,47 @@ export default function MatchGame() {
     router.push('/')
   }
 
-  // Header "Exit" -- only abandons a round if one was actually under way
-  // (roundNo > 0); leaving the setup screen before Start has nothing to stop.
+  // Header "Exit" -- only abandons a round/board if one was actually under
+  // way. A board that's still holding an unsubmitted set of placements also
+  // gets a best-effort terminal_reason 'abandoned' submit so they aren't lost
+  // from the event log entirely -- fire-and-forget (keepalive) since we're
+  // navigating away regardless, same reasoning connections' and crossword's
+  // exitMidRound use. Reuses submitBoard itself (not a second, divergent
+  // payload) so the board_token/submission shape can never drift from the
+  // real Submit path.
+  //
+  // Review fix: the guard used to be `phase === 'playing'` only, which missed
+  // 'timedOut' -- the terminal state entered when a timeout auto-submit
+  // itself FAILS (transient 500, dropped connection, a superseded-token 409;
+  // see submitBoard's trigger:'timeout' branch). That is exactly the board
+  // this abandon-submit exists to preserve, and it was the one phase the
+  // original guard didn't cover. The predicate is deliberately phase-based
+  // rather than "board != null": 'revealing' / 'boardResult' / 'roundResult'
+  // also hold a non-null `board`, but only because a submit for it already
+  // SUCCEEDED (submitBoard's success branch is the only place that sets
+  // `scored` and advances past 'playing'/'timedOut') -- resubmitting there
+  // would be a double-submit attempt, not a rescue. 'loading' is excluded
+  // too: fetchBoard only overwrites `board` state on a successful response,
+  // so mid-fetch for the NEXT board, `board` still holds the PREVIOUS
+  // (already-submitted) board's data. 'playing' and 'timedOut' are therefore
+  // the only two phases where the placements currently in state were never
+  // recorded by a successful submit -- "we still hold an unsubmitted board",
+  // not a hand-picked phase list.
+  //
+  // Cannot double-submit: by the time 'timedOut' is showing, submitBoard's
+  // own `finally` has already reset commitGuardRef.current to false (that
+  // reset is what lets Retry on the timedOut screen work at all), so this
+  // call isn't blocked by the ref -- but the server-side dedupe is what
+  // actually prevents a double-scored board. insertBoardCompleteAtomic
+  // (app/api/match/submit/route.ts) keys on the board_token's nonce via a
+  // partial unique index with `on conflict ... do nothing`: whichever request
+  // (this abandon-submit, a stray in-flight timeout retry, a double-clicked
+  // Retry) lands first wins, and every other one gets back a 409 'duplicate'
+  // rather than writing a second row.
   function exitMidRound() {
+    if ((phase === 'playing' || phase === 'timedOut') && board && config) {
+      void submitBoard(config, leverState, 'manual', { terminalReason: 'abandoned', keepalive: true })
+    }
     if (config && roundNo > 0) {
       abandonRound(roundNo, { game_type: MATCH_GAME_ID, mode: config.mode, lever: config.lever })
     }
@@ -279,7 +317,15 @@ export default function MatchGame() {
   // by the time a failed fetch's `await` resolves, timeLeft may already have
   // been re-rendered to something else, so the trigger has to travel with the
   // call, not be re-derived afterwards.
-  async function submitBoard(cfg: GameConfig, state: LeverState, trigger: 'manual' | 'timeout' = 'manual') {
+  // `opts.terminalReason` is the abandon path (exitMidRound above): sending
+  // 'abandoned' is what tells the route this board never reached a real
+  // submit, per the note that a missing value there defaults to 'submitted'.
+  // `opts.keepalive` mirrors connections'/crossword's abandoned completeBoard
+  // call -- lets the request survive the navigation firing right after it.
+  async function submitBoard(
+    cfg: GameConfig, state: LeverState, trigger: 'manual' | 'timeout' = 'manual',
+    opts?: { terminalReason?: 'abandoned'; keepalive?: boolean },
+  ) {
     if (!board || commitGuardRef.current) return
     commitGuardRef.current = true
     if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null }
@@ -293,6 +339,7 @@ export default function MatchGame() {
       const res = await fetch('/api/match/submit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
+        keepalive: opts?.keepalive ?? false,
         // FIX 1: board_token is the server-signed claim from THIS board's
         // fetch -- submit rejects anything that doesn't match it.
         body: JSON.stringify({
@@ -310,8 +357,12 @@ export default function MatchGame() {
           time_limit: timeLimit,
           round_net_before: roundNetRef.current,
           time_taken_ms: elapsed,
+          ...(opts?.terminalReason ? { terminal_reason: opts.terminalReason } : {}),
         }),
       })
+      // Fire-and-forget: exitMidRound is navigating away regardless of what
+      // this responds with, so there's nothing to read the result into.
+      if (opts?.terminalReason === 'abandoned') return
       const data = await res.json()
       if (!res.ok || !data?.ok) {
         console.error('match: /api/match/submit failed', data)
@@ -356,6 +407,9 @@ export default function MatchGame() {
       setCombo(0)
       setPhase('revealing')
     } catch (err) {
+      // Same fire-and-forget short-circuit as the non-throwing path above --
+      // no student-facing error for a request made while already leaving.
+      if (opts?.terminalReason === 'abandoned') return
       console.error('match: /api/match/submit request failed', err)
       // FIX 1 / FIX 9: same trigger-based split as the non-ok branch above.
       if (trigger === 'timeout') setPhase('timedOut')

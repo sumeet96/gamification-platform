@@ -51,9 +51,30 @@ export async function GET() {
       game_agg as (
         select
           coalesce(game_type, 'unknown') as game_id,
-          count(*) filter (where event_type = 'question_answered')::int as answered,
-          count(*) filter (where event_type = 'question_answered' and is_correct)::int as correct,
-          count(*) filter (where event_type = 'board_complete')::int as boards,
+          -- Review fix: an abandoned match board is a research record, not a
+          -- student-facing statistic -- it must not inflate answered/boards
+          -- (which feed potentialForGame) or correct (which feeds
+          -- pooledAccuracyPct via lib/games/play-summary.ts), all computed from
+          -- these three counts. The "game_type is distinct from 'match'" half
+          -- of each condition scopes the exclusion to match ONLY: Connections
+          -- and Crossword already write terminal_reason = 'abandoned' on their
+          -- OWN board_complete rows (db/011's CHECK predates match), and their
+          -- existing contribution to boards must not change here -- only
+          -- match newly writes terminal_reason on question_answered rows at
+          -- all, so quiz's (always-null terminal_reason) answered/correct are
+          -- unaffected either way.
+          count(*) filter (
+            where event_type = 'question_answered'
+              and (game_type is distinct from 'match' or terminal_reason is distinct from 'abandoned')
+          )::int as answered,
+          count(*) filter (
+            where event_type = 'question_answered' and is_correct
+              and (game_type is distinct from 'match' or terminal_reason is distinct from 'abandoned')
+          )::int as correct,
+          count(*) filter (
+            where event_type = 'board_complete'
+              and (game_type is distinct from 'match' or terminal_reason is distinct from 'abandoned')
+          )::int as boards,
           -- Connections and Crossword never write question_answered (see
           -- app/api/connections/submit/route.ts and
           -- app/api/crossword/submit/route.ts's headers) -- these four extra

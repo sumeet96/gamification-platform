@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   BOARD_SIZE,
+  boardCompleteIsCorrect,
   boardSucceeded,
   matchesTerm,
   normaliseTerm,
@@ -56,23 +57,23 @@ test('the agreed points table, exactly', () => {
     [0, -20],
   ]
   for (const [correct, net] of expected) {
-    const s = scoreBoard(board, submitWith(correct), POINTS)
+    const s = scoreBoard(board, submitWith(correct), POINTS, 'submitted')
     assert.equal(s.correctCount, correct, `expected ${correct} correct pairs`)
     assert.equal(s.net, net, `net for ${correct}/6`)
   }
 })
 
 test('a clean board is the only one that pays the bonus', () => {
-  assert.equal(scoreBoard(board, submitWith(6), POINTS).bonus, POINTS.perfectBonus)
-  assert.equal(scoreBoard(board, submitWith(4), POINTS).bonus, 0)
+  assert.equal(scoreBoard(board, submitWith(6), POINTS, 'submitted').bonus, POINTS.perfectBonus)
+  assert.equal(scoreBoard(board, submitWith(4), POINTS, 'submitted').bonus, 0)
 })
 
 test('potential ignores the floor penalty but keeps the bonus', () => {
-  const failed = scoreBoard(board, submitWith(0), POINTS)
+  const failed = scoreBoard(board, submitWith(0), POINTS, 'submitted')
   assert.equal(failed.net, POINTS.floorPenalty)
   assert.equal(failed.potential, 0, 'a failed board must not cost potential points')
 
-  const clean = scoreBoard(board, submitWith(6), POINTS)
+  const clean = scoreBoard(board, submitWith(6), POINTS, 'submitted')
   assert.equal(clean.potential, clean.net, 'with no penalty applied the two views agree')
 })
 
@@ -88,7 +89,7 @@ test('guessing is negative-EV: the floor must outweigh one expected fixed point'
 
 test('an unfilled or missing slot is wrong, not an error', () => {
   const partial = { [board[0].itemId]: board[0].term, [board[1].itemId]: null }
-  const s = scoreBoard(board, partial, POINTS)
+  const s = scoreBoard(board, partial, POINTS, 'submitted')
   assert.equal(s.correctCount, 1)
   assert.equal(s.pairs[1].correct, false)
   assert.equal(s.pairs[1].submitted, null)
@@ -124,9 +125,58 @@ test('boardSucceeded needs strictly more than half', () => {
 
 test('the lever never ramps up on a board that also charges the floor penalty', () => {
   for (let c = 0; c <= BOARD_SIZE; c++) {
-    const s = scoreBoard(board, submitWith(Math.min(c, BOARD_SIZE)), POINTS)
+    const s = scoreBoard(board, submitWith(Math.min(c, BOARD_SIZE)), POINTS, 'submitted')
     if (boardSucceeded(s.correctCount, s.total)) {
       assert.equal(s.floor, 0, `a successful board (${s.correctCount}/6) must not be penalised`)
     }
   }
+})
+
+// An abandoned board scores NET ZERO -- no accrual, no bonus, no floor. This is a
+// DELIBERATE divergence from lib/games/connections.ts, which keeps accrual on an
+// abandoned board. Match cannot: it has no mistake budget, so an abandoned board with
+// correct pairs would otherwise beat a submitted one on any weak board (accrual kept,
+// floor dodged) -- see the FIX 4-style comment on scoreBoard for the full exploit. The
+// research record (total, correctCount, pairs[]) must survive regardless.
+test('an abandoned board scores net zero but keeps the research record', () => {
+  const s = scoreBoard(board, submitWith(4), POINTS, 'abandoned')
+  assert.equal(s.accrual, 0)
+  assert.equal(s.bonus, 0)
+  assert.equal(s.floor, 0)
+  assert.equal(s.net, 0)
+  assert.equal(s.potential, 0)
+  assert.equal(s.perfect, false)
+  assert.equal(s.correctCount, 4, 'correctCount is still computed for an abandoned board')
+  assert.equal(s.total, BOARD_SIZE)
+  assert.equal(s.pairs.length, BOARD_SIZE, 'per-pair results are still computed for an abandoned board')
+})
+
+test('a would-be-perfect board still scores zero when claimed abandoned', () => {
+  const s = scoreBoard(board, submitWith(BOARD_SIZE), POINTS, 'abandoned')
+  assert.equal(s.correctCount, BOARD_SIZE, 'the board really was perfect')
+  assert.equal(s.perfect, false, 'but an abandoned board never pays the perfect flag')
+  assert.equal(s.bonus, 0)
+  assert.equal(s.accrual, 0)
+  assert.equal(s.floor, 0)
+  assert.equal(s.net, 0)
+  assert.equal(s.potential, 0)
+})
+
+// Review FIX 4: board_complete.is_correct must not record an abandoned board as a
+// success just because more than half its pairs happened to be correct -- that scores
+// net zero (the tests above) but would otherwise still log as a clean win, misleading
+// anyone building calibration off is_correct later. Per-pair is_correct (pair.correct)
+// is a separate, untouched signal -- this only covers the board-level rollup.
+test('boardCompleteIsCorrect gates a would-be success on terminalReason', () => {
+  // 4/6 correct is a genuine success (boardSucceeded(4, 6) === true) when submitted...
+  assert.equal(boardCompleteIsCorrect('submitted', 4, 6), true)
+  // ...but must NOT record as a success when the same board was abandoned, even though
+  // more than half the pairs were correct.
+  assert.equal(boardCompleteIsCorrect('abandoned', 4, 6), false)
+  // A perfect abandoned board is the sharpest case: it would otherwise look identical
+  // to a genuine clean sweep in the log.
+  assert.equal(boardCompleteIsCorrect('abandoned', 6, 6), false)
+  // A submitted board that genuinely failed stays a non-success either way.
+  assert.equal(boardCompleteIsCorrect('submitted', 2, 6), false)
+  assert.equal(boardCompleteIsCorrect('abandoned', 2, 6), false)
 })
