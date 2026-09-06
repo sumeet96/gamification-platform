@@ -103,3 +103,10 @@ spike-data/
 # ignore-rules for already-tracked files -- re-add it once and it would vanish.
 !.env.local.example
 !.env.vault.example
+
+# Roster and any other CSV dropped in the tree. roster_paste.csv (110 roll numbers) sat untracked
+# here through several sessions; roll numbers are what signup claims identity against
+# (course_roster, db/025), so a stray commit publishes the pilot's enrolment list. Ignored as a
+# CLASS, not by name -- the next one will be called something else. No .csv is tracked today; if
+# one ever needs to be, negate it explicitly like the .env examples above.
+*.csv
