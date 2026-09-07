@@ -3475,3 +3475,80 @@ floor), so leaving is rewarded. It is pre-existing and shipped, not introduced h
 connections and crossword abandoned boards ARE still counted in the student-facing statistics that
 match now excludes — the two tiles are inconsistent with each other until someone decides which
 behaviour is correct.
+
+## 53. Gap B: abandoned boards survive tab close, refresh and Back (7 Sep 2026)
+
+§52 closed the header Exit button for match. Gap B was the rest: closing the tab, refreshing, or
+navigating away by URL fired none of the app's own click handlers, so the board vanished from the
+event log. Commit `ef909a9` closes it for all three board games via a new
+`lib/game/use-abandon-on-pagehide.ts`.
+
+**The structural point, which matters more than the mechanism.** The hook backs THREE exit paths —
+`pagehide`, unmount, and the page's own Exit button — behind ONE implementation and ONE fire guard.
+`exitMidRound` now calls the hook's returned `fire()` rather than keeping a second copy of the
+abandon logic. Before that restructure, Exit and unload each had their own copy and had ALREADY
+drifted (see the `round_stop` finding below). Each page also gained a single `abandonInFlightBoard()`
+holding both calls, so there is no longer a place for the two paths to disagree.
+
+**`visibilitychange` is deliberately NOT used, and must not be added.** It fires on an ordinary tab
+switch or alt-tab. Wiring the abandon submit to it would zero-score boards a student is still
+actively playing — destroying legitimate play, which corrupts the research record far worse than the
+missing rows it would recover. `beforeunload` is excluded as unreliable and gesture-dependent.
+
+**Three defects found in review, all real, all fixed before commit.**
+
+1. **`event.persisted` was ignored** (found by the orchestrator while reading the first cut). A
+   bfcache-bound page fires `pagehide` with `persisted: true` and MAY BE RESTORED with the board
+   intact and still playable — adding a `pagehide` listener does not disqualify bfcache the way
+   `unload` would. Abandoning there would score the board 0, the student would return to an intact
+   board, play on, and their real submit would then be refused as a duplicate of the abandon we
+   wrote. Silently destroying completed work — the same over-rejection the `visibilitychange`
+   decision rejects, only worse. Now skipped; a board bfcached and then DISCARDED is accepted as
+   lost, which is the safe side of the trade.
+2. **The completion guard blocked the fallback in exactly the case it exists for** (internal
+   reviewer; the sharpest finding of the session). The student clicks Submit →
+   `commitGuardRef`/`completeGuardRef` is set SYNCHRONOUSLY → `await fetch(...)` **with no
+   `keepalive`** → the student closes the tab before the response returns. `phase` is still
+   `'playing'` and `board` still set, because `setPhase` only runs after the response resolves, so
+   the pagehide predicate fires true — but the fallback re-enters the same function and returns
+   immediately on the already-set guard, while the original non-keepalive fetch is free to be
+   aborted on unload. **Neither request lands**, and the window is a full network round-trip, not a
+   race. Fixed by putting `keepalive: true` on the PRIMARY submit/complete fetch in all three games,
+   not only on the abandon path.
+3. **`round_stop` was dropped on the unload path** (Codex, confirmed independently by the internal
+   reviewer). `exitMidRound` does two things — the board submit AND `abandonRound`, which emits
+   `round_stop` and bumps `session.roundsPlayed`. The hook was wired with only the board submit, so a
+   tab-close abandonment logged no `round_stop`, and after an in-session refresh the next round could
+   reuse the abandoned round's number — the bug `abandonRound` was extracted to prevent. The comment
+   justifying the omission as "pointless once the page is already unloading" was FALSE:
+   `abandonRound` → `emit()` → `logEvent()` already posts with `keepalive: true` and no preceding
+   `await`, exactly as durable as the board abandon. **This omission traces to the orchestrator's own
+   brief, which said "its existing abandon call" in the singular.**
+
+Codex also found that **browser Back was still a silent loss** — a client-side `popstate` transition
+unloads no document, so no `pagehide`, and no Exit click either. That is why the hook now fires on
+UNMOUNT as well, which covers Back and every App Router client-side navigation.
+
+**Verified live on all three paths** (`spike-data/abandon-paths-live.mjs`, gitignored), because a
+`keepalive` fetch dispatched during unload is precisely the thing that reads correct and never fires:
+refresh, tab close, and a client-side Back each wrote exactly ONE `board_complete`
+(`terminal_reason 'abandoned'`, `points_delta 0`) and ONE `round_stop` — 3/3. The Back case is the
+one covered purely by the unmount path, with no `pagehide` involved at all. 798 tests pass;
+`npx tsc --noEmit` clean; the database returned to its 3 students / 297 events baseline.
+
+**NOT verified, do not record as covered.** The `event.persisted` skip is reasoned, not exercised —
+forcing a genuine bfcache restore in automation is awkward. The hook has no unit test: it is
+DOM-dependent and adding jsdom would breach the no-new-test-framework rule, so the live run IS the
+evidence. Codex examined nothing on StrictMode/`hasFiredRef`, the `persisted` skip, or server-side
+dedupe; unreviewed, not cleared.
+
+**Known limitation, documented in the hook — do not "fix" it there.** On mobile, an OS-level tab-kill
+after an app switch often emits only `visibilitychange` and never `pagehide` or an unmount, so those
+boards are still lost. Closing that needs SERVER-SIDE STALE-BOARD EXPIRY (a board token issued and
+never terminated within some window is swept and recorded), which is the honest remaining work and is
+deliberately out of scope here. Gap B closes desktop close/refresh/back and client-side navigation;
+it does not close every mobile case.
+
+**Still listed, still not fixed** (unchanged from §52): connections' own milder quit-to-dodge
+incentive, and the fact that connections and crossword abandoned boards are still counted in the
+student-facing statistics match now excludes.
