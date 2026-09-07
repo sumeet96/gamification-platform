@@ -51,6 +51,18 @@ Reverse with:
 The older source `src_63bce89f82024ef9` (99 mcq + 181 terms) was deliberately left UNAPPROVED as a
 control.
 
+## Roster loaded (7 Sep 2026)
+
+110 rows in `course_roster` for course **11** ("Gamification", join code `GMF-2026`), rolls
+**G25100–G25209**, `added_by` the course's own instructor, 0 claimed. Loaded from
+`roster_paste.csv` (gitignored) using `parseRosterPaste` from `lib/identity/roll-number.ts` —
+deliberately NOT a bespoke parser, because that module is the single normaliser shared with signup's
+claim, and any divergence rejects the whole cohort at the front door. Parse receipt: 110 entries,
+1 rejection (the header row, `no-digit`, as designed), 0 duplicates, 0 CHECK violations.
+
+A student can now sign up with `GMF-2026` + any unclaimed roll. **Signup itself still needs a human**
+— it creates an account with a password, which Claude does not do.
+
 ## Decisions made this session
 
 - **Two guards, not one** — `check-isolation.mjs` stays offline (no network) so it can remain
