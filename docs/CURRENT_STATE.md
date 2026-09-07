@@ -1,130 +1,145 @@
-# Current state — 6 September 2026
+# Current state — 7 September 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
 
 ## Where we are
 
-**Every enabled game tile has now been opened and played as a real student.** That was the last
-standing item in the "verified by API call only" category: `HANDOFF.md` §47 recorded that five of the
-six tiles had never been opened in a browser, and §50 (written today) closes it. All six —
-quiz-normal, quiz-rapid, match, choose-word, connections, crossword — render and play at 1280×900 and
-390×844 against the pilot Neon DB, with no horizontal overflow and no non-2xx responses.
-**Rendering is what was verified. Scoring, submission and the round-completion path were NOT** — the
-walkthrough opens each tile and starts a round, it does not finish one.
+**Abandoned boards are now recorded everywhere, and it is live.** Match previously wrote NO scoring
+row when a student left a board — the board vanished from the event log, which is the research
+deliverable. Two packages closed that: `be057f7` (Gap A, the header Exit button) and `ef909a9`
+(Gap B, tab close / refresh / browser Back, via a new `lib/game/use-abandon-on-pagehide.ts`). All
+four exit paths across all three board games now write exactly one scoring row plus one `round_stop`.
+An abandoned MATCH board scores net zero and is excluded from student-facing statistics; connections
+and crossword keep what the student genuinely earned. That difference is deliberate — see "Decisions".
 
-**Factor B randomisation remains live and correct** (shipped 1 Sep, package P3). Today's test signup
-drew `time-tight` + `comparison-shown`; the 1 Sep test drew `time-off` + `comparison-hidden`. Both
-the treatment-side and control-side cells of the 2×2 have now been observed writing distinct strings
-rather than collapsing to NULL.
+**The quiz no longer over-promises.** `3fc3377` added `GET /api/questions/count` so the setup screen
+shows `min(nominal, servable)` instead of the nominal 20. Three other carried-over items were settled
+as DECISIONS rather than fixed; `HANDOFF.md` §54 has the arithmetic.
 
-**The pilot's blocker is unchanged and is not technical.** The Business Gamification course still
-does not exist in the database. There is one course, `Digital Transformation` (`DT-2026`, id 8), the
-retired corpus. No pilot student can sign up because there is nothing to sign up to.
+**The pilot's blocker is unchanged and is not technical.** The Business Gamification course still does
+not exist in the database. There is one course — `Digital Transformation` (`DT-2026`, id 8), the
+retired corpus, 81 content items, 14 approved MCQs, 54 servable term rows. No pilot student can sign
+up because there is nothing to sign up to.
 
 ## Working tree
 
-Branch `main`. **One commit ahead of `origin/main`, unpushed:** `639b4c0`
-`docs: record the all-tiles browser verification, and a 404 that was not a bug`.
+Branch `main`, **clean and in sync with `origin/main`** at `6febc3a`. Everything below is pushed, and
+since the Vercel project is git-connected, everything below is **deployed to production**.
 
-**Uncommitted:** `AGENTS.md` only — two entries rewritten during this checkpoint because the session
-overtook them. The "most tiles have never been opened as a student" claim in §"What we're building"
-is now false and was rewritten; the "open a browser" rule gained the new harness and the dev-404
-caveat. Both are correct as written and just need staging by name.
+Session's commits, oldest first: `639b4c0` `ff4806e` `0381adf` `1ed29d9` `be057f7` `cb07f16`
+`ef909a9` `9d5cc11` `3fc3377` `6febc3a`.
 
-**PUSHING `main` DEPLOYS PRODUCTION** (git-connected). Neither `639b4c0` nor the `AGENTS.md` edit
-touches `neon-functions/`, so no `npx neonctl deploy` is required before pushing these. That
-exemption does not survive the next code change — check again.
+**One untracked directory: `.codex/`** (~40K, `agents/*.toml` mirroring `.claude/agents/`). Generated
+by the codex-review bridge. It is NOT in `.gitignore` and was left alone deliberately — decide whether
+to commit it as tooling config or ignore it as generated output.
 
-`AGENTS.md` + `CLAUDE.md` are 250 lines combined against a documented ~200 target. It was already
-247 before today. Not urgent, but do not add to them without trimming.
+No change this session touched `neon-functions/`, so the deploy-ordering rule never bound. **It binds
+again the moment one does:** run `npx neonctl deploy` BEFORE `git push`.
 
 ## In progress right now
 
-**Nothing is interrupted.** The session completed its arc: verify → diagnose → record → commit.
+**Nothing is interrupted.** Both abandonment packages went build → review → fix → live-verify →
+commit → push, and the three carried items are settled.
 
-The verification harness is `spike-data/all-tiles-recon.mjs` (new, gitignored, like its siblings).
-It signs up against a reserved roster row, opens all six tiles, clicks the start affordance, and
-dumps per-tile button/input inventory, body text, horizontal-overflow measurement, console errors and
-any ≥400 responses. 26 screenshots in `spike-data/shots/all-tiles/`.
-
-The reusable recipe, which is not obvious and cost real time to get right:
+### Operational recipes that cost real time to learn — reuse, do not rediscover
 
 ```bash
-node --env-file=.env.local scripts/check-isolation.mjs     # confirm pilot line FIRST
-rm -rf .next && PORT=3001 npm run dev                      # see "Do not redo" on why rm -rf
-# pre-warm routes with curl, or the first cold compile (5-6s) outruns the script's waits
-BASE_URL=http://localhost:3001 STUDENT_EMAIL=recon-tiles@example.com \
-  STUDENT_PASSWORD=recon-verify-2026 STUDENT_ROLL=T808C8 JOIN_CODE=DT-2026 \
-  node spike-data/all-tiles-recon.mjs
+# ALWAYS clear .next first. Restarting the dev server against an existing .next
+# loses API route registration; only the three PUBLIC routes show it (see Do not redo).
+rm -rf .next && PORT=3001 npm run dev
+
+# Live student verification, against the pilot DB, using the reserved roll:
+node --env-file=.env.local scripts/check-isolation.mjs      # confirm pilot line FIRST
+# ... sign up with rollNumber T808C8, joinCode DT-2026 ...
 node --env-file=.env.local scripts/reset-test-pupil.mjs --course 8 --apply   # ALWAYS
+node --env-file=.env.local spike-data/purge-anon-test-events.mjs --apply     # see below
 ```
 
-`T808C8` is the reserved test pupil for course 8. It is **unclaimed again** — the purge ran and the
-database is back at its exact baseline of **3 students / 297 events**. Verify with a count before
-and after any future run; that is how today's run was proved to have left no trace.
+Baseline to return to after any test run: **3 students / 297 events / 14 anonymous rows**, `T808C8`
+unclaimed. Check it before AND after; that is how "left no trace" was proved.
+
+`scripts/reset-test-pupil.mjs` deletes by `student_id` and therefore CANNOT reach rows written with a
+NULL student_id. `spike-data/purge-anon-test-events.mjs` (new, gitignored, timestamp-scoped) exists
+for exactly those. The 14 older anonymous rows predate this session and must be left alone.
+
+Live harnesses, all gitignored in `spike-data/`: `all-tiles-recon.mjs`, `play-round-walkthrough.mjs`,
+`score-integrity.mjs`, `match-attribution-control.mjs`, `connections-complete-probe.mjs`,
+`match-abandon-live.mjs`, `abandon-paths-live.mjs`, `setup-count-live.mjs`.
 
 ## Decisions made this session
 
-- **The `/api/match/board` 404 was NOT reported as a defect, because it was a stale Turbopack dev
-  cache.** Both `/api/match/*` routes 404'd while every sibling game route served 200; the route file
-  exists, exports only `GET`, contains no 404 path, its imports all resolve, and nothing in
-  `next.config` or `.gitignore` excludes it. It reproduced deterministically under `curl`, and the
-  RSC payload showed Next resolving to `/_not-found` — the segment was genuinely unregistered.
-  `rm -rf .next` and a restart made it serve a real board immediately. No code was changed.
-- **The quiz question-count mismatch was listed, not fixed** — AGENTS.md's "problems found outside
-  the request get listed, not fixed in the same pass". See "Open questions".
-- **`AGENTS.md` was rewritten rather than softened** where the session falsified it, per the
-  checkpoint rule. The history stays in `HANDOFF.md` §47, which is marked superseded with its
-  original 20 Aug framing intact.
-- **`HANDOFF.md` §50 was delegated to `scribe`** with a brief carrying every fact, then read back and
-  verified before commit. Both edits landed as specified.
+- **An abandoned MATCH board scores net zero** (no accrual, no bonus, no floor) while `total`,
+  `correctCount` and `pairs` survive for the record. Match has no mistake budget, so keeping accrual
+  while dropping the floor would make quitting strictly dominate submitting on a weak board.
+  `terminalReason` is a REQUIRED parameter so no call site can silently inherit the ungated behaviour.
+- **Connections' quit-to-dodge incentive is deliberately NOT fixed, and must not be "made consistent
+  with match".** At 0 groups / 3 mistakes, quitting costs −30 and playing on costs −70. Net-zero would
+  make quitting cost 0, taking the advantage from 40 to 70 — the opposite of a fix. In match the
+  alternative to abandoning is SUBMITTING (can be positive); in connections it is CONTINUING (can
+  reach −70). Revisit only if the leaderboard ships.
+- **Crossword needs no terminal-reason gating.** The farm-by-quitting attack was closed 8 Aug by
+  scaling `checkBonus`/`timeBonus` by `fractionCorrect`, and `timeBonusFor` is flat inside its window,
+  so quitting early buys nothing. Continuing strictly dominates quitting everywhere. Adding net-zero
+  would manufacture a dodge and discard entries genuinely solved.
+- **Abandoned connections/crossword boards counting in statistics where match's do not is CORRECT**,
+  not an inconsistency: connections abandons pay real points (`group_solved` rows are already
+  persisted and never retracted), match abandons score zero.
+- **`visibilitychange` must never drive the abandon submit.** It fires on an ordinary tab switch and
+  would zero-score boards still being played. `pagehide` + unmount only.
+- **`event.persisted` is skipped on pagehide.** A bfcache-restorable page may come back with the board
+  intact; abandoning it would make the student's real submit fail as a duplicate and destroy completed
+  work.
+- **`'submitted'` is stored as NULL in `events.terminal_reason`** — `db/011`'s CHECK predates match and
+  admits only `('solved','budget','abandoned')`. No migration was needed.
 
 ## Open questions / blocked on
 
-- **Quiz-normal advertises 20 questions and delivers 14.** `app/game-setup/page.tsx` shows "Normal
-  Mode — 20 questions"; the round renders "QUESTION 1 OF 14", because only 14 approved MCQs exist.
-  Rapid (10) is consistent only because 10 ≤ 14. The advertised round length is never reconciled
-  against the servable pool. Cosmetic on the retired corpus; it will mislead students if the Business
-  Gamification pool lands smaller than a round. **Unfixed — the user's call on whether to fix now or
-  wait until the real pool size is known.**
-- **Submission and scoring are still unexercised through the UI** for all six tiles. Today proved
-  boards render, not that finishing one scores correctly.
+- **Mobile abandonment is still not covered.** An OS tab-kill after an app switch often emits only
+  `visibilitychange`, which we deliberately do not listen to. Closing it needs **server-side
+  stale-board expiry** (sweep board tokens issued and never terminated). This is the honest remaining
+  work in this area and matters for ~110 phone-using students from mid-September.
 - **The consent copy is LIVE and Prof. Singh has not seen it.** Unblocked only by him.
-- **The course-join route has never executed.** `app/api/courses/join/route.ts` is the second
-  arm-draw site. Test it the day a second course exists, before any student joins.
+- **The course-join route has never executed** (`app/api/courses/join/route.ts`, the second arm-draw
+  site). Test it the day a second course exists, BEFORE any student joins.
 - **The Business Gamification course does not exist.** Blocked on Prof. Singh's decks.
 - **Prof. Singh has approved none of the 2×2 design.** Randomisation may ship without him; the
   exposure may not.
+- **`.codex/` is untracked and unignored** — commit or ignore, your call.
 
 ## Next 3 actions
 
-1. **Stage and commit the `AGENTS.md` edit by name** — `git add AGENTS.md`, never a broad `git add`
-   (course-material PDFs sit in the working tree). Then decide whether to push; `639b4c0` is also
-   waiting and pushing deploys production.
-2. **Send Prof. Singh the consent copy and the 2×2 design.** Still the critical path. `/about#data`
-   is the text; the design is `DECISIONS.md` § "The experimental design is a 2×2 factorial".
-3. **Extend `all-tiles-recon.mjs` to complete a round** on at least one tile per scoring shape, so
-   submission and scoring stop being API-level claims the way rendering just did. That is the same
-   category of gap §50 closed, one layer down.
+1. **Send Prof. Singh the consent copy and the 2×2 design.** Unchanged, still the critical path.
+   `/about#data` is the text; `DECISIONS.md` § "The experimental design is a 2×2 factorial".
+2. **Build server-side stale-board expiry**, the only remaining part of the abandonment story and the
+   one that covers mobile. A board token issued and never terminated within a window gets swept and
+   recorded.
+3. **When his decks arrive: create the course and roster, then immediately test the join route**
+   against it and confirm `comparison_arm` is non-NULL on a joined enrollment.
 
 ## Do not redo
 
-- **Do not diagnose a dev-server 404 as a code defect before clearing `.next`.** A whole route
-  segment was unregistered by a stale Turbopack cache today. This cost most of the session.
-- **Do not probe a route unauthenticated to prove it exists.** `proxy.ts` is deny-by-default and
-  answers 401 *before* routing, so every path under the gate returns 401 whether or not a route
-  exists behind it. Today that invalid control nearly confirmed a phantom bug. Only an authenticated
-  request distinguishes the two.
-- **Do not conclude a tile is broken from a blank pane without reading the screenshot.** Two desktop
-  panes came up empty and were mid-fetch ("Preparing board…"), not failing — the script's 6s wait
-  simply lost to a 5–6s cold compile. Which tile blanks varies run to run; that variance is the tell.
-- **Do not run the recon without purging afterwards.** `scripts/reset-test-pupil.mjs --course 8
-  --apply`. It has a dry-run mode by default; use it to preview the row counts first.
-- **Do not report `spike-data/` files as uncommitted work.** The whole directory is gitignored by
-  design, matching the existing walkthrough scripts.
-- Everything in the previous checkpoint's "Do not redo" still stands: do not test unpushed code
-  against production; do not fail a submission when the arm cannot be resolved (keep the row, mark it
-  `'unresolved'`); do not delete the `wordle`/`fill-blanks` registry entries; do not add
-  `comparison_arm` to `/api/auth/me`; do not filter the dashboard grid on `playable`; do not merge
-  `EXPERIMENTAL_ARMS` with `LIVE_EXPERIMENTAL_ARMS`; no crossover, no section-level assignment, no
-  stepped wedge, no leaderboard ranked on points.
+- **Do not diagnose a dev-server 404 as a code defect before `rm -rf .next`.** Restarting against an
+  existing `.next` unregisters API route handlers. Only the three PUBLIC routes (`/api/auth/login`,
+  `/api/auth/signup`, `/api/auth/logout`) reveal it — every gated route returns proxy's 401 whether or
+  not it is registered.
+- **Do not probe a route unauthenticated to prove it exists.** `proxy.ts` is deny-by-default and 401s
+  BEFORE routing.
+- **Do not report a scoring defect before running a capability control on the same instrument.** Seven
+  NULL-`student_id` match rows were reported as a data-integrity defect; they were the
+  `client_student_id` anti-spoofing guard firing correctly on a forged field in the probe itself.
+- **Do not reason ahead of the file on this codebase — the comments are load-bearing.** Three wrong
+  escalations this session (the phantom match defect, a claimed "200-question round" that
+  `app/quiz/page.tsx:99` already prevented and documented, and a crossword time-bonus exploit closed
+  on 8 Aug). Each was contradicted by a comment in the file being discussed.
+- **Do not add `points_delta` to `guess_submitted`.** Connections books points to `group_solved` as
+  earned and puts only the remainder on `board_complete`; summing over the log already reproduces the
+  true net. Adding it would double-count every mistake.
+- **Do not merge the stats exclusion across games.** It is scoped to `game_type = 'match'` on purpose:
+  connections and crossword already write `terminal_reason = 'abandoned'` on their own rows.
+- **Intermittent `getaddrinfo ENOTFOUND api.c-4.us-east-2.aws.neon.tech`** hit several times locally.
+  Transient, not app code — retry before investigating.
+- Everything in the previous checkpoint's "Do not redo" still stands: no testing unpushed code against
+  production; keep the row and mark `'unresolved'` when an arm cannot be resolved; do not delete the
+  `wordle`/`fill-blanks` registry entries; do not add `comparison_arm` to `/api/auth/me`; do not filter
+  the dashboard grid on `playable`; do not merge `EXPERIMENTAL_ARMS` with `LIVE_EXPERIMENTAL_ARMS`; no
+  crossover, no section-level assignment, no stepped wedge, no leaderboard ranked on points.
