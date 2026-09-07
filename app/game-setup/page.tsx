@@ -1,6 +1,6 @@
 'use client'
 
-import { Suspense } from 'react'
+import { Suspense, useEffect, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { ChevronLeft, Zap, Timer } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
@@ -22,7 +22,38 @@ function SetupInner() {
   // seated by racing the fetch.
   const { lever, timeDose, resolved, failed } = useExperimentalArm()
   const isRapid = mode === 'rapid'
-  const questionsCount = roundLength(mode)
+
+  // `roundLength(mode)` is the NOMINAL round size. The round itself runs
+  // `Math.min(roundLength(mode), pool.length)` (app/quiz/page.tsx -- see its comment
+  // there), so with a pool smaller than the nominal size this screen used to promise
+  // 20 questions while the round delivered 14. The round length was never wrong; the
+  // PROMISE was. GET /api/questions/count reports how many the student's course can
+  // actually serve, under exactly the serving route's filters, without serving any
+  // content -- this page is a Client Component and cannot query the database itself.
+  //
+  // `null` means "not known yet, or the count failed": fall back to the nominal
+  // number rather than rendering 0 or a spinner. A wrong-but-plausible promise for a
+  // moment is better than a broken-looking screen, and Start is NEVER gated on this
+  // -- an unreachable count must not stop a student playing.
+  const [servable, setServable] = useState<number | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    fetch('/api/questions/count')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || data.ok !== true || typeof data.count !== 'number') return
+        setServable(data.count)
+      })
+      .catch(() => {
+        /* leave it null -- the nominal number below is the fallback */
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const nominalCount = roundLength(mode)
+  const questionsCount = servable === null ? nominalCount : Math.min(nominalCount, servable)
 
   const start = () => {
     if (!resolved) return
