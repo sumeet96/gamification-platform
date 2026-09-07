@@ -12,6 +12,7 @@ import {
   checkBudget, checkTierForOrdinal, gridSucceeded, timeBonusFor,
   type EntryStatus, type CellCorrection, type CheckTier,
 } from '@/lib/games/crossword'
+import { useAbandonOnPagehide } from '@/lib/game/use-abandon-on-pagehide'
 
 // Package A6: Crossword. Structural template is app/games/connections/page.tsx
 // (setup -> loading -> playing -> boardResult -> roundResult, useGame()'s
@@ -473,13 +474,35 @@ export default function CrosswordGame() {
   // 'abandoned' complete so its partial progress isn't silently lost --
   // fire-and-forget (keepalive) since we're navigating away regardless, same
   // reasoning app/games/connections/page.tsx's exitMidRound uses.
-  function exitMidRound() {
+  //
+  // Shared by every exit path (Exit button, tab close/refresh, browser Back,
+  // any client-side navigation) via useAbandonOnPagehide below -- this is the
+  // one implementation, not a copy kept in sync by hand. `abandonRound` is
+  // real and not "pointless once unloading": it emits round_stop (lib/game/
+  // game-context.tsx -> logEvent.ts), which already fires
+  // fetch('/api/events', { keepalive: true }) with no preceding await, so
+  // it's exactly as durable as the board abandon-submit below.
+  function abandonInFlightBoard() {
     if (phase === 'playing' && board) {
       void completeBoard('abandoned', { keepalive: true })
     }
     if (roundNo > 0) {
       abandonRound(roundNo, { game_type: CROSSWORD_GAME_ID, mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever })
     }
+  }
+
+  // Tab close / refresh / navigate-away-by-URL fire no click handler; browser
+  // Back and any client-side (App Router) navigation fire no 'pagehide'
+  // either. Both are covered by the hook below, which also backs the Exit
+  // button's fire via the function it returns -- one `hasFiredRef` inside the
+  // hook covers all three so none of them can double-fire or drift apart.
+  const fireAbandon = useAbandonOnPagehide(
+    () => phase === 'playing' && !!board,
+    abandonInFlightBoard,
+  )
+
+  function exitMidRound() {
+    fireAbandon()
     router.push('/')
   }
 
@@ -826,7 +849,16 @@ export default function CrosswordGame() {
       const res = await fetch('/api/crossword/submit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        keepalive: opts?.keepalive ?? false,
+        // FIX (review): keepalive on EVERY complete, not only the abandon
+        // path. Without it, a normal solved completion sets
+        // completeGuardRef synchronously and then awaits a non-keepalive
+        // fetch; a tab close in that window can abort the in-flight request
+        // AND makes the pagehide fallback re-enter this function and no-op on
+        // the guard, so neither request lands. With the primary request
+        // durable, that fallback correctly no-opping is harmless because the
+        // real complete gets there. Small JSON body, well under the 64KB
+        // keepalive cap.
+        keepalive: true,
         body: JSON.stringify({
           kind: 'complete',
           session_id: sessionId,

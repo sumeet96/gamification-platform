@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
 import { useExperimentalArm } from '@/lib/game/use-experimental-arm'
+import { useAbandonOnPagehide } from '@/lib/game/use-abandon-on-pagehide'
 import {
   initialLeverState, resolveLever, advanceLeverState, type LeverState,
   FIXED_DIFFICULTY, type GameConfig, type Mode, type RoundSummary,
@@ -270,13 +271,35 @@ export default function MatchGame() {
   // (this abandon-submit, a stray in-flight timeout retry, a double-clicked
   // Retry) lands first wins, and every other one gets back a 409 'duplicate'
   // rather than writing a second row.
-  function exitMidRound() {
+  //
+  // Shared by every exit path (Exit button, tab close/refresh, browser Back,
+  // any client-side navigation) via useAbandonOnPagehide below -- this is the
+  // one implementation, not a copy kept in sync by hand. `abandonRound` is
+  // real and not "pointless once unloading": it emits round_stop (lib/game/
+  // game-context.tsx -> logEvent.ts), which already fires
+  // fetch('/api/events', { keepalive: true }) with no preceding await, so
+  // it's exactly as durable as the board abandon-submit below.
+  function abandonInFlightBoard() {
     if ((phase === 'playing' || phase === 'timedOut') && board && config) {
       void submitBoard(config, leverState, 'manual', { terminalReason: 'abandoned', keepalive: true })
     }
     if (config && roundNo > 0) {
       abandonRound(roundNo, { game_type: MATCH_GAME_ID, mode: config.mode, lever: config.lever })
     }
+  }
+
+  // Tab close / refresh / navigate-away-by-URL fire no click handler; browser
+  // Back and any client-side (App Router) navigation fire no 'pagehide'
+  // either. Both are covered by the hook below, which also backs the Exit
+  // button's fire via the function it returns -- one `hasFiredRef` inside the
+  // hook covers all three so none of them can double-fire or drift apart.
+  const fireAbandon = useAbandonOnPagehide(
+    () => (phase === 'playing' || phase === 'timedOut') && !!board && !!config,
+    abandonInFlightBoard,
+  )
+
+  function exitMidRound() {
+    fireAbandon()
     router.push('/')
   }
 
@@ -339,7 +362,15 @@ export default function MatchGame() {
       const res = await fetch('/api/match/submit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        keepalive: opts?.keepalive ?? false,
+        // FIX (review): keepalive on EVERY submit, not only the abandon path.
+        // Without it, a normal Submit sets commitGuardRef synchronously and
+        // then awaits a non-keepalive fetch; a tab close in that window can
+        // abort the in-flight request AND makes the pagehide fallback re-enter
+        // this function and no-op on the guard, so neither request lands. With
+        // the primary request durable, that fallback correctly no-opping is
+        // harmless because the real submit gets there. Small JSON body, well
+        // under the 64KB keepalive cap.
+        keepalive: true,
         // FIX 1: board_token is the server-signed claim from THIS board's
         // fetch -- submit rejects anything that doesn't match it.
         body: JSON.stringify({
