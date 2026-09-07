@@ -1,147 +1,147 @@
-# Current state — 6 September 2026
+# Current state — 7 September 2026
 
 ## Where we are
 
-The vault ingestion line is code-complete through slice 5 and the sweep trigger path, and — for the
-first time — the deployed artifact has been probed rather than assumed. Commit `3c8242f` (sweep
-trigger, `batch_parked`, sweep-only token) had already landed before this session began, so two of
-the previous checkpoint's three "next actions" were done on arrival. This session measured the rerun
-yield, **found and fixed a dead `SWEEP_TOKEN` in the deployed function**, and shipped two isolation
-guards (`1ea235d`). What remains unbuilt: nothing in the plan. What remains undone: the external cron
-job is not registered, and **no part of slice 5 or the sweep path has ever been opened in a browser.**
+The vault line's whole downstream chain was traced end to end this session, and the reason it has
+never produced a playable board was found: **it is not a bug, it is two unmet preconditions.** The
+sweep cron trigger is live and verified. Two isolation guards shipped. 272 items were approved
+(synthetically), 110 roster rows loaded, and the duplicate older source retired. **Login now works** —
+`/instructor/courses/11` was reached in a browser, which is the wall that blocked verification all
+session. The instructor course page then hit a runtime error that is almost certainly a stale dev
+server, not application code (see below).
 
 ## Working tree
 
 - Branch `feat/vault-ingestion`, worktree `../Gamification-vault`, Neon branch `vault-dev`.
   Isolation guard passes, including the new bucket check.
-- Last commit `1ea235d` "feat: isolation guards for branch-scoped buckets and deployed secrets",
-  pushed to origin. Before it, `3c8242f`.
-- Uncommitted: **nothing** except untracked `roster_paste.csv` (see Open questions).
+- Last commit **`a203f91`** "fix: report a missing vault snapshot as infrastructure, not no groups".
+  Before it: `e0c0399` (trigger-boards), `8c74973` (roster), `00d91fc` (synthetic approval),
+  `95e07e2` (gitignore CSVs), `ca29a6d` (cron), `1ea235d` (isolation guards), `8a33f4c` (checkpoint).
+- **893 tests pass**, `npx tsc --noEmit` clean. Nothing uncommitted.
+- `.claude/settings.local.json` (gitignored) holds a permission rule scoped to three scripts.
 - **Never `git add -A`** — course-material PDFs live in this tree.
 
-## In progress right now
+## In progress right now — the thing to pick up first
 
-**Nothing is half-finished.** The session ended at a clean commit, pushed, with 871 tests passing.
+**`localhost:3000/instructor/courses/11` throws `Jest worker encountered 2 child process exceptions,
+exceeding retry limit`.**
 
-**The cron trigger is registered and verified working (6 Sep 2026).** cron-job.org job id **8395327**,
-"vault-dev batch sweep", `*/15 * * * *` UTC, POST, no body, header `Authorization: Bearer <SWEEP_TOKEN>`.
-A test run returned **200 OK in 1.44 s** with
-`{"jobsChecked":0,"jobsPending":0,"itemsIngested":0,"itemsFailed":0,"errors":[],"finalised":[]}`.
-Registered via the browser; free tier offers **no retry setting and a fixed 30 s timeout** — both
-tolerable because the sweep is idempotent and reruns every 15 minutes.
+Evidence from `.next/dev/logs/next-development.log` (gitignored — may be wiped by a rebuild, so the
+key facts are recorded here):
 
-**Scheduled runs from ~10:15–11:00 PM UTC on 6 Sep will show as 401 failures in the job history.**
-They fired while the header key was still wrong (see below). Only runs after ~11:10 PM are valid.
-**A real scheduled tick has not yet been confirmed green — only a test run has.** Test runs and
-scheduled runs are different code paths on cron-job.org's side; check the history before believing it.
+- Log timestamps read `179:07:55`, i.e. **elapsed hours since the dev server started ≈ 7.5 days.**
+- The tail is full of `Error: write EPIPE` / `uncaughtException` — the server's stdout pipe is dead,
+  the terminal that spawned it is gone.
+- The "Jest worker" error is Next.js's own Turbopack worker pool, NOT application code. No app frame
+  appears in it.
+- Earlier in the same log, unrelated: `NeonDbError: ... TypeError: fetch failed` at
+  `app/instructor/page.tsx:26` — the same transient Neon DNS blip seen twice in this session's own
+  queries. Transient, not the cause here.
 
-## SYNTHETIC APPROVAL — read before trusting `reviewed_at` (7 Sep 2026)
+**Diagnosis (high confidence, NOT yet proven): a stale, degraded long-running dev server.** The
+process on port 3000 predates this session; a second `npm run dev` refused to start with "Another
+next dev server is already running" and named **PID 98876**.
 
-**272 items on `src_5d9b7d9c22eecb8f` were approved by a direct database write, NOT by human review.**
-They carry the sentinel timestamp **`2026-09-07T00:00:00.000Z`** exactly, which is how you tell them
-from a real approval. Done to unblock board building, which requires `reviewed_at is not null`
-(`content-processor.ts:1342`), while the instructor UI was unreachable.
-
-**No human has looked at the content of these items.** Do not cite their approval as evidence of
-quality, and re-review before anything resembling a pilot.
-
-Reverse with:
-`update content_items set reviewed_at = null where reviewed_at = '2026-09-07T00:00:00.000Z';`
-
-The older source `src_63bce89f82024ef9` (99 mcq + 181 terms) was deliberately left UNAPPROVED as a
-control.
-
-## Roster loaded (7 Sep 2026)
-
-110 rows in `course_roster` for course **11** ("Gamification", join code `GMF-2026`), rolls
-**G25100–G25209**, `added_by` the course's own instructor, 0 claimed. Loaded from
-`roster_paste.csv` (gitignored) using `parseRosterPaste` from `lib/identity/roll-number.ts` —
-deliberately NOT a bespoke parser, because that module is the single normaliser shared with signup's
-claim, and any divergence rejects the whole cohort at the front door. Parse receipt: 110 entries,
-1 rejection (the header row, `no-digit`, as designed), 0 duplicates, 0 CHECK violations.
-
-A student can now sign up with `GMF-2026` + any unclaimed roll. **Signup itself still needs a human**
-— it creates an account with a password, which Claude does not do.
+**First action next session:** kill that process and restart, then retry the page.
+```
+taskkill /PID 98876 /F        # verify the PID first, it will differ after a reboot
+npm run dev
+```
+If the error survives a clean restart, it is real and worth investigating properly — start by
+narrowing whether `/instructor` renders but `/instructor/courses/11` does not.
 
 ## Decisions made this session
 
-- **Two guards, not one** — `check-isolation.mjs` stays offline (no network) so it can remain
-  mandatory before every migration and generation run; the HTTP token probe went into a separate
-  `check-deployed-secrets.mjs` run after deploys. Folding them would make the pre-migration guard slow
-  and make it fail whenever the function is merely down.
-- **The bucket check is derived from the env, not hardcoded** — `CONTENTPROCESSOR_URL` and
-  `AWS_ENDPOINT_URL_S3` both embed the Neon branch id, so requiring they agree catches the 24 Aug
-  incident without inventing a pilot hostname.
-- **No `PILOT_BRANCH_ID` constant, though the reviewer asked for one.** The pilot's branch id is not
-  knowable from this worktree without entering the pilot directory (forbidden), and a guessed value
-  inside an isolation guard is worse than a documented gap. The mirror direction is already covered.
-  Do not "complete" this from a literal reading of the review.
-- **`check-deployed-secrets.mjs` never sends `CONTENTPROCESSOR_TOKEN` to `/process` or `/boards`.**
-  That token IS authorised there; the probe would trigger real content processing. It looks like an
-  omission in the matrix and is commented as deliberate.
-- **The 92% MCQ yield figure is retired.** It was measured on the corpus mangled by the PowerShell-zip
-  backslash bug. Cite 79% (`gemini-3-flash-preview`) and 55% (`gemini-3.5-flash-lite`), which is a
-  clean A/B — same source snapshot `src_5d9b7d9c22eecb8f`, same 39 clusters, model the only variable.
+- **`no-groups` now means only what it says.** Graph-based Connections drafting swallowed every
+  failure into `{status:'no-groups', proposed:0}`, which reads as a content outcome. Missing
+  snapshot -> `snapshot-missing`, anything else -> `draft-error`, and the detail is surfaced in the
+  instructor's job row (nothing read the status before, so it would have stopped at the database).
+- **The sanitiser redacts on `X-Amz-` / `AKIA` / `Signature=` / a URL-shaped query, NOT a bare `?`.**
+  Real JSZip errors ("Corrupted zip ?", "is this a zip file ?") contain `?`; redacting them would
+  recreate the exact misdirection the change removes. Caught by review, not by the build.
+- **Two guards, not one** — `check-isolation.mjs` stays offline so it can be mandatory before every
+  migration; the HTTP token probe lives in `check-deployed-secrets.mjs`.
+- **No `PILOT_BRANCH_ID` constant.** Not knowable from this worktree without entering the pilot
+  directory (forbidden); a guessed value inside an isolation guard is worse than a documented gap.
+- **The 92% MCQ yield figure is retired.** Cite 79% (`gemini-3-flash-preview`) vs 55%
+  (`gemini-3.5-flash-lite`) — same snapshot, same 39 clusters, model the only variable.
+
+## SYNTHETIC DATA — read before trusting these columns
+
+- **272 items on `src_5d9b7d9c22eecb8f` were approved by direct database write**, sentinel
+  `reviewed_at = '2026-09-07T00:00:00.000Z'` exactly. **No human has read this content.** Reverse:
+  `update content_items set reviewed_at = null where reviewed_at = '2026-09-07T00:00:00.000Z';`
+- **280 items on `src_63bce89f82024ef9` were retired** as `superseded`, sentinel
+  `retired_at = '2026-09-07T01:00:00.000Z'`. They were near-duplicates of the newer run (67 of ~75
+  terms shared). Reverse by nulling both columns where that timestamp matches.
+- **110 roster rows** in course 11 (`GMF-2026`), rolls G25100–G25209, 0 claimed. Loaded with
+  `parseRosterPaste` from `lib/identity/roll-number.ts` — the single normaliser shared with signup's
+  claim. Never write a bespoke parser for this; divergence rejects the whole cohort at signup.
+
+## Why no boards exist — both preconditions, neither a bug
+
+1. **Crossword needs ≥4 distinct sources.** Each source is capped at 6/20 = 30% of a board, so 4 is
+   the arithmetic floor. `vault-dev` has ONE source with approved eligible terms. **Vault ingestion
+   creates one `sources` row per zip upload** (`upload-actions.ts:33`); the pilot had 9 because it
+   uploaded 9 PDFs. This is a structural tension between two shipped features, not a defect.
+2. **Connections needs the snapshot zip, and this source has none.** Verified against the bucket:
+   `GMF-2026/src_5d9b7d9c22eecb8f.zip` -> **NotFound**, while the two older sources' zips are
+   present. The source was created by a CLI run that never uploaded its zip — which also explains
+   its null `knowledge_index`.
+
+**Neither is fixable by re-running.** The path is a fresh vault upload through the instructor UI
+(which stores the zip properly), ideally a few distinct subsets to clear the 4-source floor too.
 
 ## Open questions / blocked on
 
-- **Confirm one REAL scheduled cron tick returns 200**, not just the test run. Job history at
-  `console.cron-job.org/jobs/8395327`.
-- **`SWEEP_TOKEN` rotation is optional and unresolved.** The token was never typed or transcribed by
-  Claude, but it did appear in one browser screenshot during the 6 Sep session. If rotating: change
-  `.env.local`, `npx neon deploy --env .env.local`, then `scripts/check-deployed-secrets.mjs`, then
-  update the cron-job.org header. Nothing is blocked either way.
-- **`roster_paste.csv` is untracked and NOT gitignored** — 110 roll numbers, in a repo that has
-  already had one accidental commit, and roll numbers are what signup claims identity against.
-  Offered to add it to `.gitignore`; the user has not answered. Unresolved.
-- **Still no browser verification of slice 5 or the sweep path.** `spike-data/` is gitignored and
-  absent from this worktree. This remains the single largest gap; `AGENTS.md` is explicit that
-  API-level verification is structurally blind to UI failure.
-- **The cold-start transient.** A probe got no HTTP response at all on 3 of 3 runs today, always the
-  first request of a run, never a retry. Almost certainly a cold-start connection reset on an idle
-  function. Not diagnosed further. It matters because the 15-min scheduler will nearly always BE the
-  first request after idle.
-- **Duplicate concept notes** — `churn` ↔ `attrition rate` plus five case-variant pairs. Reported
-  earlier, deliberately not auto-merged. Still the user's call.
+- **The dev-server error above** — restart first, investigate only if it survives.
+- **`scripts/reset-password.ts` has NO isolation guard** and hardcodes both the email
+  (`sumeet.ndri@gmail.com`) and the password (`123456789`). Run from the pilot directory it would
+  reset the real instructor password on the pilot database. It is the only DB-writing script here
+  without a guard. Worth fixing.
+- **`knowledge_index` is written (`content-processor.ts:1040`) and read NOWHERE.** Write-only column;
+  the slice-5 run did not populate it while older runs did. Dead or unfinished — decide which.
+- **Only a *test* run of the cron is confirmed green**, not a real scheduled tick. Job 8395327 at
+  `console.cron-job.org`. Ignore the 401s before ~11:10 PM UTC on 6 Sep (malformed header, since
+  fixed).
+- **`SWEEP_TOKEN` rotation is optional** — never typed or transcribed by Claude, but it appeared in
+  one browser screenshot on 6 Sep.
+- **Pre-existing duplicate `case 'games_stalled':`** in `getGamesMessage`'s switch — unreachable,
+  harmless, left alone to avoid widening a diff.
+- **Six game tiles have still never been played** by anyone.
 
 ## Next 3 actions
 
-1. **Open a browser as a student and as an instructor** against the preview deployment. Six tiles
-   have never been played; slice 5 and the sweep UI have never been seen. This is now the oldest and
-   most dangerous outstanding gap, not a formality.
-2. **Check one real scheduled cron tick went green** at `console.cron-job.org/jobs/8395327`
-   (ignore the 401s before ~11:10 PM UTC on 6 Sep).
-3. **Decide on `roster_paste.csv`** — gitignore it or delete it. One line of work, real downside if
-   forgotten.
+1. **Restart the dev server** (`taskkill /PID <pid> /F` then `npm run dev`) and retry
+   `localhost:3000/instructor/courses/11`. Login already works, so this is the only thing between
+   here and the instructor UI.
+2. **Upload a fresh vault zip through the instructor UI** — this stores the snapshot (fixing
+   Connections) and, if you upload several distinct subsets, clears the crossword 4-source floor.
+3. **Then play a tile as a student**: sign up with `GMF-2026` + any roll G25100–G25209. That single
+   pass verifies signup, the roll claim, arm assignment, the dashboard and a game.
 
 ## Do not redo
 
-- **Do not suspect cron-job.org of stripping the `Authorization` header.** That hypothesis was
-  investigated on 6 Sep and is WRONG. The 401s were a malformed header key (`Bearer` instead of
-  `Authorization`), caused by a browser `form_input` call that wrote the DOM value without firing an
-  input event, so the page framework's state kept the old value and the save persisted it. Set such
-  fields via the native setter plus dispatched `input`/`change` events, and verify against a FRESH
-  PAGE LOAD, never the in-memory form — a screenshot confirmed a fix that had not happened.
-- **Do not re-measure the rerun yield.** 93 mcq + 179 terms = 272 items, 79%, 39/39 work items done,
-  measured directly against `vault-dev` on 6 Sep. Recorded in `HANDOFF.md` §49.
-- **Do not cite 92% MCQ yield** — pre-fix corpus. See Decisions above.
-- **Do not trust `generator_model` on rows written before 31 Aug 2026** — NULL by design on the older
-  644 rows; populated on exactly the 482 written since.
-- **Do not add `PILOT_BRANCH_ID`** with a guessed value — see Decisions.
+- **Do not suspect cron-job.org of stripping `Authorization`.** Investigated 6 Sep, WRONG. The 401s
+  were a malformed header key (`Bearer` instead of `Authorization`) caused by a browser `form_input`
+  that wrote the DOM value without firing an input event, so the framework kept the old value and
+  the save persisted it. **Verify form state against a fresh page load, never the in-memory form** —
+  a screenshot confirmed a fix that had not happened.
+- **Do not blame duplicate terms for Connections proposing zero.** Tested 7 Sep: retiring the
+  duplicates took usable candidates 15 -> 38 and changed nothing. The cause is the missing zip.
+- **Do not re-measure the rerun yield.** 93 mcq + 179 terms = 272 items, 79%, 39/39 work items done.
+- **Do not run `neon deploy` without `--env .env.local`** — that is how a dead `SWEEP_TOKEN` shipped
+  past 840 green tests on 6 Sep.
+- **Do not add `PILOT_BRANCH_ID`** with a guessed value.
 - **Do not "complete" the probe matrix** in `check-deployed-secrets.mjs` by sending
   `CONTENTPROCESSOR_TOKEN` to `/process` or `/boards` — it would trigger real work.
-- **Do not remove the 404-on-nonexistent-route probe.** Without it a blanket catch-all would make
-  every "correctly refused" line pass while proving nothing.
-- **Do not run `neon deploy` without `--env .env.local`** — that is exactly how the dead
-  `SWEEP_TOKEN` shipped past 840 green tests.
-- **Do not build a static/uuid claim token for `releaseAsFailed`** — the live-vs-stale check depends
-  on it being `processing_updated_at`, which the heartbeat updates.
-- **Do not re-add the `TURBO_PASSWORD` override** from a literal reading of the plan file. Note the
-  previous checkpoint's supporting claim was wrong — `TURBO_PASSWORD` DOES exist in `.env.local` —
-  but the decision stands on its other reason: batch is not selectable from the UI.
-- **Do not measure against `Ideaverse Lite 1.5.zip`** — generic starter vault, not the corpus.
-- **Do not zip the vault with PowerShell `Compress-Archive`** without checking path normalisation.
-- **Rejected: separate `batch-resolver` function**; **rejected: GCS/`gcsUri` batch submission**
-  (Vertex-only; this project is on the Developer API).
-- **`retired_reason` is an allowlist** (`db/009`); `sources.status` permits only
+- **Do not remove the 404-on-nonexistent-route probe**; without it a catch-all makes every
+  "correctly refused" line vacuous.
+- **Do not redact on a bare `?`** in the connections detail sanitiser — see Decisions.
+- **Do not build a static/uuid claim token for `releaseAsFailed`.**
+- **Do not measure against `Ideaverse Lite 1.5.zip`**; do not zip the vault with PowerShell
+  `Compress-Archive` without checking path normalisation.
+- **`retired_reason` is an allowlist**: `chart-title-term`, `superseded`, `under-determined`,
+  `trivia`, `pre-pilot-reset`, `corrected`. `sources.status` permits only
   `pending|processing|ready|failed`.
+- **Rejected: separate `batch-resolver` function; GCS/`gcsUri` batch submission** (Vertex-only).

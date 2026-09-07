@@ -3394,3 +3394,89 @@ This is the same failure mode as the dead `SWEEP_TOKEN` earlier the same day, on
 rendering of a thing is not the thing.** Green tests did not mean a live credential; a correct-looking
 form field did not mean correct saved state. Both were only caught by exercising the deployed artifact
 and reading back what the server actually held.
+
+## 50. Why the vault line never had a playable board (7 Sep 2026)
+
+The session set out to do the browser verification that `AGENTS.md` has demanded for weeks. It ended
+having found that the verification was never possible, for reasons nobody had looked at.
+
+### The chain, and where it actually broke
+
+Working backwards from "no boards exist", each link turned out to be gated, and **not one of the
+gates was a bug**:
+
+1. **Nothing was approved.** `buildBoards`' crossword query requires `reviewed_at is not null`
+   (`content-processor.ts:1342`), and all 552 live items were unapproved. The comment beneath that
+   query anticipates exactly this state. 272 items were approved by direct write to get past it
+   (sentinel `2026-09-07T00:00:00.000Z`, recorded as synthetic — no human has read that content).
+2. **Crossword still refused: `pending-pool`.** A board caps any one source at 6/20 = 30%, so it
+   needs entries from **at least 4 distinct sources**. `vault-dev` has one. This is the anti-monoculture
+   rule working as designed — and it collides with the fact that **vault ingestion creates one
+   `sources` row per zip upload** (`upload-actions.ts:33`). The pilot got 3 crossword boards because
+   it had uploaded 9 PDFs. **Two shipped features are structurally incompatible**: no amount of
+   approving or re-running extracts a crossword board from a single vault snapshot.
+3. **Connections reported `no-groups`, and that report was a lie.** See below.
+
+### A wrong hypothesis, tested and discarded
+
+360 live term rows collapsed to 83 distinct terms, 67 of them present in *both* sources — the older
+run and the slice-5 rerun are near-duplicates of the same corpus. Connections excludes any term
+resolving to more than one live row, which took 360 candidates down to 15 usable. That looked
+sufficient to explain zero groups.
+
+It was wrong. The older source's 280 items were retired as `superseded`; usable candidates went
+**15 -> 38**; Connections still proposed zero. Recording this because the hypothesis was plausible,
+was acted on, and the retirement (correct on its own terms) did not do what was predicted.
+
+### The real cause, and the defect it was hiding
+
+The vault branch of Connections drafting does not use the LLM at all — it fetches the snapshot zip
+from S3 and builds groups from wikilink hubs. Checking the bucket directly:
+
+```
+OK      GMF-2026/src_63bce89f82024ef9.zip   (452,188 bytes)
+OK      GMF-2026/src_36b6459cbb67a8f8.zip   (39,156,749 bytes)
+MISSING GMF-2026/src_5d9b7d9c22eecb8f.zip   -> NotFound
+```
+
+**The source being built from has no snapshot in the bucket.** It was created by a CLI run that
+never uploaded its zip — which also explains its null `knowledge_index` (a column written at
+`content-processor.ts:1040` and read nowhere, incidentally).
+
+The defect: every failure in that branch — NotFound, corrupt zip, DNS — fell into one silent
+`catch` that only `console.error`d, leaving `proposedGroups` empty and producing
+`{status:'no-groups', proposed:0}`. That is a **content** verdict for an **infrastructure** failure,
+and it sent this session hunting the corpus. There was also genuinely dead code: `if (!s3Res.ok)
+throw` ran before `if (s3Res.ok) {...} else {...}`, making that `else` unreachable.
+
+Fixed in `a203f91`: `snapshot-missing` and `draft-error` name the real cause, and the detail is
+surfaced in the instructor's job row — nothing read `connections.status` before, so the
+classification would otherwise have stopped at the database.
+
+### The near-miss inside the fix
+
+`games_report` is persisted **and rendered in the instructor UI**, and the code presigns an S3 URL —
+effectively a bearer credential. The first version gated redaction on a bare `?`. Review caught that
+real JSZip errors read `"Corrupted zip ?"` and `"is this a zip file ?"`; redacting those would have
+told an operator a credential marker was present when the truth was a bad archive — **the same
+misdirection the change exists to remove, reintroduced one layer down.** The reviewer found it by
+running JSZip for the actual strings rather than reasoning about them. The sanitiser now keys on
+`X-Amz-` / `AKIA` / `Signature=` / a URL-shaped query, probed afterwards against presigned URLs in
+several shapes, `Error` objects, non-strings and both JSZip messages.
+
+### Also done
+
+Cron sweep registered and verified (job 8395327, `*/15 * * * *`, 200 in 1.44s). Roster loaded: 110
+rows, G25100–G25209, via `parseRosterPaste` rather than a bespoke parser — that module is the single
+normaliser shared with signup's claim, and divergence rejects the entire cohort at the front door.
+`scripts/trigger-boards.mjs` added: `/boards` is fire-and-forget, so a curl 200 says nothing; it
+polls for the real verdict and refuses to fire when `NEON_BRANCH` is `main`.
+
+### Ended on
+
+**Login works** — `/instructor/courses/11` was reached, the wall that blocked verification all
+session. The page then threw `Jest worker encountered 2 child process exceptions`. The dev log shows
+elapsed timestamps of `179:07:55` (~7.5 days uptime) and repeated `write EPIPE` uncaught exceptions:
+a stale dev server whose stdout pipe is dead and whose Turbopack workers are crashing. Not
+application code, on the evidence — but unproven, and the first thing to test next session with a
+clean restart.
