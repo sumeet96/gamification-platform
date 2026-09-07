@@ -3552,3 +3552,94 @@ it does not close every mobile case.
 **Still listed, still not fixed** (unchanged from §52): connections' own milder quit-to-dodge
 incentive, and the fact that connections and crossword abandoned boards are still counted in the
 student-facing statistics match now excludes.
+
+## 54. Three carried-over items settled: one fixed, two deliberately not (7 Sep 2026)
+
+Three items had been carried as "listed, not fixed" since §52. All three are now settled. Only one
+needed code. **The other two are recorded as DECISIONS, not as outstanding work — do not reopen them
+without reading the arithmetic below.**
+
+### 1. The quiz advertised more questions than it served — FIXED (`3fc3377`)
+
+`app/game-setup/page.tsx` showed `roundLength(mode)` (20 normal / 10 rapid) while the round runs
+`Math.min(roundLength(mode), pool.length)`. With 14 approved MCQs it promised 20 and delivered 14.
+
+**The round length was never broken.** `app/quiz/page.tsx:99` already enforces the min and its own
+comment already documents it. Only the PROMISE was wrong. New `GET /api/questions/count` reports what
+the student's course can actually serve, under exactly the serving route's filters (same server-side
+course scoping, same `retired_at is null`, same `reviewed_at is not null`), returning a number and
+nothing else — no stems, options, ids, and above all no `answer`. Both routes carry a comment saying
+the filters must not drift, because a drift restores the wrong promise. Fails closed like the serving
+route; Start is never gated on the count. Verified live: count 14, served 14, no answer field, screen
+reads "14 questions" / "10 questions".
+
+**Recorded because it was asserted wrongly first:** the orchestrator claimed this was a latent
+pilot-breaking bug that would serve a 200-question round once the real decks landed. That was FALSE
+and was contradicted by a comment in the very file being discussed. Read the enforcement site before
+escalating a display bug into a data bug.
+
+### 2. Connections' quit-to-dodge incentive — DELIBERATELY NOT FIXED
+
+Live values (`lib/games/registry.ts`): `perGroup 20`, `mistakePenalty -10`, `maxMistakes 4`,
+`floorAtOrBelow 1`, `floorPenalty -30`. `lib/games/connections.ts`'s `scoreBoard` gates ONLY `floor`
+on `terminalReason`; `accrual` and `mistakeCost` always apply.
+
+At 0 groups solved and 3 mistakes: quitting costs **-30**, playing on and busting the budget costs
+**-70**. Leaving is rewarded by 40.
+
+**The obvious fix makes it worse.** Copying match's net-zero-on-abandon would make quitting cost
+**0** against the same -70, taking the advantage from 40 to 70. The asymmetry with match is real and
+not an oversight: in match the alternative to abandoning is SUBMITTING, which can be positive, so
+net-zero makes submitting dominant and kills the dodge; in connections the alternative is CONTINUING
+TO PLAY, which can go to -70, so net-zero enlarges the dodge. **Do not "make connections consistent
+with match."**
+
+The only change that genuinely shrinks it is flooring abandoned boards — which recreates exactly the
+invisible-charge bug connections' own FIX 4 was written to remove (the client navigates away without
+ever reading the response, so the student is charged without seeing it).
+
+Left as-is, and it is not currently exploitable in practice: gaming a point total requires seeing
+points compared, and the leaderboard is unbuilt and unapproved by Prof. Singh. **Revisit this if and
+only if the exposure ships** — it belongs with that decision, not before it.
+
+### 3. Connections/crossword abandoned boards counted in stats where match's are not — NOT A BUG
+
+An abandoned connections board PAYS REAL POINTS: `group_solved` rows carry `+20` each, are already
+persisted by the time the board is abandoned, and are never retracted. Match excludes abandoned
+boards from student-facing statistics because they score exactly zero; connections includes them
+because they score real points. Excluding them would HIDE POINTS THE STUDENT EARNED.
+
+The two tiles differ because their scoring decisions differ. That is correct by construction, not an
+inconsistency to be tidied away.
+
+### 4. Crossword has no terminal-reason gating at all — SETTLED, NO CHANGE NEEDED
+
+`lib/games/crossword.ts`'s `scoreBoard` gates nothing on how the board ended, so an abandoned board
+still computes `accrual`, `bonus`, `checkBonus` and `timeBonus`. This was raised as a suspected
+"abandon quickly for a better time bonus" incentive. **That suspicion was wrong on both counts.**
+
+- The farm-by-quitting attack was ALREADY FOUND AND CLOSED on 8 Aug 2026 (HIGH 1, adversarial
+  review): `checkBonus` and `timeBonus` are both scaled by `fractionCorrect` (`correct / entryCount`).
+  That fix's own comment describes the exact attack — "click Solve immediately, submit nothing, and
+  farm `floor(entryCount/3) x perUnusedCheck + maxTimeBonus` every few seconds". An empty abandoned
+  board now scores **0** on every component.
+- "Quitting fast pays better than quitting slow" is false inside the scoring window. `timeBonusFor`
+  (`lib/games/crossword.ts:360`) returns the FULL bonus while `elapsedMs <= windowMs` and only then
+  decays linearly to zero at `2 x windowMs`. Inside the window the bonus is flat, so quitting early
+  buys nothing.
+
+Marginal analysis, which is the part that actually settles it: solving one more entry adds
+`perEntry` (+10) AND raises `fractionCorrect`, which scales up BOTH `checkBonus` (max 15) and
+`timeBonus` (max 20). Inside the window that costs nothing at all; outside it, a few seconds of decay
+on a 20-point maximum is far smaller than the gain. **Continuing strictly dominates quitting at every
+point on the board.** There is no dodge to close.
+
+Nor is there a penalty to dodge: `perWrong` applies only to a FULLY FILLED incorrect entry and is
+graded identically on an abandoned board, and `perfectBonus` requires zero not-attempted so a partial
+board cannot reach it. Crossword has no floor.
+
+**Conclusion: crossword needs no terminal-reason gating, and adding net-zero-on-abandon would be
+actively harmful** — it would discard entries the student genuinely solved and, exactly as in
+connections, manufacture a quit-to-dodge incentive where none exists today. Paying for correct
+entries on an abandoned board is the same "keep what you earned" treatment connections gives solved
+groups, and it is right.
