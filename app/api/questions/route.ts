@@ -1,5 +1,5 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, getCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { QUESTIONS, type Question } from '@/lib/game/questions'
 import { selectItems } from '@/lib/games/item-select'
 import { quizGameId } from '@/lib/game/engine'
@@ -10,6 +10,17 @@ import {
   computeServeBucket,
   ITEM_TOKEN_TTL_SECONDS,
 } from '@/lib/games/quiz-token-anchor'
+import { withConnectionRetry } from '@/lib/games/db-error-classification'
+import { classifyCourseResolution } from '@/lib/games/course-resolution-response'
+
+// Infrastructure failure (DB unreachable, a required index not live yet) is not a content
+// outcome and must never be reported with the 409 "not enough mcq items" / "round exhausted"
+// wording those are reserved for -- see lib/games/db-error-classification.ts's header for the
+// live incident (7 Sep 2026) this fixes. `retryable: true` tells the client this is worth a
+// retry affordance rather than the end-of-pool message.
+function serviceUnavailable() {
+  return Response.json({ ok: false, error: 'service unavailable', retryable: true }, { status: 503 })
+}
 
 const MIN_CALIBRATED_FOR_DIFFICULTY = 20
 const NEAR_DEAD_THRESHOLD_SECONDS = 60
@@ -67,21 +78,33 @@ export async function GET(req: Request) {
   // ---- Bulk Pool Serving (Fallback / Legacy) --------------------------------
   if (!sessionId || roundParam === null) {
     if (sql) {
-      const courseId = await getCurrentStudentCourseId()
-      if (!courseId) {
-        console.warn('questions: could not resolve a course for this student, refusing to serve any items')
+      // resolveCurrentStudentCourseId (not the collapsed getCurrentStudentCourseId) so a
+      // resolution failure -- e.g. this same Neon connection blip landing on the FIRST DB call
+      // of the request, on a warm instance where the index preflights below short-circuit
+      // without a round-trip -- reports infrastructure, not "not enough mcq items". Confirmed
+      // live 7 Sep 2026 on the per-question path below; same shape here.
+      const courseResult = await resolveCurrentStudentCourseId()
+      if (!courseResult.ok) {
+        if (classifyCourseResolution(courseResult).status === 'infra') {
+          console.error('questions: course resolution failed, refusing to serve any items')
+          return serviceUnavailable()
+        }
+        console.warn('questions: could not resolve a course for this student, refusing to serve any items', {
+          reason: courseResult.reason,
+        })
         return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
       }
+      const courseId = courseResult.courseId
 
       try {
-        const rows = (await sql`
+        const rows = (await withConnectionRetry(() => sql`
           select ci.id, ci.stem, ci.options, ci.difficulty, ci.topic
           from content_items ci
           join sources s on s.id = ci.source_id
           where ci.kind = 'mcq' and s.course_id = ${courseId} and ci.retired_at is null and ci.reviewed_at is not null
           order by random()
           limit 200
-        `) as Array<{
+        `)) as Array<{
           id: string
           stem: string
           options: string[]
@@ -98,11 +121,14 @@ export async function GET(req: Request) {
           }))
           return Response.json({ source: 'db', questions })
         }
+        // Genuine content outcome: the query ran fine and found nothing approved for this course.
         console.warn('questions: no approved mcq items for course, refusing to serve the seed bank', { courseId })
         return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
       } catch (err) {
+        // The query itself threw -- infrastructure (connection failure, after retry, or a
+        // genuine DB/SQL error), never a content outcome. See serviceUnavailable() above.
         console.error('questions: content_items query failed', err)
-        return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
+        return serviceUnavailable()
       }
     }
     return Response.json({ source: 'seed', questions: QUESTIONS })
@@ -141,26 +167,40 @@ export async function GET(req: Request) {
     })
   }
 
+  // A missing/not-yet-ready index is a deployment/migration state, not a content shortage --
+  // and nonceIndexExists/serveBucketIndexExists already fold "the preflight query threw" into
+  // the same `false` (fail-closed). Either way this is infrastructure, so it gets 503.
   if (!(await nonceIndexExists(sql))) {
     console.error('questions: events_answer_nonce_uidx is not live yet, refusing to issue a token')
-    return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
+    return serviceUnavailable()
   }
   if (!(await serveBucketIndexExists(sql))) {
     console.error('questions: events_serve_bucket_uidx is not live yet, refusing to issue a token')
-    return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
+    return serviceUnavailable()
   }
 
-  const courseId = await getCurrentStudentCourseId()
-  if (!courseId) {
+  // resolveCurrentStudentCourseId (not the collapsed getCurrentStudentCourseId), because on a
+  // warm instance nonceIndexConfirmed/serveBucketIndexConfirmed are already true and this is
+  // the FIRST Neon call on the request -- collapsing its error case into the same null the
+  // "genuinely unenrolled" case produces was the same defect this whole change exists to
+  // remove, still reachable through this call. Confirmed live 7 Sep 2026.
+  const courseResult = await resolveCurrentStudentCourseId()
+  if (!courseResult.ok) {
+    if (classifyCourseResolution(courseResult).status === 'infra') {
+      console.error('questions: course resolution failed, refusing to serve any item', { student_id: student.id })
+      return serviceUnavailable()
+    }
     console.warn('questions: could not resolve a course for this student, refusing to serve any item', {
       student_id: student.id,
+      reason: courseResult.reason,
     })
     return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
   }
+  const courseId = courseResult.courseId
 
   let allRows: Array<{ id: string; stem: string; options: string[]; difficulty: number | null; topic: string | null }>
   try {
-    const rows = (await sql`
+    const rows = (await withConnectionRetry(() => sql`
       select ci.id, ci.stem, ci.options, ci.difficulty, ci.topic
       from content_items ci
       join sources s on s.id = ci.source_id
@@ -170,7 +210,7 @@ export async function GET(req: Request) {
         and jsonb_array_length(ci.options) >= 2
         and ci.retired_at is null
         and ci.reviewed_at is not null
-    `) as Array<{ id: string; stem: string; options: unknown; difficulty: number | null; topic: string | null }>
+    `)) as Array<{ id: string; stem: string; options: unknown; difficulty: number | null; topic: string | null }>
     allRows = rows.map((r) => ({
       id: r.id,
       stem: r.stem,
@@ -179,17 +219,22 @@ export async function GET(req: Request) {
       topic: r.topic,
     }))
   } catch (err) {
+    // The query threw -- infrastructure (a connection failure that survived retry, or a genuine
+    // DB/SQL error), never a content outcome. Confirmed live 7 Sep 2026: this exact catch turned
+    // a transient Neon DNS failure into a false "no more questions" while 52 approved items sat
+    // in the pool. See lib/games/db-error-classification.ts.
     console.error('questions: content_items query failed', err)
-    return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
+    return serviceUnavailable()
   }
   if (allRows.length === 0) {
+    // Genuine content outcome: the query ran fine, nothing eligible exists for this course.
     console.warn('questions: no eligible mcq items exist')
     return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
   }
 
   let lastSeen: Map<string, number>
   try {
-    const served = (await sql`
+    const served = (await withConnectionRetry(() => sql`
       select content_item_id, max(created_at) as last_seen
       from events
       where event_type = 'question_answered'
@@ -197,16 +242,24 @@ export async function GET(req: Request) {
         and student_id = ${student.id}
         and content_item_id is not null
       group by content_item_id
-    `) as Array<{ content_item_id: string; last_seen: string | Date }>
+    `)) as Array<{ content_item_id: string; last_seen: string | Date }>
     lastSeen = new Map(served.map((r) => [r.content_item_id, new Date(r.last_seen).getTime()]))
   } catch (err) {
+    // Deliberately fail-closed (Rule 2) -- but fail-closed on an infrastructure failure still
+    // means infrastructure, not "not enough mcq items". The retry above already covers the
+    // transient case; this is what's left after it's exhausted, or a non-connection error.
     console.error('questions: last-served lookup failed, refusing to serve (Rule 2 is fail-closed)', err)
-    return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
+    return serviceUnavailable()
   }
 
   let answeredThisRound = new Set<string>()
   try {
-    const answered = (await sql`
+    // Retried like the reads above: a connection blip landing only here (everything before it
+    // already succeeded) would otherwise fail OPEN with an empty set, letting an
+    // already-answered item be re-served inside the same round -- a duplicate in the event log.
+    // The retry narrows that window; the existing fail-open behaviour is unchanged once it's
+    // exhausted (this lookup was never fail-closed, and that isn't being changed here).
+    const answered = (await withConnectionRetry(() => sql`
       select distinct content_item_id
       from events
       where event_type = 'question_answered'
@@ -214,7 +267,7 @@ export async function GET(req: Request) {
         and session_id = ${sessionId}
         and round = ${round}
         and content_item_id is not null
-    `) as Array<{ content_item_id: string }>
+    `)) as Array<{ content_item_id: string }>
     answeredThisRound = new Set(answered.map((r) => r.content_item_id))
   } catch (err) {
     console.error('questions: this-round answered lookup failed', err)
@@ -235,7 +288,10 @@ export async function GET(req: Request) {
 
   let markerState = new Map<string, { nonce: string; createdAtIat: number; redeemed: boolean }>()
   try {
-    const markerRows = (await sql`
+    // Retried for the same reason as the this-round lookup above: this one fails open too (the
+    // per-candidate resolution fallback below covers a miss), and narrowing the blip window
+    // here means fewer requests fall through to that slower per-candidate path.
+    const markerRows = (await withConnectionRetry(() => sql`
       select s.content_item_id as content_item_id, s.question_id as nonce,
         extract(epoch from s.created_at) as created_at_iat,
         exists (
@@ -246,7 +302,7 @@ export async function GET(req: Request) {
       where s.event_type = 'board_token_issued' and s.game_type = ${gameType}
         and s.student_id = ${student.id} and s.serve_bucket = ${serveBucket}
         and s.content_item_id = any(${poolForRound.map((r) => r.id)})
-    `) as Array<{
+    `)) as Array<{
       content_item_id: string
       nonce: string | null
       created_at_iat: string | number

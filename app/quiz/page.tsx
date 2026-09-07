@@ -42,6 +42,7 @@ export default function Quiz() {
 
   const [phase, setPhase] = useState<Phase>('loading')
   const [shortage, setShortage] = useState(false)
+  const [unavailable, setUnavailable] = useState(false)
   const [q, setQ] = useState<QuizQuestion | null>(null)
   const [leverState, setLeverState] = useState<LeverState>({ difficulty: START_DIFFICULTY, streak: 0 })
   const [picked, setPicked] = useState<number | null>(null)
@@ -65,12 +66,14 @@ export default function Quiz() {
   const roundNetRef = useRef(0)
   const appliedItemIdsRef = useRef<Set<string>>(new Set())
   const serveSeqRef = useRef(0)
+  const lastFetchArgsRef = useRef<{ cfg: GameConfig; state: LeverState; round: number; answeredThisRound: number } | null>(null)
 
   const total = config ? roundLength(config.mode) : 0
   const isTime = config?.lever === 'time'
   const roundNo = session.roundsPlayed + 1
 
   async function fetchQuestion(cfg: GameConfig, state: LeverState, currentRoundNo: number, answeredThisRound: number) {
+    lastFetchArgsRef.current = { cfg, state, round: currentRoundNo, answeredThisRound }
     const seq = ++serveSeqRef.current
     setPhase('loading')
     const { difficulty, timeLimit } = resolveLever(cfg, state, 'item')
@@ -82,6 +85,17 @@ export default function Quiz() {
         mode: cfg.mode,
       })
       const res = await fetch(`/api/questions?${params.toString()}`)
+      if (seq !== serveSeqRef.current) return
+      if (res.status >= 500) {
+        // Infrastructure hiccup (our 503, or a platform-level 502/504 gateway failure whose
+        // body isn't even JSON) -- checked BEFORE res.json() so a non-JSON gateway error body
+        // can't throw its way into the generic catch below and get mislabelled as a content
+        // shortage. Not the end of the pool: the round stays live so retrying can pick up right
+        // where it left off, unlike the genuine-exhaustion and unexpected-error arms below,
+        // which end the round.
+        setUnavailable(true)
+        return
+      }
       const data = await res.json()
       if (seq !== serveSeqRef.current) return
       if (!res.ok || !data?.ok) {
@@ -118,8 +132,10 @@ export default function Quiz() {
     } catch (err) {
       if (seq !== serveSeqRef.current) return
       console.error('quiz: question fetch failed', err)
-      setShortage(true)
-      abandonRound(currentRoundNo, { game_type: quizGameId(cfg.mode), mode: cfg.mode, lever: cfg.lever })
+      // A network-level throw (offline, DNS, a non-JSON gateway body that made res.json()
+      // itself throw) is the same infrastructure class as a 503, not a content shortage --
+      // retryable, so the round stays live rather than being abandoned.
+      setUnavailable(true)
     }
   }
 
@@ -271,6 +287,13 @@ export default function Quiz() {
     void commit(picked, 'manual')
   }
 
+  function retryFetchQuestion() {
+    const last = lastFetchArgsRef.current
+    if (!last) return
+    setUnavailable(false)
+    void fetchQuestion(last.cfg, last.state, last.round, last.answeredThisRound)
+  }
+
   function continueAfterDuplicate() {
     setFeedback('none')
     next()
@@ -311,6 +334,34 @@ export default function Quiz() {
           <div className="rounded-xl bg-red-600/20 border border-red-500/40 p-4 text-center text-red-200 text-sm font-semibold">
             Not enough questions are ready for this course yet -- try again soon.
           </div>
+        </div>
+      </main>
+    )
+  }
+
+  if (unavailable) {
+    return (
+      <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
+        <div className="mx-auto max-w-2xl">
+          {/* Unlike the shortage screen's Back button, this one must abandon the round first --
+              the round is still live here (no abandonRound has run yet), so a bare push('/')
+              would leave a round_start with no round_stop and corrupt the next round's numbering
+              (see game-context.tsx's roundsPlayed/round-reuse comments). */}
+          <button onClick={exit} className="flex items-center gap-2 text-slate-400 hover:text-slate-200 transition-colors mb-8">
+            <ChevronLeft className="w-5 h-5" />
+            <span className="text-sm font-semibold">Back</span>
+          </button>
+          <div className="rounded-xl bg-amber-600/20 border border-amber-500/40 p-4 text-center text-amber-200 text-sm font-semibold mb-4">
+            Couldn&apos;t reach the question service -- this is temporary, not the end of your round.
+          </div>
+          <button
+            onClick={retryFetchQuestion}
+            className="w-full group relative overflow-hidden rounded-2xl bg-gradient-to-r from-blue-600 to-cyan-600 p-1 shadow-xl hover:shadow-2xl transition-all duration-300"
+          >
+            <div className="relative bg-gradient-to-r from-blue-600 to-cyan-600 rounded-xl px-6 py-4">
+              <p className="font-black text-white text-center text-lg">Retry</p>
+            </div>
+          </button>
         </div>
       </main>
     )
