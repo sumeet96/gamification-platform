@@ -9,7 +9,7 @@ import PdfUploader from './pdf-uploader'
 import type { TrackedJob } from './pdf-uploader'
 import RebuildGamesButton from './rebuild-games-button'
 import RecomposeBoardsButton from './recompose-boards-button'
-import { deriveGamesState, getGamesMessage, deriveJobState } from '@/lib/instructor/upload-status'
+import { deriveGamesState, getGamesMessage, getConnectionsIssueDetail, deriveJobState } from '@/lib/instructor/upload-status'
 
 export const dynamic = 'force-dynamic'
 
@@ -223,6 +223,7 @@ export default async function CourseManagementPage({
       hasSubmittedBatchWork: s.hasSubmittedBatchWork,
       gamesState: deriveGamesState(s.gamesStatus, s.gamesBuiltAt ? s.gamesBuiltAt.toISOString() : null, Date.now()),
       connectionsDrafted: s.gamesReport?.connections?.drafted ?? 0,
+      connectionsIssueDetail: getConnectionsIssueDetail(s.gamesReport),
     }))
 
   const gamesRows = sourceRows.map(s => {
@@ -233,7 +234,7 @@ export default async function CourseManagementPage({
       title: s.title as string,
       lintWarnings: (s.lintWarnings || []) as string[],
       gamesState,
-      message: getGamesMessage(gamesState, connectionsDrafted),
+      message: getGamesMessage(gamesState, connectionsDrafted, getConnectionsIssueDetail(s.gamesReport)),
       // "Rebuild games" only where a retry is meaningful: never while a build
       // is actually in flight (that just races the worker's own claim), and
       // never on 'games_ready' (nothing to fix).

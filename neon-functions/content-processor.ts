@@ -27,6 +27,12 @@ import { partitionIntoBoards, shouldRetainLiveBoards, RETENTION_FLOOR, classifyL
 import {
   buildProposalPrompt, PROPOSAL_SCHEMA, validateProposedGroup, computeDraftGroupId,
 } from '../scripts/lib/connections-propose.mjs'
+// Classifies why the vault-snapshot branch below produced zero groups (infra failure vs. genuine
+// no-groups) and sanitises any error text before it can reach the instructor-facing games_report --
+// see the module's header comment for why that sanitisation exists.
+import {
+  snapshotMissingFailure, draftErrorFailure, noGroupsReport,
+} from '../scripts/lib/connections-draft-failure.mjs'
 // createClient only -- NOT loadEnv. loadEnv() reads .env.local off disk via a CLI-relative path;
 // this function's environment comes entirely from neon.ts's declared env block (GEMINI_API_KEY,
 // GEMINI_MODEL, CONTENTPROCESSOR_TOKEN) plus the platform-injected DATABASE_URL/AWS_* vars. No
@@ -1884,59 +1890,78 @@ async function buildConnectionsStage(sourceId: string, leaseId: string | null, o
   }
 
   let proposedGroups: any[] = []
+  // Set only in the vault branch below, when graph-based drafting never got to run (or blew up)
+  // rather than genuinely producing zero groups. Read at the surviving.length === 0 return further
+  // down -- see connections-draft-failure.mjs's header comment for why this distinction matters.
+  let draftFailure: { status: string; detail: string } | null = null
 
   if (kind === 'vault_snapshot') {
     // Graph-Based Deterministic Connections
     console.log('Using graph-based deterministic connections generation...')
+    const bucketKey = `${subject}/${sourceId}.zip`
+    // Set right when a non-OK fetch is detected, so the catch block below can classify off the
+    // response status (what actually happened) instead of string-matching the thrown error's
+    // message -- the S3 fetch uses a presigned URL, and that message must never be trusted into
+    // the report anyway (see connections-draft-failure.mjs).
+    let s3FetchFailedStatus: number | null = null
     try {
       const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner');
       const { GetObjectCommand } = await import('@aws-sdk/client-s3');
-      const getUrl = await getSignedUrl(s3Client, new GetObjectCommand({ Bucket: 'lectures', Key: `${subject}/${sourceId}.zip` }), { expiresIn: 300 });
+      const getUrl = await getSignedUrl(s3Client, new GetObjectCommand({ Bucket: 'lectures', Key: bucketKey }), { expiresIn: 300 });
       const s3Res = await fetch(getUrl);
-      if (!s3Res.ok) throw new Error(`Failed to fetch from S3 for Connections board: ${s3Res.status} ${s3Res.statusText}`);
-      if (s3Res.ok) {
-        const arrBuffer = await s3Res.arrayBuffer();
-        const vaultGraph = await loadVaultSnapshot(arrBuffer, sourceId, {
-          frontmatter: { field: 'corpus', allow: ['book'], missingPolicy: 'exclude' },
-          excludeFolders: EXCLUDE_FOLDERS
-        });
-        // Find hubs with inDegree >= 4
-        for (const [hubLocator, inDegree] of vaultGraph.inDegrees.entries()) {
-          if (inDegree < 4) continue
-          
-          // Find all locators that link to this hub
-          const linkedLocators = new Set<string>()
-          for (const [loc, edges] of vaultGraph.adjacency.entries()) {
-            if (edges.includes(hubLocator)) linkedLocators.add(loc)
-          }
+      if (!s3Res.ok) {
+        s3FetchFailedStatus = s3Res.status
+        throw new Error(`Failed to fetch from S3 for Connections board: ${s3Res.status} ${s3Res.statusText}`);
+      }
+      const arrBuffer = await s3Res.arrayBuffer();
+      const vaultGraph = await loadVaultSnapshot(arrBuffer, sourceId, {
+        frontmatter: { field: 'corpus', allow: ['book'], missingPolicy: 'exclude' },
+        excludeFolders: EXCLUDE_FOLDERS
+      });
+      // Find hubs with inDegree >= 4
+      for (const [hubLocator, inDegree] of vaultGraph.inDegrees.entries()) {
+        if (inDegree < 4) continue
 
-          // Find candidate terms matching these locators
-          const memberIndices = []
-          for (const [index, r] of usableRows.entries()) {
-            if (r.locator && linkedLocators.has(r.locator)) {
-              memberIndices.push(index)
-            }
-          }
+        // Find all locators that link to this hub
+        const linkedLocators = new Set<string>()
+        for (const [loc, edges] of vaultGraph.adjacency.entries()) {
+          if (edges.includes(hubLocator)) linkedLocators.add(loc)
+        }
 
-          // If we found at least 4 valid items that link to this hub, we have a group!
-          if (memberIndices.length >= 4) {
-            // Trim to exactly 4 members
-            const groupMembers = memberIndices.slice(0, 4)
-            // The label is the hub's note title (extracted from the locator: e.g. "sourceId Note Title > Heading" -> "Note Title")
-            const hubChunk = vaultGraph.chunks.get(hubLocator)
-            const label = hubChunk ? hubChunk.title : hubLocator.split(' ').slice(1).join(' ').split('>')[0].trim()
-            
-            proposedGroups.push({
-              label,
-              member_indices: groupMembers
-            })
+        // Find candidate terms matching these locators
+        const memberIndices = []
+        for (const [index, r] of usableRows.entries()) {
+          if (r.locator && linkedLocators.has(r.locator)) {
+            memberIndices.push(index)
           }
         }
-      } else {
-        console.error('Failed to fetch vault snapshot from S3 for Connections drafting.')
+
+        // If we found at least 4 valid items that link to this hub, we have a group!
+        if (memberIndices.length >= 4) {
+          // Trim to exactly 4 members
+          const groupMembers = memberIndices.slice(0, 4)
+          // The label is the hub's note title (extracted from the locator: e.g. "sourceId Note Title > Heading" -> "Note Title")
+          const hubChunk = vaultGraph.chunks.get(hubLocator)
+          const label = hubChunk ? hubChunk.title : hubLocator.split(' ').slice(1).join(' ').split('>')[0].trim()
+
+          proposedGroups.push({
+            label,
+            member_indices: groupMembers
+          })
+        }
       }
     } catch (err) {
       console.error('Error during graph-based connections drafting:', err)
+      // undici's connect/DNS failures surface as a generic `TypeError: fetch failed` whose .message
+      // alone loses the actual cause -- the real code (ENOTFOUND, ECONNRESET, ...) lives on
+      // err.cause.code. Fold it in before sanitizing so draftErrorFailure's detail still names what
+      // happened instead of just "fetch failed". Never include err.stack here -- same report field
+      // this module's header comment already restricts to sanitized text only.
+      const causeCode = (err as { cause?: { code?: string } })?.cause?.code
+      const rawMessage = String((err as Error)?.message ?? err)
+      draftFailure = s3FetchFailedStatus !== null
+        ? snapshotMissingFailure(bucketKey, s3FetchFailedStatus)
+        : draftErrorFailure(bucketKey, causeCode ? `${rawMessage} (cause: ${causeCode})` : rawMessage)
     }
   } else {
     // Legacy LLM-Based Connections for PDF/Docx
@@ -1962,7 +1987,7 @@ async function buildConnectionsStage(sourceId: string, leaseId: string | null, o
   if (surviving.length === 0) {
     return {
       ok: false,
-      report: { status: 'no-groups', proposed: proposedGroups.length, passed: 0, rejectedByReason },
+      report: noGroupsReport(draftFailure, proposedGroups.length, rejectedByReason),
     }
   }
 

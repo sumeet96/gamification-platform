@@ -117,33 +117,60 @@ export function deriveGamesState(
   return 'building'
 }
 
+// games_report is jsonb written by a separate process (the Neon compute function's buildBoards) and
+// rendered here, so its shape is untrusted -- a missing report, a missing/unshaped `connections` key,
+// or a non-string `detail` must all resolve to null rather than crash the page or render "undefined".
+// Only 'snapshot-missing' and 'draft-error' (connections-draft-failure.mjs) mean drafting never got
+// to run and have a detail worth surfacing; 'no-groups' and 'committed' don't carry one.
+export function getConnectionsIssueDetail(gamesReport: unknown): string | null {
+  if (!gamesReport || typeof gamesReport !== 'object') return null
+  const connections = (gamesReport as Record<string, unknown>).connections
+  if (!connections || typeof connections !== 'object') return null
+  const status = (connections as Record<string, unknown>).status
+  const detail = (connections as Record<string, unknown>).detail
+  if ((status === 'snapshot-missing' || status === 'draft-error') && typeof detail === 'string') {
+    return detail
+  }
+  return null
+}
+
 // connectionsDrafted (review fix, MED :501-503): the crossword stage commits a playable board, but
 // the Connections stage only ever proposes DRAFT groups -- turning them into a playable board is a
 // separate instructor step (the review queue), so 'games_ready' must never read as "everything is
 // playable." Callers pass the drafted-group count straight from sources.games_report.connections's
 // `drafted` field (buildConnectionsStage in neon-functions/content-processor.ts); default 0 keeps
 // every other call site (and every other state) working unchanged.
-export function getGamesMessage(state: GamesState, connectionsDrafted: number = 0): string {
-  switch (state) {
-    case 'not_attempted':
-      return ''
-    case 'building':
-      return 'Building game boards…'
-    case 'games_ready':
-      return connectionsDrafted > 0
-        ? `Crossword ready. ${connectionsDrafted} Connections group${connectionsDrafted === 1 ? '' : 's'} drafted and awaiting selection -- not yet playable.`
-        : 'Crossword ready.'
-    case 'games_partial':
-      return 'Some game boards built; others could not be generated from this material.'
-    case 'games_failed':
-      return 'Building game boards failed. Content questions are unaffected.'
-    case 'games_stalled':
-      return 'Still building game boards after 10 minutes. Nothing is lost -- content questions are unaffected.'
-    case 'games_stalled':
-      return 'Still building game boards after 10 minutes. Nothing is lost -- content questions are unaffected.'
-    default:
-      return ''
-  }
+// connectionsIssueDetail: games_report.connections.detail, passed through ONLY when
+// games_report.connections.status is 'snapshot-missing' or 'draft-error' -- an infra failure that
+// stopped drafting from running at all, distinct from drafting running and genuinely finding
+// nothing ('no-groups', which has no detail to show). Without this, an instructor saw only the
+// generic message below and went hunting their own corpus for a problem that was actually a missing
+// S3 object (confirmed live 7 Sep 2026, HANDOFF.md -- connections-draft-failure.mjs). The caller is
+// responsible for the status check; this function just appends whatever detail it's handed.
+export function getGamesMessage(state: GamesState, connectionsDrafted: number = 0, connectionsIssueDetail?: string | null): string {
+  const base = (() => {
+    switch (state) {
+      case 'not_attempted':
+        return ''
+      case 'building':
+        return 'Building game boards…'
+      case 'games_ready':
+        return connectionsDrafted > 0
+          ? `Crossword ready. ${connectionsDrafted} Connections group${connectionsDrafted === 1 ? '' : 's'} drafted and awaiting selection -- not yet playable.`
+          : 'Crossword ready.'
+      case 'games_partial':
+        return 'Some game boards built; others could not be generated from this material.'
+      case 'games_failed':
+        return 'Building game boards failed. Content questions are unaffected.'
+      case 'games_stalled':
+        return 'Still building game boards after 10 minutes. Nothing is lost -- content questions are unaffected.'
+      case 'games_stalled':
+        return 'Still building game boards after 10 minutes. Nothing is lost -- content questions are unaffected.'
+      default:
+        return ''
+    }
+  })()
+  return base && connectionsIssueDetail ? `${base} Connections: ${connectionsIssueDetail}` : base
 }
 
 export function isPipelineTerminal(jobState: JobState, gamesState: GamesState): boolean {

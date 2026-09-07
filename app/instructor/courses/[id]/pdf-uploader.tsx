@@ -14,6 +14,7 @@ import {
   GamesState,
   deriveGamesState,
   getGamesMessage,
+  getConnectionsIssueDetail,
   isPipelineTerminal,
 } from '@/lib/instructor/upload-status'
 import Link from 'next/link'
@@ -35,6 +36,10 @@ export type TrackedJob = {
   // never a lie, just sometimes provisional.
   gamesState: GamesState
   connectionsDrafted: number
+  // games_report.connections.detail, only when its status is 'snapshot-missing' or 'draft-error' --
+  // see getConnectionsIssueDetail's doc comment. Optional/undefined is the same as null here (a job
+  // seeded before this field existed, or one with nothing to show).
+  connectionsIssueDetail?: string | null
 }
 
 export default function PdfUploader({ courseId, courseJoinCode, initialJobs }: { courseId: number, courseJoinCode: string, initialJobs?: TrackedJob[] }) {
@@ -119,7 +124,7 @@ export default function PdfUploader({ courseId, courseJoinCode, initialJobs }: {
           const newState = deriveJobState(updated.dbStatus as any, updated.createdAt, Date.now(), updated.processingUpdatedAt, updated.hasSubmittedBatchWork)
           const newGamesState = deriveGamesState(updated.gamesStatus as any, updated.gamesBuiltAt, Date.now())
           const drafted = updated.gamesReport?.connections?.drafted ?? 0
-          return { ...job, state: newState, itemCount: updated.itemCount || 0, gamesState: newGamesState, connectionsDrafted: drafted, processingMessage: updated.processingMessage, processingUpdatedAt: updated.processingUpdatedAt, hasSubmittedBatchWork: updated.hasSubmittedBatchWork }
+          return { ...job, state: newState, itemCount: updated.itemCount || 0, gamesState: newGamesState, connectionsDrafted: drafted, connectionsIssueDetail: getConnectionsIssueDetail(updated.gamesReport), processingMessage: updated.processingMessage, processingUpdatedAt: updated.processingUpdatedAt, hasSubmittedBatchWork: updated.hasSubmittedBatchWork }
         }))
       } else if (mounted) {
         // A failed request must reschedule explicitly. Rescheduling only
@@ -214,6 +219,7 @@ export default function PdfUploader({ courseId, courseJoinCode, initialJobs }: {
           itemCount: updated.itemCount || 0,
           gamesState: deriveGamesState(updated.gamesStatus as any, updated.gamesBuiltAt, Date.now()),
           connectionsDrafted: updated.gamesReport?.connections?.drafted ?? 0,
+          connectionsIssueDetail: getConnectionsIssueDetail(updated.gamesReport),
           hasSubmittedBatchWork: updated.hasSubmittedBatchWork
         }
       }))
@@ -557,13 +563,13 @@ export default function PdfUploader({ courseId, courseJoinCode, initialJobs }: {
                   games is still 'building', or games can be 'games_failed' while content questions
                   are fine. getGamesMessage returns '' for 'not_attempted', so this line simply
                   doesn't render until a build has actually been triggered. */}
-              {getGamesMessage(job.gamesState, job.connectionsDrafted) && (
+              {getGamesMessage(job.gamesState, job.connectionsDrafted, job.connectionsIssueDetail) && (
                 <div className="flex items-center gap-2.5 text-sm mt-1.5">
                   {job.gamesState === 'building' && <Loader2 className="w-4 h-4 animate-spin text-emerald-400 shrink-0" />}
                   {(job.gamesState === 'games_failed' || job.gamesState === 'games_stalled') && <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />}
                   {(job.gamesState === 'games_ready' || job.gamesState === 'games_partial') && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
                   <span className={job.gamesState === 'games_failed' || job.gamesState === 'games_stalled' ? 'text-red-400' : 'text-slate-400'}>
-                    {getGamesMessage(job.gamesState, job.connectionsDrafted)}
+                    {getGamesMessage(job.gamesState, job.connectionsDrafted, job.connectionsIssueDetail)}
                   </span>
                 </div>
               )}

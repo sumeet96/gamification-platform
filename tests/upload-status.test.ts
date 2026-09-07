@@ -6,6 +6,7 @@ import {
   isJobTerminal,
   deriveGamesState,
   getGamesMessage,
+  getConnectionsIssueDetail,
   isPipelineTerminal,
 } from '../lib/instructor/upload-status.ts'
 
@@ -152,6 +153,49 @@ test('getGamesMessage - games_ready singular group wording', () => {
   const msg = getGamesMessage('games_ready', 1)
   assert.match(msg, /1 Connections group /)
   assert.doesNotMatch(msg, /1 Connections groups/)
+})
+
+// Fix (7 Sep 2026 report follow-up): games_report.connections' snapshot-missing/draft-error detail
+// was reaching sources.games_report but nothing rendered it -- the instructor saw only the generic
+// message and went hunting their corpus for what was actually a missing S3 object.
+test('getGamesMessage - appends a Connections issue detail when given one', () => {
+  const msg = getGamesMessage('games_partial', 0, 'no vault snapshot found at DT-2026/src_x.zip (HTTP 404)')
+  assert.match(msg, /Some game boards built/)
+  assert.match(msg, /Connections: no vault snapshot found at DT-2026\/src_x\.zip \(HTTP 404\)/)
+})
+
+test('getGamesMessage - no detail appended when none is given, or state has no base message', () => {
+  assert.equal(getGamesMessage('games_partial', 0, null), 'Some game boards built; others could not be generated from this material.')
+  assert.equal(getGamesMessage('not_attempted', 0, 'should never show'), '')
+})
+
+// --- getConnectionsIssueDetail --------------------------------------------
+
+test('getConnectionsIssueDetail - surfaces detail for snapshot-missing', () => {
+  const report = { connections: { status: 'snapshot-missing', detail: 'no vault snapshot found at X (HTTP 404)' } }
+  assert.equal(getConnectionsIssueDetail(report), 'no vault snapshot found at X (HTTP 404)')
+})
+
+test('getConnectionsIssueDetail - surfaces detail for draft-error', () => {
+  const report = { connections: { status: 'draft-error', detail: 'graph-based drafting failed for X: zip central directory not found' } }
+  assert.equal(getConnectionsIssueDetail(report), 'graph-based drafting failed for X: zip central directory not found')
+})
+
+test('getConnectionsIssueDetail - null for no-groups and committed (no detail field to show)', () => {
+  assert.equal(getConnectionsIssueDetail({ connections: { status: 'no-groups' } }), null)
+  assert.equal(getConnectionsIssueDetail({ connections: { status: 'committed', drafted: 3 } }), null)
+})
+
+// games_report is jsonb written by a separate process -- a missing/malformed report must never
+// crash the page or render "undefined".
+test('getConnectionsIssueDetail - null for missing/malformed report without throwing', () => {
+  assert.equal(getConnectionsIssueDetail(null), null)
+  assert.equal(getConnectionsIssueDetail(undefined), null)
+  assert.equal(getConnectionsIssueDetail({}), null)
+  assert.equal(getConnectionsIssueDetail({ connections: null }), null)
+  assert.equal(getConnectionsIssueDetail({ connections: 'not an object' }), null)
+  assert.equal(getConnectionsIssueDetail({ connections: { status: 'draft-error', detail: 42 } }), null)
+  assert.equal(getConnectionsIssueDetail('not even an object'), null)
 })
 
 // --- isPipelineTerminal ---------------------------------------------------
