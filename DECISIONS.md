@@ -651,3 +651,14 @@ each of the four event-writing routes named at the top of this entry, and `event
 `text` with no CHECK constraint (`db/schema.sql:88`). Nothing stops a fifth write path, or a typo at
 one of the existing four, from landing a fourth, unrecognised string silently in the research
 dataset. No package proposed yet.
+
+## Astra-led agent orchestration replaces the legacy bridge policy (8 Sep 2026)
+
+**Supersedes the Claude-primary roster, Codex-diffs-only role, and API-billed bridge-model policy.**
+ChatGPT/Codex is now primary, with `gpt-6-astra` as the orchestrator at high, xhigh or max effort
+according to risk. Native Terra/Sol workers and Luna routing preserve the complete instruction set
+verbatim; an optional Gemini diff review is subscription-only and has no paid-API fallback. The full
+roster, authority boundary, escalation path and evidence requirements live in
+`docs/architecture/agent-orchestration.md`; the non-negotiable handoff rule lives in
+`docs/architecture/agent-handoff-contract.md`. This decision authorises neither a deployment nor a
+claim that the newly installed tooling has already loaded or run.

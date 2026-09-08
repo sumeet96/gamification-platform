@@ -17,7 +17,7 @@ deleted — everything moved, and this is where each block went.
 | File | Holds | Loads at launch? |
 |---|---|---|
 | `AGENTS.md` | The project-wide brief: what we're building, the rules that bind, the agent contract, pointers. Read by Codex and any other agent directly. | **Yes** |
-| `CLAUDE.md` | Claude-Code-only: subagent roster, session lifecycle. Imports `AGENTS.md`. | **Yes** |
+| `CLAUDE.md` | Claude-Code compatibility instructions. The active orchestration policy is not maintained here. | **Yes** |
 | `DECISIONS.md` | Settled rulings and *why*, append-only. Read before changing architecture. | No |
 | `HANDOFF.md` | Chronological history, §1–§20. | No |
 | this file | Decomposition, work packages, and status (§2 is the status ledger). | No |
@@ -25,6 +25,8 @@ deleted — everything moved, and this is where each block went.
 | `docs/architecture/games-and-content-findings.md` | Game-family analysis, the crossword/Connections decision, relation-harvest failure classes, per-package findings. | No |
 | `docs/architecture/local-models-and-ingestion.md` | Ollama local-only rule; PDF-in / LibreOffice-out ingestion. | No |
 | `docs/architecture/product-design-rules.md` | Lever detail, rapid-mode spec, persistence loop, runtime stack detail. | No |
+| `docs/architecture/agent-orchestration.md` | Approved Astra-led roster, model selection, authority, escalation and evidence policy (8 Sep). | No |
+| `docs/architecture/agent-handoff-contract.md` | Verbatim instruction-preservation, dispatch and checkpoint contract (8 Sep). | No |
 | `docs/experiments/2026-08-02_term-item-calibration.md` | How difficulty is established, and the standing calibration rules. | No |
 
 **The distinction between this file's §2 and `DECISIONS.md`:** §2 is *status* (built / specced /

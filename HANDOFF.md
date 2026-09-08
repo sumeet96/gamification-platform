@@ -3643,3 +3643,40 @@ actively harmful** — it would discard entries the student genuinely solved and
 connections, manufacture a quit-to-dodge incentive where none exists today. Paying for correct
 entries on an abandoned board is the same "keep what you earned" treatment connections gives solved
 groups, and it is right.
+
+## 55. Astra-led orchestration installed; Gemini CLI unavailable (8–9 Sep 2026)
+
+The user approved a project-scoped replacement for the legacy Claude-primary / Codex-diffs-only /
+API-billed bridge setup: ChatGPT/Codex is primary and `gpt-6-astra` orchestrates at high, xhigh or max
+effort by risk. Native Terra/Sol workers and Luna routing are the approved model family; instruction
+preservation is verbatim through routing and handoffs. An optional Gemini diff review is
+subscription-only, with no paid API fallback. The authoritative policy and roster are
+`docs/architecture/agent-orchestration.md`; the dispatch and checkpoint contract is
+`docs/architecture/agent-handoff-contract.md`.
+
+Persistent `.codex/` configuration and policy documents are installed: 20 native role files with
+explicit model/effort and project Astra-high defaults, three children plus the primary. TOML parsing
+passed; Codex 0.153.4 doctor reported config status ok, model gpt-6-astra and no malformed-role
+warning after the files were complete. The bundled model catalog supports the requested efforts.
+This proves configuration loading, not successful invocation of every role/model.
+
+Sol's independent review hit an account usage limit without findings. A disclosed Terra fallback
+checked the roster and found the release-verifier needed an explicit no-commit rule; that was added.
+Important instructions and review findings now have no lossy hard limits; the handoff contract
+requires verbatim delivery or full source-file reading.
+
+Gemini documentation suggested Google subscription login could work, but a synthetic live check on
+the installed CLI 0.58.0 returned IneligibleTierError / UNSUPPORTED_CLIENT for the individual tier.
+Per the user's conditional request, the attempted Gemini role and helper were removed. No paid API
+fallback or Antigravity migration was attempted. Full evidence: agent policy's gemini-diff-review.md
+and gitignored spike-data/gemini-review-smoke-* artifacts. No successful external review is claimed.
+
+No application code, database, Neon function, deployment, commit or push changed. Production remains
+at the recorded 6febc3a baseline. All pilot/research blockers remain. Start a fresh session if new
+custom-role names are not visible; an instruction file cannot switch the current model/effort.
+
+**Release requested 9 September.** The user subsequently said "commit and deploy". Preflight found
+local main matching freshly fetched origin/main at ec446d4 (the prior checkpoint), superseding the
+older baseline above. The release contains only agent configuration and documentation; no Neon
+function deployment is needed. This entry accompanies the release commit and does not pre-claim
+deployment success; resolve its actual status from Git and Vercel's status for that commit.

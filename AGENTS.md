@@ -178,6 +178,11 @@ Breaking one of these costs money, corrupts research data, or forces a rewrite.
 
 ## Agent contract
 
+- **ChatGPT/Codex is primary; Astra orchestrates at high/xhigh/max.** Standing approval
+  for scoped delegation: read `docs/architecture/agent-orchestration.md` and
+  `docs/architecture/agent-handoff-contract.md` fully. They define the approved models,
+  ownership, escalation and verbatim handoffs. Gemini reviews use subscription login
+  only, never paid API fallback. A rule cannot switch an already-running model.
 - **Read the referenced documentation before significant changes.** Do not re-derive facts the repo
   already records, and do not re-run analysis marked settled — `DECISIONS.md` exists to stop that.
 - **Preserve existing architecture** unless there is a compelling, stated reason to change it.

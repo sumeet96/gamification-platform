@@ -1,4 +1,4 @@
-# Current state — 7 September 2026
+# Current state — 9 September 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
 
@@ -23,23 +23,35 @@ up because there is nothing to sign up to.
 
 ## Working tree
 
-Branch `main`, **clean and in sync with `origin/main`** at `6febc3a`. Everything below is pushed, and
-since the Vercel project is git-connected, everything below is **deployed to production**.
+Release requested by the user on 9 September: commit this tooling and deploy via the git-connected
+Vercel project. Before this release, local `main` matched freshly fetched `origin/main` at `ec446d4`
+(the 7 September checkpoint). This checkpoint accompanies the orchestration release; use git status
+and Vercel's status for the commit to determine its completed release state. The tooling is
+deliberately persistent/versionable. TOML parsing passed and
+Codex 0.153.4 loaded the completed configuration with Astra and no malformed-role warning.
+This does not prove every role/model was invoked successfully.
 
 Session's commits, oldest first: `639b4c0` `ff4806e` `0381adf` `1ed29d9` `be057f7` `cb07f16`
 `ef909a9` `9d5cc11` `3fc3377` `6febc3a`.
 
-**One untracked directory: `.codex/`** (~40K, `agents/*.toml` mirroring `.claude/agents/`). Generated
-by the codex-review bridge. It is NOT in `.gitignore` and was left alone deliberately — decide whether
-to commit it as tooling config or ignore it as generated output.
+`.codex/` is now deliberate project tooling rather than generated bridge output. The active roster and
+its boundaries are in `docs/architecture/agent-orchestration.md`; the verbatim-handoff requirement is
+in `docs/architecture/agent-handoff-contract.md`. Commit and production push are now explicitly
+authorized. No Neon function changed, so this release needs no preceding function deployment.
+There are 20 native roles. The attempted Gemini bridge/helper were removed after Google's live
+subscription response rejected this client; no API-billed fallback was used.
 
 No change this session touched `neon-functions/`, so the deploy-ordering rule never bound. **It binds
 again the moment one does:** run `npx neonctl deploy` BEFORE `git push`.
 
 ## In progress right now
 
-**Nothing is interrupted.** Both abandonment packages went build → review → fix → live-verify →
-commit → push, and the three carried items are settled.
+**Application work is not interrupted.** Both abandonment packages went build → review → fix →
+live-verify → commit → push, and the three carried items are settled. The only active administrative
+work has completed: the approved orchestration policy and 20 native role definitions are installed.
+Sol's independent review hit an account usage limit and returned no findings; a disclosed Terra
+fallback audited the role configuration. It has made no application, database, Neon-function, or
+deployment change. A fresh session may be needed to expose the new custom-role names.
 
 ### Operational recipes that cost real time to learn — reuse, do not rediscover
 
@@ -104,7 +116,8 @@ Live harnesses, all gitignored in `spike-data/`: `all-tiles-recon.mjs`, `play-ro
 - **The Business Gamification course does not exist.** Blocked on Prof. Singh's decks.
 - **Prof. Singh has approved none of the 2×2 design.** Randomisation may ship without him; the
   exposure may not.
-- **`.codex/` is untracked and unignored** — commit or ignore, your call.
+- **`.codex/` is approved persistent tooling.** The user authorized this commit and production
+  push on 9 September. Stage only named files. Never use the removed paid CLI bridges.
 
 ## Next 3 actions
 
