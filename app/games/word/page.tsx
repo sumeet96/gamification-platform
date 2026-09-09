@@ -13,6 +13,8 @@ import {
   FIXED_DIFFICULTY, type GameConfig, type Mode, type RoundSummary,
 } from '@/lib/game/engine'
 import { getGame, type FlatPoints } from '@/lib/games/registry'
+import { classifyServeResponse } from '@/lib/games/serve-response'
+import { isWordServePayload } from '@/lib/games/serve-payload'
 
 const WORD_GAME_ID = 'choose-word'
 const WORD_POINTS = getGame(WORD_GAME_ID).points as FlatPoints
@@ -41,7 +43,7 @@ type Feedback = 'none' | 'correct' | 'wrong'
 // 409 forever (an infinite loop of the kind the spec calls out), and the true
 // pointsDelta/correctText for that question is gone -- the scoring POST that
 // had it already came and went. Terminal, distinct message, single way out.
-type Phase = 'setup' | 'loading' | 'playing' | 'roundResult' | 'timedOut' | 'duplicateAnswer'
+type Phase = 'setup' | 'loading' | 'loadError' | 'playing' | 'roundResult' | 'timedOut' | 'duplicateAnswer'
 
 interface RoundTotals {
   net: number; potential: number; correct: number; wrong: number; answered: number
@@ -121,6 +123,12 @@ export default function WordGame() {
   // rendered -- the held token would then belong to a question no longer on
   // screen. Only the LATEST call's response is ever allowed to update state.
   const serveSeqRef = useRef(0)
+  const pendingServeRef = useRef<{
+    cfg: GameConfig
+    state: LeverState
+    round: number
+    answeredThisRound: number
+  } | null>(null)
 
   const isTime = config?.lever === 'time'
   const total = config ? roundLength(config.mode) : 0
@@ -144,6 +152,7 @@ export default function WordGame() {
     // await is what detects a NEWER fetchQuestion call having started (and
     // therefore this one's result must be discarded, not applied).
     const seq = ++serveSeqRef.current
+    pendingServeRef.current = { cfg, state, round, answeredThisRound }
     setPhase('loading')
     setQuestionError(null)
     // Item-grained: the 'item' timing profile, never 'board' -- that
@@ -152,9 +161,16 @@ export default function WordGame() {
     try {
       const params = new URLSearchParams({ difficulty: String(difficulty), session_id: sessionId, round: String(round) })
       const res = await fetch(`/api/word/question?${params.toString()}`)
-      const data = await res.json()
+      const data = await res.json() as {
+        ok?: unknown; error?: unknown; retryable?: unknown
+        itemId?: unknown; clue?: unknown; options?: unknown; token?: unknown; difficultyHonored?: unknown
+      }
       if (seq !== serveSeqRef.current) return // superseded by a newer serve -- never apply a stale response
-      if (!res.ok || !data?.ok) {
+      const successPayloadValid = isWordServePayload(data)
+      const responseKind = classifyServeResponse(
+        res.status, data, successPayloadValid, 'not enough term items', 'round exhausted'
+      )
+      if (responseKind !== 'success') {
         // FIX 5: the per-round item pool ran dry -- every eligible term row
         // for THIS (session, round) has already been answered (normal mode
         // is 20 questions against ~50 term rows across two subjects, so this
@@ -165,7 +181,8 @@ export default function WordGame() {
         // continue/stop flow run. Must NOT call abandonRound: that would log
         // a completed round as an abandonment, corrupting the persistence
         // measure in the opposite direction from the bug it was built to catch.
-        if (data?.error === 'round exhausted') {
+        if (responseKind === 'exhausted') {
+          pendingServeRef.current = null
           if (answeredThisRound === 0) {
             // FIX 3 (22 Aug 2026, query-amplification rework): Rule 1b's
             // bucket-exhaustion path (docs/architecture/answer-scoring-anchor-
@@ -180,7 +197,7 @@ export default function WordGame() {
             // minutes later (persistence is a primary research outcome; these
             // were phantom rounds). round_start already fired in beginRound,
             // so abandonRound is what correctly pairs it -- same treatment as
-            // the 'not enough term items' and network-failure branches below.
+            // the unrecoverable content-shortage branch below.
             setQuestionError('No new questions are available right now -- try again in a few minutes.')
             abandonRound(round, { game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever })
             setPhase('setup')
@@ -189,11 +206,18 @@ export default function WordGame() {
           finishRound()
           return
         }
+        if (responseKind === 'temporary') {
+          setQuestion(null)
+          setQuestionError('Questions are temporarily unavailable. Your round is safe -- please retry.')
+          setPhase('loadError')
+          return
+        }
         setQuestionError(
-          data?.error === 'not enough term items'
+          responseKind === 'shortage'
             ? 'Not enough term items are ready for this game yet -- try again soon.'
             : 'Could not load a question. Please try again.'
         )
+        pendingServeRef.current = null
         // This round already logged round_start (beginRound) but can never reach
         // a question now -- it must still consume its round number, same reasoning
         // as match's fetchBoard failure path.
@@ -201,7 +225,13 @@ export default function WordGame() {
         setPhase('setup')
         return
       }
-      setQuestion({ itemId: data.itemId, clue: data.clue, options: data.options, token: data.token })
+      pendingServeRef.current = null
+      setQuestion({
+        itemId: data.itemId as string,
+        clue: data.clue as string,
+        options: data.options as string[],
+        token: data.token as string,
+      })
       // FIX 6: only ever true once the question route actually exposes
       // item-select.ts's difficultyHonored decision -- absent, this defaults
       // to false and the Level badge stays hidden, never a client-side guess.
@@ -219,11 +249,19 @@ export default function WordGame() {
     } catch (err) {
       if (seq !== serveSeqRef.current) return // superseded by a newer serve
       console.error('word: question fetch failed', err)
-      setQuestionError('Could not load a question. Please try again.')
-      abandonRound(round, { game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever })
-      setPhase('setup')
+      setQuestion(null)
+      setQuestionError('Questions are temporarily unavailable. Your round is safe -- please retry.')
+      setPhase('loadError')
     }
   }
+
+  function retryQuestion() {
+    const pending = pendingServeRef.current
+    if (!pending) return
+    void fetchQuestion(pending.cfg, pending.state, pending.round, pending.answeredThisRound)
+  }
+
+  useEffect(() => () => { serveSeqRef.current += 1 }, [])
 
   // ---- Round lifecycle -----------------------------------------------------
 
@@ -268,7 +306,12 @@ export default function WordGame() {
   // Header "Exit" -- only abandons a round if one was actually under way
   // (roundNo > 0); leaving the setup screen before Start has nothing to stop.
   function exitMidRound() {
-    if (config && roundNo > 0) {
+    const pending = pendingServeRef.current
+    serveSeqRef.current += 1
+    pendingServeRef.current = null
+    if (pending) {
+      abandonRound(pending.round, { game_type: WORD_GAME_ID, mode: pending.cfg.mode, lever: pending.cfg.lever })
+    } else if (config && roundNo > 0) {
       abandonRound(roundNo, { game_type: WORD_GAME_ID, mode: config.mode, lever: config.lever })
     }
     router.push('/')
@@ -613,13 +656,46 @@ export default function WordGame() {
     )
   }
 
-  if (phase === 'loading' || !config || !question) {
+  if (phase === 'loadError' && config) {
     return (
-      <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 grid place-items-center">
-        <p className="text-slate-500">Preparing question…</p>
+      <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
+        <div className="mx-auto max-w-2xl">
+          <button onClick={exitMidRound} className="flex items-center gap-2 text-slate-400 hover:text-slate-200 transition-colors mb-8">
+            <ChevronLeft className="w-5 h-5" />
+            <span className="text-sm font-semibold">Exit</span>
+          </button>
+          <div className="rounded-xl bg-red-600/20 border border-red-500/40 p-5 text-center">
+            <p className="text-red-200 text-sm font-semibold">{questionError}</p>
+            <p className="mt-2 text-slate-400 text-sm">
+              {roundTotals.answered} answered · {roundTotals.net} points this round
+            </p>
+          </div>
+          <button
+            onClick={retryQuestion}
+            className="mt-4 w-full rounded-xl bg-teal-600 px-6 py-3 font-black text-white hover:bg-teal-500 transition-colors"
+          >
+            Retry Question
+          </button>
+        </div>
       </main>
     )
   }
+
+  if (phase === 'loading') {
+    return (
+      <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
+        <div className="mx-auto max-w-2xl">
+          <button onClick={exitMidRound} className="flex items-center gap-2 text-slate-400 hover:text-slate-200 transition-colors mb-8">
+            <ChevronLeft className="w-5 h-5" />
+            <span className="text-sm font-semibold">Exit</span>
+          </button>
+          <p className="text-center text-slate-500">Preparing question…</p>
+        </div>
+      </main>
+    )
+  }
+
+  if (!config || !question) return null
 
   if (phase === 'roundResult') {
     return (

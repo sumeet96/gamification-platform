@@ -1,6 +1,7 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { QUESTIONS, type Question } from '@/lib/game/questions'
+import { serviceUnavailable } from '@/lib/http/service-unavailable'
 
 // Returns the MCQ pool for the quiz. Reads `content_items` (the normalized content
 // layer, db/003_add_content_items.sql) filtered to kind = 'mcq' and reviewed_at is
@@ -19,7 +20,7 @@ import { QUESTIONS, type Question } from '@/lib/game/questions'
 // "filter to that one subject" returned the same rows, per this file's old
 // comment), a cross-course data leak the moment a second course exists. The
 // course is now ALWAYS resolved server-side from the student's own enrollment
-// (lib/auth/current-student.ts's getCurrentStudentCourseId) -- a client-
+// (lib/auth/current-student.ts's resolveCurrentStudentCourseId) -- a client-
 // supplied subject is not trusted even as a hint, so the query param is gone
 // entirely, not just deprioritised. Scoping joins content_items.source_id ->
 // sources.course_id rather than trusting content_items.subject directly:
@@ -33,15 +34,19 @@ import { QUESTIONS, type Question } from '@/lib/game/questions'
 export async function GET() {
   const sql = getSql()
   if (sql) {
-    const courseId = await getCurrentStudentCourseId()
-    if (!courseId) {
+    const course = await resolveCurrentStudentCourseId()
+    if (!course.ok) {
+      if (course.reason === 'error') return serviceUnavailable()
+      if (course.reason === 'no-session') {
+        return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
+      }
       // Fail closed, never open -- serving the unscoped pool here is exactly
-      // the cross-course leak this change exists to close. No enrollment or a
-      // query error both land here; getCurrentStudentCourseId has already
-      // logged which one.
+      // the cross-course leak this change exists to close. A genuinely
+      // unenrolled student has no course-scoped pool to serve.
       console.warn('questions: could not resolve a course for this student, refusing to serve any items')
       return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
     }
+    const courseId = course.courseId
 
     try {
       const rows = (await sql`
@@ -86,9 +91,9 @@ export async function GET() {
       // that previously masked db/006 not being applied, transient Neon errors,
       // and a genuinely empty table all the same way (package Q1 rework).
       console.error('questions: content_items query failed', err)
-      // Same reasoning as the zero-rows branch above: a course-scoped request
-      // must never fall back to the seed bank, query failure or not.
-      return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
+      // Same fail-closed posture as the zero-rows branch above, but a query
+      // failure is retryable and is not evidence that content is absent.
+      return serviceUnavailable()
     }
   }
   return Response.json({ source: 'seed', questions: QUESTIONS })

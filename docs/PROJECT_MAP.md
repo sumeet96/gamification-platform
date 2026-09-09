@@ -483,6 +483,12 @@ where this session's misses actually lived.
 
 ### 2.1 Decided and built (verified working)
 
+- Serving failure recovery (10 Sep 2026): all five serving routes distinguish retryable
+  infrastructure failure (503) from established content shortage (409); clients reject
+  malformed success payloads. Quiz retries before round start; Word retries within the
+  exact same round; board games return to setup. Verified with 806 tests, TypeScript,
+  production build and live browser fault injection. See
+  `docs/architecture/serving-failure-recovery.md`.
 - Auth: email+password, gated app, `proxy.ts` deny-by-default, `events.student_id` from the session
   cookie. Exercised end to end against live Neon 28 Jul.
 - Quiz loop: `app/game-setup` → `app/quiz` → `app/results`. Fixed points, negative marking, both

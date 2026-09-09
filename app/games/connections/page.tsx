@@ -9,6 +9,8 @@ import { useGame } from '@/lib/game/game-context'
 import { FIXED_DIFFICULTY, type GameConfig, type RoundSummary } from '@/lib/game/engine'
 import { getGame, type PartitionBoardPoints } from '@/lib/games/registry'
 import { useAbandonOnPagehide } from '@/lib/game/use-abandon-on-pagehide'
+import { classifyServeResponse } from '@/lib/games/serve-response'
+import { isConnectionsServePayload } from '@/lib/games/serve-payload'
 
 // Package A5: Connections. Mirrors app/games/match/page.tsx's phase structure
 // (setup -> loading -> playing -> boardResult -> roundResult) and its
@@ -144,20 +146,31 @@ export default function ConnectionsGame() {
     try {
       const params = new URLSearchParams({ session_id: sessionId })
       const res = await fetch(`/api/connections/board?${params.toString()}`)
-      const data = await res.json()
-      if (!res.ok || !data?.ok) {
+      const data = await res.json() as {
+        ok?: unknown; error?: unknown; retryable?: unknown
+        tiles?: unknown; boardToken?: unknown; boardId?: unknown
+      }
+      const responseKind = classifyServeResponse(
+        res.status,
+        data,
+        isConnectionsServePayload(data),
+        'not enough boards',
+      )
+      if (responseKind !== 'success') {
         setBoardError(
-          data?.error === 'not enough boards'
+          responseKind === 'shortage'
             ? 'No Connections boards are ready yet -- try again soon.'
-            : 'Could not load a board. Please try again.'
+            : responseKind === 'temporary'
+              ? 'Connections boards are temporarily unavailable. Please try again.'
+              : 'Could not load a board. Please try again.'
         )
         abandonRound(round, { game_type: CONNECTIONS_GAME_ID, mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever })
         setPhase('setup')
         return
       }
-      const tiles: Tile[] = data.tiles
+      const tiles: Tile[] = data.tiles as Tile[]
       tilesByIdRef.current = new Map(tiles.map((t) => [t.contentItemId, t]))
-      setBoard({ tiles, boardToken: data.boardToken, boardId: data.boardId })
+      setBoard({ tiles, boardToken: data.boardToken as string, boardId: data.boardId as string })
       setTileOrder(tiles.map((t) => t.contentItemId))
       setSolvedGroups([])
       setMistakes(0)
@@ -172,7 +185,7 @@ export default function ConnectionsGame() {
       setPhase('playing')
     } catch (err) {
       console.error('connections: board fetch failed', err)
-      setBoardError('Could not load a board. Please try again.')
+      setBoardError('Connections boards are temporarily unavailable. Please try again.')
       abandonRound(round, { game_type: CONNECTIONS_GAME_ID, mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever })
       setPhase('setup')
     }

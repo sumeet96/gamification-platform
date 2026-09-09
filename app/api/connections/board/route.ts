@@ -1,9 +1,10 @@
 import { randomInt } from 'node:crypto'
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, getCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
 import { shuffleBoardTiles, type ConnectionsTile } from '@/lib/games/connections'
 import { selectConnectionsBoard, type EligibleConnectionsBoard } from '@/lib/games/connections-board-select'
+import { serviceUnavailable } from '@/lib/http/service-unavailable'
 
 // GET /api/connections/board -- serves one Connections board (package A5).
 // Mirrors app/api/match/board/route.ts's structure closely: least-recently-
@@ -42,7 +43,7 @@ export async function GET(req: Request) {
   const sql = getSql()
   if (!sql) {
     console.warn('connections/board: database not configured, cannot serve a board')
-    return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
+    return serviceUnavailable()
   }
 
   // Course scoping (20 Aug 2026, re-pointed to course_id): resolved
@@ -53,13 +54,18 @@ export async function GET(req: Request) {
   // Filters directly on connection_boards.course_id (db/030) -- pooled
   // boards have no source_id at all (db/011), so there is no sources join
   // available the way the content routes have.
-  const courseId = await getCurrentStudentCourseId()
-  if (!courseId) {
+  const course = await resolveCurrentStudentCourseId()
+  if (!course.ok) {
+    if (course.reason === 'error') return serviceUnavailable()
+    if (course.reason === 'no-session') {
+      return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
+    }
     console.warn('connections/board: could not resolve a course for this student, refusing to serve any board', {
       student_id: student.id,
     })
     return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
   }
+  const courseId = course.courseId
 
   let allBoards: EligibleConnectionsBoard[]
   try {
@@ -84,7 +90,7 @@ export async function GET(req: Request) {
     `) as EligibleConnectionsBoard[]
   } catch (err) {
     console.error('connections/board: connection_boards query failed', err)
-    return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
+    return serviceUnavailable()
   }
   if (allBoards.length === 0) {
     console.warn('connections/board: no live boards exist')
@@ -151,7 +157,7 @@ export async function GET(req: Request) {
     `) as typeof rows
   } catch (err) {
     console.error('connections/board: board contents query failed', err)
-    return Response.json({ ok: false, error: 'failed to load board' }, { status: 500 })
+    return serviceUnavailable()
   }
   if (rows.length !== 16) {
     // A live board should always have exactly 16 rows (authoring-time
@@ -233,7 +239,7 @@ export async function GET(req: Request) {
     `
   } catch (err) {
     console.error('connections/board: failed to record issued-token/board_served marker', err)
-    return Response.json({ ok: false, error: 'failed to issue board' }, { status: 500 })
+    return serviceUnavailable()
   }
 
   return Response.json({

@@ -15,6 +15,8 @@ import {
 import { boardSucceeded } from '@/lib/games/match'
 import { getGame, type BoardPoints } from '@/lib/games/registry'
 import { parseDifficultyHonored } from '@/lib/games/item-select'
+import { classifyServeResponse } from '@/lib/games/serve-response'
+import { isMatchServePayload } from '@/lib/games/serve-payload'
 
 const MATCH_GAME_ID = 'match'
 const MATCH_POINTS = getGame(MATCH_GAME_ID).points as BoardPoints
@@ -152,12 +154,23 @@ export default function MatchGame() {
     try {
       const params = new URLSearchParams({ difficulty: String(difficulty), session_id: sessionId, round: String(round) })
       const res = await fetch(`/api/match/board?${params.toString()}`)
-      const data = await res.json()
-      if (!res.ok || !data?.ok) {
+      const data = await res.json() as {
+        ok?: unknown; error?: unknown; retryable?: unknown
+        clues?: unknown; terms?: unknown; boardToken?: unknown; difficultyHonored?: unknown
+      }
+      const responseKind = classifyServeResponse(
+        res.status,
+        data,
+        isMatchServePayload(data),
+        'not enough term items',
+      )
+      if (responseKind !== 'success') {
         setBoardError(
-          data?.error === 'not enough term items'
+          responseKind === 'shortage'
             ? 'Not enough term items are ready for a board yet -- try again soon.'
-            : 'Could not load a board. Please try again.'
+            : responseKind === 'temporary'
+              ? 'Boards are temporarily unavailable. Please try again.'
+              : 'Could not load a board. Please try again.'
         )
         // FIX 2: this round (`round`) started with a round_start already logged
         // (beginRound) but can never reach a board now -- it must still consume
@@ -170,9 +183,9 @@ export default function MatchGame() {
         setPhase('setup')
         return
       }
-      const clues: ClueItem[] = data.clues
-      const terms: string[] = data.terms
-      const boardToken: string = data.boardToken
+      const clues: ClueItem[] = data.clues as ClueItem[]
+      const terms: string[] = data.terms as string[]
+      const boardToken: string = data.boardToken as string
       setBoard({ clues, terms, boardToken })
       // Only ever true once the route actually exposes selectBoard's
       // difficultyHonored decision -- absent or non-boolean defaults to
@@ -189,7 +202,7 @@ export default function MatchGame() {
       setPhase('playing')
     } catch (err) {
       console.error('match: board fetch failed', err)
-      setBoardError('Could not load a board. Please try again.')
+      setBoardError('Boards are temporarily unavailable. Please try again.')
       // FIX 2: same round-number consumption as the non-ok branch above.
       abandonRound(round, { game_type: MATCH_GAME_ID, mode: cfg.mode, lever: cfg.lever })
       setPhase('setup')

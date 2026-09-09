@@ -10,6 +10,8 @@ import {
   initialLeverState, resolveLever, advanceLeverState, type LeverState,
   START_DIFFICULTY, TIME_BASE,
 } from '@/lib/game/engine'
+import { classifyServeResponse } from '@/lib/games/serve-response'
+import { isQuizServePayload } from '@/lib/games/serve-payload'
 
 type Feedback = 'none' | 'correct' | 'wrong'
 interface RoundTally {
@@ -34,7 +36,8 @@ export default function Quiz() {
   // back to the client QUESTIONS bank, or /api/answer ends up scoring against
   // seed ids that don't exist in content_items (HIGH 1, adversarial review 20
   // Aug 2026 -- see the pool-fetch effect for the full reasoning).
-  const [shortage, setShortage] = useState(false)
+  const [poolError, setPoolError] = useState<'shortage' | 'temporary' | null>(null)
+  const [poolRetryKey, setPoolRetryKey] = useState(0)
   const [q, setQ] = useState<Question | null>(null)
   const [index, setIndex] = useState(0)
   // Both difficulty and streak are now a single `LeverState` (lib/game/engine.ts),
@@ -108,15 +111,17 @@ export default function Quiz() {
       let p: Question[]
       try {
         const res = await fetch('/api/questions')
-        const data = await res.json()
-        if (data?.source === 'seed' && Array.isArray(data?.questions)) {
+        const data = await res.json() as { ok?: unknown; error?: unknown; retryable?: unknown; source?: unknown; questions?: unknown }
+        const questionsValid = isQuizServePayload(data)
+        const kind = classifyServeResponse(res.status, data, questionsValid, 'not enough mcq items')
+        if (kind === 'success' && res.ok && data?.source === 'seed') {
           // The ONLY legitimate fallback to the client seed bank: /api/questions
           // returns this exact shape unconditionally when getSql() is unconfigured
           // (local dev, no course to be wrong about) -- a real signal read off the
           // response, not a guess made because something else failed.
-          p = data.questions
-        } else if (res.ok && Array.isArray(data?.questions) && data.questions.length) {
-          p = data.questions
+          p = data.questions as Question[]
+        } else if (kind === 'success' && res.ok) {
+          p = data.questions as Question[]
         } else {
           // HIGH 1 (adversarial review, 20 Aug 2026): a non-2xx / `ok:false` /
           // empty body here is /api/questions' fail-closed 409 -- the student's
@@ -127,7 +132,7 @@ export default function Quiz() {
           // question_answered events would carry them into the research
           // dataset. Surface the shortage instead of playing the round -- same
           // posture as app/games/word/page.tsx's 'not enough term items' branch.
-          if (!cancelled) setShortage(true)
+          if (!cancelled) setPoolError(kind === 'shortage' ? 'shortage' : 'temporary')
           return
         }
       } catch {
@@ -135,10 +140,11 @@ export default function Quiz() {
         // shortage from here, and the genuine no-DB dev case never throws (it
         // resolves 200 with source:'seed') -- fail closed rather than risk
         // serving the seed bank against a real, scoped deployment.
-        if (!cancelled) setShortage(true)
+        if (!cancelled) setPoolError('temporary')
         return
       }
       if (cancelled) return
+      setPoolError(null)
       // Change 1: starting difficulty/time limit come from the resolver, not a
       // re-implemented `config.lever === 'adaptive' ? ... : ...` here.
       const startState = initialLeverState(config)
@@ -166,7 +172,7 @@ export default function Quiz() {
     })()
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config])
+  }, [config, poolRetryKey])
 
   // No config (cold load / refreshed away) -> back to dashboard.
   useEffect(() => {
@@ -320,7 +326,7 @@ export default function Quiz() {
   // app/games/word/page.tsx's 'setup' phase and app/games/connections/page.tsx's
   // boardError, adapted to quiz's simpler single-screen layout (no in-page
   // setup/Start step to fall back to -- game-setup/page.tsx already ran).
-  if (shortage) {
+  if (poolError) {
     return (
       <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
         <div className="mx-auto max-w-2xl">
@@ -329,8 +335,18 @@ export default function Quiz() {
             <span className="text-sm font-semibold">Back</span>
           </button>
           <div className="rounded-xl bg-red-600/20 border border-red-500/40 p-4 text-center text-red-200 text-sm font-semibold">
-            Not enough questions are ready for this course yet -- try again soon.
+            {poolError === 'shortage'
+              ? 'Not enough questions are ready for this course yet -- try again soon.'
+              : 'Questions are temporarily unavailable. Please try again.'}
           </div>
+          {poolError === 'temporary' && (
+            <button
+              onClick={() => { setPoolError(null); setPoolRetryKey((key) => key + 1) }}
+              className="mt-4 w-full rounded-xl bg-blue-600 px-6 py-3 font-black text-white hover:bg-blue-500 transition-colors"
+            >
+              Retry
+            </button>
+          )}
         </div>
       </main>
     )

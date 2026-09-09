@@ -28,7 +28,7 @@ const read = (rel: string) => readFileSync(root + rel, 'utf8').replace(/\r\n/g, 
 test("word page: 'round exhausted' with zero answers this round does NOT call finishRound()", () => {
   const src = read('app/games/word/page.tsx')
 
-  const branchStart = src.indexOf("if (data?.error === 'round exhausted') {")
+  const branchStart = src.indexOf("if (responseKind === 'exhausted') {")
   assert.ok(branchStart !== -1, "the 'round exhausted' branch must still exist")
 
   const zeroCheckStart = src.indexOf('answeredThisRound === 0', branchStart)

@@ -1,5 +1,5 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, getCurrentStudentArm, getCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS } from '@/lib/auth/board-token'
 import { selectCrosswordBoard, type EligibleCrosswordBoard } from '@/lib/games/crossword-board-select'
@@ -7,6 +7,7 @@ import { resolveCrosswordTimeWindowSeconds } from '@/lib/games/crossword-lever'
 import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
 import { checkBudget, computeClueNumbers } from '@/lib/games/crossword'
 import { getGame } from '@/lib/games/registry'
+import { serviceUnavailable } from '@/lib/http/service-unavailable'
 
 // GET /api/crossword/board -- serves one crossword board (package A6).
 // Mirrors app/api/connections/board/route.ts's structure closely: least-
@@ -71,7 +72,7 @@ export async function GET(req: Request) {
   const sql = getSql()
   if (!sql) {
     console.warn('crossword/board: database not configured, cannot serve a board')
-    return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
+    return serviceUnavailable()
   }
 
   // Course scoping (20 Aug 2026, re-pointed to course_id): resolved
@@ -82,13 +83,18 @@ export async function GET(req: Request) {
   // Filters directly on crossword_boards.course_id (db/030) -- pooled
   // boards (scope='subject', db/029) have source_id null by design, so
   // there is no sources join available the way the content routes have.
-  const courseId = await getCurrentStudentCourseId()
-  if (!courseId) {
+  const course = await resolveCurrentStudentCourseId()
+  if (!course.ok) {
+    if (course.reason === 'error') return serviceUnavailable()
+    if (course.reason === 'no-session') {
+      return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
+    }
     console.warn('crossword/board: could not resolve a course for this student, refusing to serve any board', {
       student_id: student.id,
     })
     return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
   }
+  const courseId = course.courseId
 
   let allBoardRows: Array<{ id: string; subject: string; width: number; height: number }>
   try {
@@ -106,7 +112,7 @@ export async function GET(req: Request) {
     `) as typeof allBoardRows
   } catch (err) {
     console.error('crossword/board: crossword_boards query failed', err)
-    return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
+    return serviceUnavailable()
   }
   if (allBoardRows.length === 0) {
     console.warn('crossword/board: no live boards exist')
@@ -180,7 +186,7 @@ export async function GET(req: Request) {
     `) as typeof rows
   } catch (err) {
     console.error('crossword/board: board entries query failed', err)
-    return Response.json({ ok: false, error: 'failed to load board' }, { status: 500 })
+    return serviceUnavailable()
   }
   if (rows.length === 0) {
     // A live board should always have at least one live entry -- a mismatch
@@ -211,7 +217,7 @@ export async function GET(req: Request) {
     totalPlaced = Number(total[0]?.n ?? 0)
   } catch (err) {
     console.error('crossword/board: total-entry-count query failed', err)
-    return Response.json({ ok: false, error: 'failed to load board' }, { status: 500 })
+    return serviceUnavailable()
   }
   if (rows.length !== totalPlaced) {
     console.error('crossword/board: board has a partially retired entry set -- refusing to serve a truncated grid', {
@@ -293,7 +299,7 @@ export async function GET(req: Request) {
     `
   } catch (err) {
     console.error('crossword/board: failed to record issued-token/board_served marker', err)
-    return Response.json({ ok: false, error: 'failed to issue board' }, { status: 500 })
+    return serviceUnavailable()
   }
 
   // HIGH 1 FIX: the authoritative check-budget state for the serve just

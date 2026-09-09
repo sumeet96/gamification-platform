@@ -1,8 +1,17 @@
-# Current state — 9 September 2026
+# Current state — 10 September 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
 
 ## Where we are
+
+**Temporary serving failures are now distinguishable from real content shortages in the
+local release candidate.** All five serving GETs return a stable retryable 503 for
+infrastructure/query/mandatory marker failures; only an established thin pool remains
+409. Quiz retries before a round starts. Choose the Word preserves the exact active round,
+tally and lever state through 503/network/parse failures, and exposes Exit even while a
+request hangs. Match, Connections and Crossword return to setup with accurate temporary
+copy. Every client validates the render-critical success payload before gameplay.
+Specification and evidence: `docs/architecture/serving-failure-recovery.md`.
 
 **Abandoned boards are now recorded everywhere, and it is live.** Match previously wrote NO scoring
 row when a student left a board — the board vanished from the event log, which is the research
@@ -23,21 +32,19 @@ up because there is nothing to sign up to.
 
 ## Working tree
 
-Release requested by the user on 9 September: commit this tooling and deploy via the git-connected
-Vercel project. Before this release, local `main` matched freshly fetched `origin/main` at `ec446d4`
-(the 7 September checkpoint). This checkpoint accompanies the orchestration release; use git status
-and Vercel's status for the commit to determine its completed release state. The tooling is
-deliberately persistent/versionable. TOML parsing passed and
-Codex 0.153.4 loaded the completed configuration with Astra and no malformed-role warning.
-This does not prove every role/model was invoked successfully.
+The Astra orchestration release is committed and deployed at
+`04cfc8778e9c9db36c7c465ce81446ce4ba187c2`. The only subsequent tracked package is the
+serving-failure recovery slice described above; use git status/log to resolve its commit
+state. That slice explicitly did not authorize a production push. It changes no Neon
+function or migration, so function-before-app deployment ordering does not bind.
 
 Session's commits, oldest first: `639b4c0` `ff4806e` `0381adf` `1ed29d9` `be057f7` `cb07f16`
-`ef909a9` `9d5cc11` `3fc3377` `6febc3a`.
+`ef909a9` `9d5cc11` `3fc3377` `6febc3a` `04cfc87`.
 
 `.codex/` is now deliberate project tooling rather than generated bridge output. The active roster and
 its boundaries are in `docs/architecture/agent-orchestration.md`; the verbatim-handoff requirement is
-in `docs/architecture/agent-handoff-contract.md`. Commit and production push are now explicitly
-authorized. No Neon function changed, so this release needs no preceding function deployment.
+in `docs/architecture/agent-handoff-contract.md`. Commit and production push were explicitly
+authorized for that orchestration release. No Neon function changed, so it needed no preceding function deployment.
 There are 20 native roles. The attempted Gemini bridge/helper were removed after Google's live
 subscription response rejected this client; no API-billed fallback was used.
 
@@ -46,12 +53,12 @@ again the moment one does:** run `npx neonctl deploy` BEFORE `git push`.
 
 ## In progress right now
 
-**Application work is not interrupted.** Both abandonment packages went build → review → fix →
-live-verify → commit → push, and the three carried items are settled. The only active administrative
-work has completed: the approved orchestration policy and 20 native role definitions are installed.
-Sol's independent review hit an account usage limit and returned no findings; a disclosed Terra
-fallback audited the role configuration. It has made no application, database, Neon-function, or
-deployment change. A fresh session may be needed to expose the new custom-role names.
+**Application work is not interrupted.** The serving-failure package went
+design challenge → implementation → browser verification → adversarial review → fixes →
+second review → full gates. Final gates are 806/806 tests, clean standalone TypeScript,
+clean production build and clean diff check. The completed reviewer found no answer-key,
+scoring-authority, course-scope or token/marker weakening. A separate Sol security agent
+hit the account usage limit and produced no review; do not claim one from it.
 
 ### Operational recipes that cost real time to learn — reuse, do not rediscover
 
@@ -76,7 +83,8 @@ for exactly those. The 14 older anonymous rows predate this session and must be 
 
 Live harnesses, all gitignored in `spike-data/`: `all-tiles-recon.mjs`, `play-round-walkthrough.mjs`,
 `score-integrity.mjs`, `match-attribution-control.mjs`, `connections-complete-probe.mjs`,
-`match-abandon-live.mjs`, `abandon-paths-live.mjs`, `setup-count-live.mjs`.
+`match-abandon-live.mjs`, `abandon-paths-live.mjs`, `setup-count-live.mjs`,
+`serving-failure-live.mjs`, `serving-failure-edge-live.mjs`.
 
 ## Decisions made this session
 

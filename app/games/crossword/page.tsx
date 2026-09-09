@@ -13,6 +13,8 @@ import {
   type EntryStatus, type CellCorrection, type CheckTier,
 } from '@/lib/games/crossword'
 import { useAbandonOnPagehide } from '@/lib/game/use-abandon-on-pagehide'
+import { classifyServeResponse } from '@/lib/games/serve-response'
+import { isCrosswordServePayload } from '@/lib/games/serve-payload'
 
 // Package A6: Crossword. Structural template is app/games/connections/page.tsx
 // (setup -> loading -> playing -> boardResult -> roundResult, useGame()'s
@@ -369,11 +371,19 @@ export default function CrosswordGame() {
       const params = new URLSearchParams({ session_id: sessionId })
       const res = await fetch(`/api/crossword/board?${params.toString()}`)
       const data = (await res.json()) as BoardFetchResponse
-      if (!res.ok || !data?.ok) {
+      const responseKind = classifyServeResponse(
+        res.status,
+        data,
+        isCrosswordServePayload(data),
+        'not enough boards',
+      )
+      if (responseKind !== 'success') {
         setBoardError(
-          data?.error === 'not enough boards'
+          responseKind === 'shortage'
             ? 'No Crossword boards are ready yet -- try again soon.'
-            : 'Could not load a board. Please try again.'
+            : responseKind === 'temporary'
+              ? 'Crossword boards are temporarily unavailable. Please try again.'
+              : 'Could not load a board. Please try again.'
         )
         abandonRound(round, { game_type: CROSSWORD_GAME_ID, mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever })
         setPhase('setup')
@@ -409,7 +419,7 @@ export default function CrosswordGame() {
       setPhase('playing')
     } catch (err) {
       console.error('crossword: board fetch failed', err)
-      setBoardError('Could not load a board. Please try again.')
+      setBoardError('Crossword boards are temporarily unavailable. Please try again.')
       abandonRound(round, { game_type: CROSSWORD_GAME_ID, mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever })
       setPhase('setup')
     }

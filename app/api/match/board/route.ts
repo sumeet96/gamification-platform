@@ -1,5 +1,6 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, getCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { serviceUnavailable } from '@/lib/http/service-unavailable'
 import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
 import { BOARD_SIZE } from '@/lib/games/match'
 import { selectBoard, shuffle, type EligibleRow } from '@/lib/games/match-board-select'
@@ -99,7 +100,7 @@ export async function GET(req: Request) {
     // No DB means zero eligible term_definition rows, not a different failure
     // mode -- there is no seed bank for this primitive the way the quiz has one.
     console.warn('match/board: database not configured, cannot serve a board')
-    return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
+    return serviceUnavailable()
   }
 
   // Course scoping (20 Aug 2026, re-pointed to course_id): resolved
@@ -111,13 +112,18 @@ export async function GET(req: Request) {
   // subject-grouping in selectBoard (lib/games/match-board-select.ts) is
   // untouched -- a course-scoped pool can still contain rows from more than
   // one `subject` string, and a board must still never span two of them.
-  const courseId = await getCurrentStudentCourseId()
-  if (!courseId) {
+  const course = await resolveCurrentStudentCourseId()
+  if (!course.ok) {
+    if (course.reason === 'error') return serviceUnavailable()
+    if (course.reason === 'no-session') {
+      return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
+    }
     console.warn('match/board: could not resolve a course for this student, refusing to serve any board', {
       student_id: student.id,
     })
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
   }
+  const courseId = course.courseId
 
   // `retired_at is null` (db/009_add_item_retirement.sql) excludes soft-
   // withdrawn items -- e.g. chart-caption rows that are not real
@@ -156,7 +162,7 @@ export async function GET(req: Request) {
     `) as EligibleRow[]
   } catch (err) {
     console.error('match/board: content_items query failed', err)
-    return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
+    return serviceUnavailable()
   }
 
   // Least-recently-served ranking (see header): keyed on the AUTHENTICATED
@@ -233,7 +239,7 @@ export async function GET(req: Request) {
     `
   } catch (err) {
     console.error('match/board: failed to record issued-token marker', err)
-    return Response.json({ ok: false, error: 'failed to issue board' }, { status: 500 })
+    return serviceUnavailable()
   }
 
   // `difficultyHonored` mirrors word/question's field (app/api/word/question/route.ts):

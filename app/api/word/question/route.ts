@@ -1,5 +1,5 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, getCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { selectItems, shuffle } from '@/lib/games/item-select'
 import { itemOptions } from '@/lib/games/word'
 import { issueBoardToken, readBoardToken } from '@/lib/auth/board-token'
@@ -9,6 +9,7 @@ import {
   computeServeBucket,
   ITEM_TOKEN_TTL_SECONDS,
 } from '@/lib/games/word-token-anchor'
+import { serviceUnavailable } from '@/lib/http/service-unavailable'
 
 // GameType carried in the token payload and written to events.game_type --
 // see WORD_GAME_TYPE's sibling constant in app/api/word/answer/route.ts
@@ -129,7 +130,7 @@ async function serveBucketIndexExists(sql: NonNullable<ReturnType<typeof getSql>
 // fine while exactly one course existed, a cross-course leak the moment a
 // second one does. The pool is now constrained up front to the student's own
 // course, resolved server-side from their enrollment
-// (getCurrentStudentCourseId, lib/auth/current-student.ts) -- fails closed
+// (resolveCurrentStudentCourseId, lib/auth/current-student.ts) -- fails closed
 // rather than falling back to the unscoped pool. Scoping joins
 // content_items.source_id -> sources.course_id rather than trusting
 // content_items.subject directly: scripts/import-terms.mjs takes
@@ -246,7 +247,7 @@ export async function GET(req: Request) {
     // quiz has one. This tokenless, DB-less path stays exactly as it always
     // has: playable, and it writes nothing (there is nothing to dedupe).
     console.warn('word/question: database not configured, cannot serve an item')
-    return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
+    return serviceUnavailable()
   }
 
   // Deploy-ordering guard (Change 6, see the module header): refuse to start
@@ -257,11 +258,11 @@ export async function GET(req: Request) {
   // different, scarier failure mode.
   if (!(await nonceIndexExists(sql))) {
     console.error('word/question: events_answer_nonce_uidx is not live yet, refusing to issue a token')
-    return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
+    return serviceUnavailable()
   }
   if (!(await serveBucketIndexExists(sql))) {
     console.error('word/question: events_serve_bucket_uidx is not live yet, refusing to issue a token')
-    return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
+    return serviceUnavailable()
   }
 
   // Course scoping (see header): resolved server-side from the student's own
@@ -269,13 +270,18 @@ export async function GET(req: Request) {
   // 'not enough term items' 409 this route already uses for a genuine
   // content shortage -- an unresolved course IS a content shortage from
   // this student's point of view, never a cue to fall back to the whole pool.
-  const courseId = await getCurrentStudentCourseId()
-  if (!courseId) {
+  const course = await resolveCurrentStudentCourseId()
+  if (!course.ok) {
+    if (course.reason === 'error') return serviceUnavailable()
+    if (course.reason === 'no-session') {
+      return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
+    }
     console.warn('word/question: could not resolve a course for this student, refusing to serve any item', {
       student_id: student.id,
     })
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
   }
+  const courseId = course.courseId
 
   let allRows: Array<{ id: string; clue: string; term: string; distractors: string[]; difficulty: number | null }>
   try {
@@ -301,7 +307,7 @@ export async function GET(req: Request) {
     }))
   } catch (err) {
     console.error('word/question: content_items query failed', err)
-    return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
+    return serviceUnavailable()
   }
   if (allRows.length === 0) {
     // Genuine content shortage -- not something a round exclusion below could
@@ -347,7 +353,7 @@ export async function GET(req: Request) {
     lastSeen = new Map(served.map((r) => [r.content_item_id, new Date(r.last_seen).getTime()]))
   } catch (err) {
     console.error('word/question: last-served lookup failed, refusing to serve (Rule 2 is fail-closed)', err)
-    return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
+    return serviceUnavailable()
   }
 
   // FIX 5: exclude items already answered THIS (session_id, round) -- a
@@ -627,7 +633,7 @@ export async function GET(req: Request) {
       // outright rather than silently degrade into an exclude-and-retry loop
       // over the whole item pool. insertServeMarker has already logged the
       // underlying error.
-      return Response.json({ ok: false, error: 'failed to issue question' }, { status: 500 })
+      return serviceUnavailable()
     }
 
     if (outcome === 'inserted') {

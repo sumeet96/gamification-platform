@@ -3680,3 +3680,49 @@ local main matching freshly fetched origin/main at ec446d4 (the prior checkpoint
 older baseline above. The release contains only agent configuration and documentation; no Neon
 function deployment is needed. This entry accompanies the release commit and does not pre-claim
 deployment success; resolve its actual status from Git and Vercel's status for that commit.
+
+## 56. Serving outages stop masquerading as missing content (9-10 Sep 2026)
+
+Five serving paths had the same operational lie: a failed Neon query could return the same
+409 and the same student copy as a genuinely thin approved pool. An outage therefore looked
+like an instructor/content problem, and students had no safe recovery path. The local
+release candidate now gives mandatory infrastructure/query/marker failures one stable
+503 contract: `{ ok:false, error:'service unavailable', retryable:true }`. Exact 409
+shortage and Word `round exhausted` remain distinct. Course resolution uses the typed
+resolver, so lookup errors are 503, no session is 401, and a genuinely unenrolled student
+retains the compatibility 409 without ever widening course scope.
+
+Client recovery is deliberately asymmetric. Quiz retries initialization before emitting
+`round_start`; it never falls back to seed content after a deployed-route failure. Choose
+the Word snapshots the exact config, lever state, round and answered count and retries the
+same serve without a new start/continue/stop. Its loading and error states both expose Exit;
+Exit invalidates the in-flight sequence and pairs the pending round exactly once. Match,
+Connections and Crossword keep their existing abandon-to-setup lifecycle because retrying
+an entire token-issuing board handler is a different design problem.
+
+Every 2xx payload is validated before gameplay. The validators reject unanswerable option
+sets, duplicate identities and invalid crossword dimensions/coordinates/directions/
+ordinals/bounds. Match duplicate term *text* remains valid: the client already gives those
+tiles synthetic identities for exactly that case. HTTP 400/401 remain terminal even if a
+malformed intermediary adds `retryable:true`.
+
+The independent Terra/high review ran twice. Pass one found two P1s (no Exit while Word's
+GET hangs; incomplete success-shape validation) and one P2 (body retry flag overriding
+status). Pass two cleared those fixes and found the valid-Match-duplicate/duplicate-quiz-id
+edge cases; both were corrected. The completed review explicitly found no answer-key,
+server-scoring, course-scope or board-token/marker weakening. A separately requested Sol
+security reviewer hit the subscription limit and did not run; no result is claimed from it.
+
+Final gates: 806/806 tests, standalone TypeScript, production build and diff check all
+pass. Two real-data Playwright runs followed a successful same-route capability control
+and covered desktop plus 390x844 phone emulation, all five clients, 503, invalid JSON,
+network abort, a deliberately pending GET, late response after Exit, exact quiz/Word 409
+shortage, and zero-answer Word exhaustion. Quiz produced no phantom round. Word preserved
+its round, scored-answer tally and points across temporary failures. Pending Exit emitted
+exactly one stop and the late payload could not resurrect gameplay. Each board returned to
+setup and its next explicit Start served a real board.
+
+The reserved T808C8 student was removed after each run with the scoped cleanup. Final
+database baseline is exactly 3 students / 297 events / 14 pre-existing anonymous rows /
+0 claimed test rolls. No function, migration, dependency, scoring route or study condition
+changed. No production push is claimed by this section.
