@@ -3757,3 +3757,13 @@ boundary; make Match, Connections and Crossword create and validate attempts and
 write; implement game-specific expiry facts; then add the CRON_SECRET-protected daily worker plus a
 bounded serve-time sweep. Scoring/auth work requires adversarial review before commit, followed by
 real-data browser verification. This checkpoint does not claim mobile-kill recovery.
+
+### Migration 042 applied (16 Sep 2026)
+
+The user explicitly authorized applying the additive schema foundation after it was committed and
+pushed. `scripts/check-isolation.mjs` confirmed `main`, Neon branch `main`, and the expected pilot
+host before the write. The first database attempt never reached Neon because of the documented
+transient DNS `ENOTFOUND`; the retry ran a fresh preflight and then applied 042. Preflight showed no
+`board_attempts` table, no new `events` columns, and no conflicting indexes. Postflight showed zero
+attempt rows; nullable `board_attempt_id` / `occurred_at`; and all six required indexes valid and
+ready. No historical event row was changed. Runtime expiry remains unwired, so this is schema only.

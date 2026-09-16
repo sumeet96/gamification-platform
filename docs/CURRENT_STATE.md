@@ -22,12 +22,12 @@ four exit paths across all three board games now write exactly one scoring row p
 An abandoned MATCH board scores net zero and is excluded from student-facing statistics; connections
 and crossword keep what the student genuinely earned. That difference is deliberate — see "Decisions".
 
-`db/042_add_stale_board_expiry.sql` adds the intentionally empty, server-owned `board_attempts`
-lifecycle record and nullable event links needed to close the mobile-kill gap without treating a
-client round number as a terminal identity. It has **not been applied or wired into serve, scoring,
-or cron routes yet**: no stale board currently expires server-side. The next package must finish the
-three game-specific finalizers and serialize progress writes against them before applying migration
-042. The rejected partial finalizer was removed rather than risk score corruption.
+`db/042_add_stale_board_expiry.sql` is applied on the pilot branch. It adds the intentionally empty,
+server-owned `board_attempts` lifecycle record and nullable event links needed to close the
+mobile-kill gap without treating a client round number as a terminal identity. It is **not wired into
+serve, scoring, or cron routes yet**: no stale board currently expires server-side. The next package
+must finish the three game-specific finalizers and serialize progress writes against them. The
+rejected partial finalizer was removed rather than risk score corruption.
 
 **The quiz no longer over-promises.** `3fc3377` added `GET /api/questions/count` so the setup screen
 shows `min(nominal, servable)` instead of the nominal 20. Three other carried-over items were settled
@@ -69,8 +69,9 @@ scoring-authority, course-scope or token/marker weakening. A separate Sol securi
 hit the account usage limit and produced no review; do not claim one from it.
 
 Migration 042's static contracts and the board-token extension passed targeted tests; the full suite
-passed **806/806**, and standalone TypeScript passed. There is no browser or live-Neon validation for
-this incomplete package, and migration 042 must not be applied merely to test its DDL.
+passed **806/806**, and standalone TypeScript passed. A post-apply pilot-Neon verification confirmed
+0 attempt rows, nullable event links, and all six required indexes valid and ready. There is no browser
+validation for this incomplete package.
 
 ### Operational recipes that cost real time to learn — reuse, do not rediscover
 
