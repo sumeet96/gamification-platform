@@ -317,3 +317,23 @@ test('a non-string courseId is rejected outright, not coerced', () => {
   })
   assert.equal(readBoardToken(token), null)
 })
+
+test('attemptId and a persisted nonce round-trip for a reissued board token', () => {
+  const nonce = 'persisted-attempt-nonce'
+  const token = issueBoardToken(
+    ['a', 'b'], 's_student1', false, 'board-9', 'crossword', undefined, '8', 'ba_123', nonce,
+  )
+  const payload = readBoardToken(token)
+  assert.ok(payload)
+  assert.equal(payload!.attemptId, 'ba_123')
+  assert.equal(payload!.nonce, nonce)
+})
+
+test('a malformed attemptId is rejected before any route can use it as an attempt lookup key', () => {
+  const token = signTokenWithIat({
+    itemIds: ['a'], studentId: 's_student1', iat: Math.floor(Date.now() / 1000), difficultyHonored: false,
+    // @ts-expect-error -- deliberate malformed signed payload
+    attemptId: 42,
+  })
+  assert.equal(readBoardToken(token), null)
+})

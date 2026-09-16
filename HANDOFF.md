@@ -3726,3 +3726,34 @@ The reserved T808C8 student was removed after each run with the scoped cleanup. 
 database baseline is exactly 3 students / 297 events / 14 pre-existing anonymous rows /
 0 claimed test rolls. No function, migration, dependency, scoring route or study condition
 changed. No production push is claimed by this section.
+
+## 57. Stale-board expiry foundation, deliberately not a partial release (16 Sep 2026)
+
+Mobile OS tab kills remain the one abandonment path that cannot be captured by `pagehide`: mobile
+may suspend or kill a backgrounded tab without a request. The first implementation sketch tried to
+infer stale boards from old `board_token_issued` markers. That cannot safely reconstruct Match's
+served items or snapshots, does not give Connections/Crossword a shared logical attempt across
+token refreshes, and cannot serialize an expiry terminal event against an in-flight progress write.
+It was rejected before release.
+
+The committed foundation is additive migration `db/042_add_stale_board_expiry.sql`, mirrored in
+`db/schema.sql`. It creates an empty `board_attempts` table with a server-minted id, immutable
+logical identity, served-item/board and serve-time snapshots, expiry/activity timestamps, an
+open/finalizing/closed lifecycle, and terminal audit fields. Nullable `events.board_attempt_id` and
+`events.occurred_at` preserve history untouched. Partial unique indexes allow one board completion
+and one terminal round stop per server attempt. Read-only pilot preflight on main found no existing
+table, columns, or conflicting indexes; no migration has been applied.
+
+Board tokens now support an optional signed `attemptId` and a persisted nonce, with shape validation
+and tests. This is preparatory only: no serve route stamps one yet. An incomplete runtime helper was
+removed when review found it could finalize without serializing Connections/Crossword progress and
+could close at the wrong logical timestamp. Connections' temporarily modified client contract was
+also restored before test runs, so this checkpoint introduces no changed gameplay behavior.
+
+Verification: `npm test` passed 806/806, `npx tsc --noEmit` passed, and the targeted board-token /
+migration tests passed. There is no browser or live database evidence for expiry because the feature
+is not wired and `db/042` has not been applied. Next work: implement one shared attempt claim/close
+boundary; make Match, Connections and Crossword create and validate attempts and gate every progress
+write; implement game-specific expiry facts; then add the CRON_SECRET-protected daily worker plus a
+bounded serve-time sweep. Scoring/auth work requires adversarial review before commit, followed by
+real-data browser verification. This checkpoint does not claim mobile-kill recovery.

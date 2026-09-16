@@ -1189,6 +1189,118 @@ end $$;
 
 alter table events validate constraint events_course_attribution;
 
+-- db/042_add_stale_board_expiry.sql: server-owned identity and lifecycle for
+-- each served Match, Connections or Crossword board. A client round number is
+-- metadata, not terminal identity; `id` is minted by the server and is also
+-- the round-instance identity referenced by terminal events. This table starts
+-- empty and events.board_attempt_id/occurred_at are nullable, so migration 042
+-- does not rewrite or infer historical attempts. `completion_event_id` is an
+-- auditable bigint pointer without an FK: events points back to board_attempts,
+-- and a second FK would create an unnecessary cycle in finalization order.
+-- See db/042 for the full preflight and post-apply verification queries.
+create table if not exists board_attempts (
+  id                  text primary key,
+  student_id          text        not null references students(id),
+  course_id           bigint      not null references courses(id),
+  session_id          text        not null,
+  game_type           text        not null,
+  client_round        int         not null,
+  board_ordinal       int         not null,
+  board_id            text,
+  served_item_ids     text[]      not null default '{}'::text[],
+  shuffle_seed        bigint,
+  current_token_nonce text        not null,
+  anchor_nonce        text        not null,
+  mode                text,
+  lever               text,
+  difficulty_level    int,
+  time_limit          int,
+  opened_at           timestamptz not null default now(),
+  expires_at          timestamptz not null,
+  last_activity_at    timestamptz not null default now(),
+  state               text        not null default 'open',
+  finalization_id     text,
+  terminal_reason     text,
+  terminal_source     text,
+  terminal_at         timestamptz,
+  completion_event_id bigint,   -- deliberately not an FK; see above
+
+  constraint board_attempts_game_type_check
+    check (game_type in ('match', 'connections', 'crossword')),
+  constraint board_attempts_client_round_check
+    check (client_round > 0),
+  constraint board_attempts_board_ordinal_check
+    check (board_ordinal > 0),
+  constraint board_attempts_lever_check
+    check (lever is null or lever in ('adaptive', 'time', 'none', 'unresolved')),
+  constraint board_attempts_difficulty_level_check
+    check (difficulty_level is null or difficulty_level between 1 and 5),
+  constraint board_attempts_time_limit_check
+    check (time_limit is null or time_limit >= 0),
+  constraint board_attempts_expiry_check
+    check (expires_at > opened_at),
+  constraint board_attempts_activity_check
+    check (last_activity_at >= opened_at),
+  constraint board_attempts_state_check
+    check (state in ('open', 'finalizing', 'closed')),
+  -- Operational attempt lifecycle only: a normal Match submit is
+  -- `submitted`. events_terminal_reason_check remains unchanged, and the
+  -- corresponding Match event row continues to store NULL.
+  constraint board_attempts_terminal_reason_check
+    check (terminal_reason is null or terminal_reason in ('submitted', 'solved', 'budget', 'abandoned')),
+  constraint board_attempts_terminal_source_check
+    check (terminal_source is null or terminal_source in ('client', 'pagehide', 'expiry', 'superseded')),
+  constraint board_attempts_finalization_state_check
+    check (
+      (state = 'open' and finalization_id is null)
+      or (state in ('finalizing', 'closed') and finalization_id is not null)
+    ),
+  constraint board_attempts_terminal_state_check
+    check (
+      (
+        state in ('open', 'finalizing')
+        and terminal_reason is null
+        and terminal_source is null
+        and terminal_at is null
+        and completion_event_id is null
+      )
+      or (
+        state = 'closed'
+        and terminal_reason is not null
+        and terminal_source is not null
+        and terminal_at is not null
+        and completion_event_id is not null
+      )
+    )
+);
+
+-- Logical serve-request idempotency only; board_attempts.id remains the
+-- server-owned terminal identity.
+create unique index if not exists board_attempts_identity_uidx
+  on board_attempts (student_id, session_id, game_type, client_round, board_ordinal);
+
+create unique index if not exists board_attempts_current_token_nonce_uidx
+  on board_attempts (current_token_nonce);
+
+create unique index if not exists board_attempts_anchor_nonce_uidx
+  on board_attempts (anchor_nonce);
+
+create index if not exists board_attempts_open_expiry_idx
+  on board_attempts (expires_at)
+  where state = 'open';
+
+alter table events
+  add column if not exists board_attempt_id text references board_attempts(id),
+  add column if not exists occurred_at timestamptz;
+
+create unique index if not exists events_board_attempt_complete_uidx
+  on events (board_attempt_id)
+  where event_type = 'board_complete' and board_attempt_id is not null;
+
+create unique index if not exists events_board_attempt_round_stop_uidx
+  on events (board_attempt_id)
+  where event_type = 'round_stop' and board_attempt_id is not null;
+
 -- Enrollments: maps students to courses and carries BOTH experimental factors.
 --
 -- The design is a 2x2 factorial as of 31 Aug 2026 (DECISIONS.md, "The experimental

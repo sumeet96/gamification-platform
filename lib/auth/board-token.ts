@@ -82,6 +82,10 @@ export interface BoardTokenPayload {
   // back is not "trusting the client", it is trusting this route's own
   // earlier, already-verified assertion.
   courseId?: string
+  // Board attempts are server-side state. Match stamps this opaque id into
+  // tokens so submit and the terminal-event route can bind a browser request
+  // to one server-created attempt without trusting a client-supplied round.
+  attemptId?: string
 }
 
 /** Issue a signed token binding a board to the item ids actually served, the
@@ -110,11 +114,13 @@ export function issueBoardToken(
   boardId?: string,
   gameType?: string,
   iatOverride?: number,
-  courseId?: string
+  courseId?: string,
+  attemptId?: string,
+  nonceOverride?: string
 ): string {
   const payload: BoardTokenPayload = {
     itemIds: [...itemIds].sort(),
-    nonce: randomBytes(16).toString('base64url'),
+    nonce: nonceOverride ?? randomBytes(16).toString('base64url'),
     studentId,
     iat: iatOverride ?? Math.floor(Date.now() / 1000),
     difficultyHonored,
@@ -125,6 +131,7 @@ export function issueBoardToken(
     boardId,
     gameType,
     courseId,
+    attemptId,
   }
   return signPayload(payload)
 }
@@ -145,6 +152,7 @@ export function readBoardToken(token: string | undefined | null): BoardTokenPayl
     (payload?.boardId !== undefined && typeof payload.boardId !== 'string') ||
     (payload?.gameType !== undefined && typeof payload.gameType !== 'string') ||
     (payload?.courseId !== undefined && typeof payload.courseId !== 'string')
+    || (payload?.attemptId !== undefined && typeof payload.attemptId !== 'string')
   ) {
     return null
   }

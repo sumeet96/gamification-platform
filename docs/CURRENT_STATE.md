@@ -1,4 +1,4 @@
-# Current state — 10 September 2026
+# Current state — 16 September 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
 
@@ -13,13 +13,21 @@ request hangs. Match, Connections and Crossword return to setup with accurate te
 copy. Every client validates the render-critical success payload before gameplay.
 Specification and evidence: `docs/architecture/serving-failure-recovery.md`.
 
-**Abandoned boards are now recorded everywhere, and it is live.** Match previously wrote NO scoring
+**Abandoned boards are now recorded everywhere except a mobile OS tab kill, and the foundation for
+that remaining case is committed.** Match previously wrote NO scoring
 row when a student left a board — the board vanished from the event log, which is the research
 deliverable. Two packages closed that: `be057f7` (Gap A, the header Exit button) and `ef909a9`
 (Gap B, tab close / refresh / browser Back, via a new `lib/game/use-abandon-on-pagehide.ts`). All
 four exit paths across all three board games now write exactly one scoring row plus one `round_stop`.
 An abandoned MATCH board scores net zero and is excluded from student-facing statistics; connections
 and crossword keep what the student genuinely earned. That difference is deliberate — see "Decisions".
+
+`db/042_add_stale_board_expiry.sql` adds the intentionally empty, server-owned `board_attempts`
+lifecycle record and nullable event links needed to close the mobile-kill gap without treating a
+client round number as a terminal identity. It has **not been applied or wired into serve, scoring,
+or cron routes yet**: no stale board currently expires server-side. The next package must finish the
+three game-specific finalizers and serialize progress writes against them before applying migration
+042. The rejected partial finalizer was removed rather than risk score corruption.
 
 **The quiz no longer over-promises.** `3fc3377` added `GET /api/questions/count` so the setup screen
 shows `min(nominal, servable)` instead of the nominal 20. Three other carried-over items were settled
@@ -53,12 +61,16 @@ again the moment one does:** run `npx neonctl deploy` BEFORE `git push`.
 
 ## In progress right now
 
-**Application work is not interrupted.** The serving-failure package went
+**Application work is paused at a safe stale-board-expiry foundation.** The serving-failure package went
 design challenge → implementation → browser verification → adversarial review → fixes →
 second review → full gates. Final gates are 806/806 tests, clean standalone TypeScript,
 clean production build and clean diff check. The completed reviewer found no answer-key,
 scoring-authority, course-scope or token/marker weakening. A separate Sol security agent
 hit the account usage limit and produced no review; do not claim one from it.
+
+Migration 042's static contracts and the board-token extension passed targeted tests; the full suite
+passed **806/806**, and standalone TypeScript passed. There is no browser or live-Neon validation for
+this incomplete package, and migration 042 must not be applied merely to test its DDL.
 
 ### Operational recipes that cost real time to learn — reuse, do not rediscover
 
