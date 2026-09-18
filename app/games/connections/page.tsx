@@ -140,11 +140,11 @@ export default function ConnectionsGame() {
 
   // ---- Board fetch -----------------------------------------------------
 
-  async function fetchBoard(round: number) {
+  async function fetchBoard(round: number, boardOrdinal: number) {
     setPhase('loading')
     setBoardError(null)
     try {
-      const params = new URLSearchParams({ session_id: sessionId })
+      const params = new URLSearchParams({ session_id: sessionId, round: String(round), board_ordinal: String(boardOrdinal) })
       const res = await fetch(`/api/connections/board?${params.toString()}`)
       const data = await res.json() as {
         ok?: unknown; error?: unknown; retryable?: unknown
@@ -206,7 +206,7 @@ export default function ConnectionsGame() {
       event_type: 'round_start', game_type: CONNECTIONS_GAME_ID,
       mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever, round: nextRoundNo,
     })
-    void fetchBoard(nextRoundNo)
+    void fetchBoard(nextRoundNo, 1)
   }
 
   function startRound() {
@@ -238,17 +238,12 @@ export default function ConnectionsGame() {
   //
   // Shared by every exit path (Exit button, tab close/refresh, browser Back,
   // any client-side navigation) via useAbandonOnPagehide below -- this is the
-  // one implementation, not a copy kept in sync by hand. `abandonRound` is
-  // real and not "pointless once unloading": it emits round_stop (lib/game/
-  // game-context.tsx -> logEvent.ts), which already fires
-  // fetch('/api/events', { keepalive: true }) with no preceding await, so
-  // it's exactly as durable as the board abandon-submit below.
+  // one implementation, not a copy kept in sync by hand. The completion
+  // finalizer owns BOTH terminal rows now: clients must not independently
+  // emit round_stop, or a pagehide race would create an unlinked duplicate.
   function abandonInFlightBoard() {
     if (phase === 'playing' && board) {
       void completeBoard('abandoned', { keepalive: true })
-    }
-    if (roundNo > 0) {
-      abandonRound(roundNo, { game_type: CONNECTIONS_GAME_ID, mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever })
     }
   }
 
@@ -475,7 +470,7 @@ export default function ConnectionsGame() {
     if (roundTotals.boardsPlayed >= BOARDS_PER_ROUND) {
       finishRound()
     } else {
-      void fetchBoard(roundNo)
+      void fetchBoard(roundNo, roundTotals.boardsPlayed + 1)
     }
   }
 

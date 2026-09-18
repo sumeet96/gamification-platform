@@ -1215,6 +1215,17 @@ create table if not exists board_attempts (
   lever               text,
   difficulty_level    int,
   time_limit          int,
+  -- db/043: immutable, versioned game-specific answer mapping, board
+  -- geometry and serve-time scoring constants. Server-only; never serialize.
+  scoring_snapshot    jsonb       not null,
+  snapshot_version    int         not null default 1,
+  -- Latest fully acknowledged snapshot in board_attempt_progress. Progress
+  -- contents may change (placements/removals); this counter only increases.
+  current_progress_version int    not null default 0,
+  -- Auditable links to the issue/serve rows created atomically with this
+  -- attempt. No outbound FK, matching completion_event_id's cycle rationale.
+  token_event_id      bigint      not null,
+  serve_event_id      bigint      not null,
   opened_at           timestamptz not null default now(),
   expires_at          timestamptz not null,
   last_activity_at    timestamptz not null default now(),
@@ -1224,6 +1235,7 @@ create table if not exists board_attempts (
   terminal_source     text,
   terminal_at         timestamptz,
   completion_event_id bigint,   -- deliberately not an FK; see above
+  round_stop_event_id bigint,   -- required only for abandoned/expired terminals
 
   constraint board_attempts_game_type_check
     check (game_type in ('match', 'connections', 'crossword')),
@@ -1243,6 +1255,19 @@ create table if not exists board_attempts (
     check (last_activity_at >= opened_at),
   constraint board_attempts_state_check
     check (state in ('open', 'finalizing', 'closed')),
+  -- db/043 supersedes the rejected intermediate-state sketch without
+  -- destructively replacing migration 042's already-applied CHECK.
+  constraint board_attempts_no_finalizing_check
+    check (state <> 'finalizing'),
+  constraint board_attempts_snapshot_check
+    check (
+      jsonb_typeof(scoring_snapshot) = 'object'
+      and snapshot_version = 1
+      and scoring_snapshot ->> 'gameType' = game_type
+      and scoring_snapshot ->> 'schemaVersion' = snapshot_version::text
+    ),
+  constraint board_attempts_progress_version_check
+    check (current_progress_version >= 0),
   -- Operational attempt lifecycle only: a normal Match submit is
   -- `submitted`. events_terminal_reason_check remains unchanged, and the
   -- corresponding Match event row continues to store NULL.
@@ -1271,6 +1296,17 @@ create table if not exists board_attempts (
         and terminal_at is not null
         and completion_event_id is not null
       )
+    ),
+  constraint board_attempts_lifecycle_event_links_check
+    check (
+      (state = 'open' and round_stop_event_id is null)
+      or (
+        state = 'closed'
+        and (
+          (terminal_reason = 'abandoned' and round_stop_event_id is not null)
+          or (terminal_reason <> 'abandoned' and round_stop_event_id is null)
+        )
+      )
     )
 );
 
@@ -1289,6 +1325,11 @@ create index if not exists board_attempts_open_expiry_idx
   on board_attempts (expires_at)
   where state = 'open';
 
+-- db/043: rotated client telemetry cannot create a parallel live board.
+create unique index if not exists board_attempts_one_open_uidx
+  on board_attempts (student_id, course_id, game_type)
+  where state = 'open';
+
 alter table events
   add column if not exists board_attempt_id text references board_attempts(id),
   add column if not exists occurred_at timestamptz;
@@ -1300,6 +1341,105 @@ create unique index if not exists events_board_attempt_complete_uidx
 create unique index if not exists events_board_attempt_round_stop_uidx
   on events (board_attempt_id)
   where event_type = 'round_stop' and board_attempt_id is not null;
+
+create unique index if not exists events_board_attempt_token_uidx
+  on events (board_attempt_id)
+  where event_type = 'board_token_issued' and board_attempt_id is not null;
+
+create unique index if not exists events_board_attempt_served_uidx
+  on events (board_attempt_id)
+  where event_type = 'board_served' and board_attempt_id is not null;
+
+-- db/043: every acknowledged Match placement state, Connections derived
+-- state, or Crossword grid state is immutable at its version and linked to a
+-- server-authored board_progress event. The attempt's counter is the hot-path
+-- latest-version pointer; history stays available for audit/reconstruction.
+create table if not exists board_attempt_progress (
+  attempt_id      text        not null references board_attempts(id),
+  version         int         not null,
+  snapshot        jsonb       not null,
+  event_id        bigint      not null references events(id),
+  acknowledged_at timestamptz not null default now(),
+
+  primary key (attempt_id, version),
+  constraint board_attempt_progress_version_check check (version > 0),
+  constraint board_attempt_progress_snapshot_check
+    check (jsonb_typeof(snapshot) = 'object')
+);
+
+create unique index if not exists board_attempt_progress_event_uidx
+  on board_attempt_progress (event_id);
+
+-- db/043: freeze everything that can change how a served board is rendered,
+-- validated or scored. Lifecycle/progress counters and terminal audit fields
+-- remain writable through their serialized CTEs.
+create or replace function reject_board_attempt_snapshot_mutation()
+returns trigger
+language plpgsql
+as $$
+begin
+  if new.student_id is distinct from old.student_id
+    or new.course_id is distinct from old.course_id
+    or new.session_id is distinct from old.session_id
+    or new.game_type is distinct from old.game_type
+    or new.client_round is distinct from old.client_round
+    or new.board_ordinal is distinct from old.board_ordinal
+    or new.board_id is distinct from old.board_id
+    or new.served_item_ids is distinct from old.served_item_ids
+    or new.scoring_snapshot is distinct from old.scoring_snapshot
+    or new.snapshot_version is distinct from old.snapshot_version
+    or new.shuffle_seed is distinct from old.shuffle_seed
+    or new.current_token_nonce is distinct from old.current_token_nonce
+    or new.anchor_nonce is distinct from old.anchor_nonce
+    or new.mode is distinct from old.mode
+    or new.lever is distinct from old.lever
+    or new.difficulty_level is distinct from old.difficulty_level
+    or new.time_limit is distinct from old.time_limit
+    or new.opened_at is distinct from old.opened_at
+    or new.expires_at is distinct from old.expires_at
+    or new.token_event_id is distinct from old.token_event_id
+    or new.serve_event_id is distinct from old.serve_event_id
+  then
+    raise exception 'board attempt identity, expiry and scoring snapshot are immutable';
+  end if;
+  return new;
+end;
+$$;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_trigger
+    where tgname = 'board_attempts_snapshot_immutable'
+      and tgrelid = 'board_attempts'::regclass
+  ) then
+    create trigger board_attempts_snapshot_immutable
+    before update on board_attempts
+    for each row execute function reject_board_attempt_snapshot_mutation();
+  end if;
+end $$;
+
+create or replace function reject_board_attempt_progress_mutation()
+returns trigger
+language plpgsql
+as $$
+begin
+  raise exception 'acknowledged board progress is immutable';
+end;
+$$;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_trigger
+    where tgname = 'board_attempt_progress_immutable'
+      and tgrelid = 'board_attempt_progress'::regclass
+  ) then
+    create trigger board_attempt_progress_immutable
+    before update or delete on board_attempt_progress
+    for each row execute function reject_board_attempt_progress_mutation();
+  end if;
+end $$;
 
 -- Enrollments: maps students to courses and carries BOTH experimental factors.
 --

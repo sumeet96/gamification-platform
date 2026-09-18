@@ -102,9 +102,9 @@ test('all five serving routes preserve typed course failures and explicit infras
   const expectedCalls: Record<string, number> = {
     'app/api/questions/route.ts': 2,
     'app/api/word/question/route.ts': 7,
-    'app/api/match/board/route.ts': 4,
-    'app/api/connections/board/route.ts': 5,
-    'app/api/crossword/board/route.ts': 6,
+    'app/api/match/board/route.ts': 3,
+    'app/api/connections/board/route.ts': 4,
+    'app/api/crossword/board/route.ts': 5,
   }
 
   for (const [relativePath, expected] of Object.entries(expectedCalls)) {

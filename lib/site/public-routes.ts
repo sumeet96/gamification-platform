@@ -41,6 +41,9 @@ export const PUBLIC_API_ROUTES = [
   '/api/auth/login',
   '/api/auth/signup',
   '/api/auth/logout',
+  // Vercel cannot carry a student session. The handler independently requires
+  // CRON_SECRET Bearer authentication before it can inspect any attempt.
+  '/api/cron/stale-board-expiry',
 ] as const
 
 const authPages: readonly string[] = AUTH_PAGES

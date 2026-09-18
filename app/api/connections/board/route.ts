@@ -1,10 +1,12 @@
 import { randomInt } from 'node:crypto'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
-import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
+import { issueBoardToken } from '@/lib/auth/board-token'
 import { shuffleBoardTiles, type ConnectionsTile } from '@/lib/games/connections'
 import { selectConnectionsBoard, type EligibleConnectionsBoard } from '@/lib/games/connections-board-select'
+import { getGame, type PartitionBoardPoints } from '@/lib/games/registry'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
+import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt } from '@/lib/games/board-attempt'
 
 // GET /api/connections/board -- serves one Connections board (package A5).
 // Mirrors app/api/match/board/route.ts's structure closely: least-recently-
@@ -39,6 +41,13 @@ export async function GET(req: Request) {
   const { searchParams } = new URL(req.url)
   const sessionId = searchParams.get('session_id')
   if (!sessionId) return Response.json({ ok: false, error: 'missing session_id' }, { status: 400 })
+  const roundParam = searchParams.get('round')
+  const ordinalParam = searchParams.get('board_ordinal')
+  if (!isBoardOrdinal(roundParam) || !isBoardOrdinal(ordinalParam)) {
+    return Response.json({ ok: false, error: 'missing or invalid board identity' }, { status: 400 })
+  }
+  const round = Number(roundParam)
+  const boardOrdinal = Number(ordinalParam)
 
   const sql = getSql()
   if (!sql) {
@@ -66,6 +75,22 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
   }
   const courseId = course.courseId
+
+  // Replay a live attempt before reading approval-gated authoring tables.
+  // A board already served remains scoreable even if an instructor retires a
+  // member while the student is working.
+  const openAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'connections' })
+  if (openAttempt && !isAttemptExpired(openAttempt) && openAttempt.scoringSnapshot.gameType === 'connections') {
+    const snapshot = openAttempt.scoringSnapshot
+    const tilesById = new Map(snapshot.groups.flatMap((group) => group.members.map((member) => [member.contentItemId, member] as const)))
+    const tiles = snapshot.tileOrder.map((id) => tilesById.get(id)).filter((tile): tile is { contentItemId: string; text: string } => tile !== undefined)
+    if (tiles.length !== 16) return Response.json({ ok: false, error: 'failed to load board' }, { status: 500 })
+    const boardToken = issueBoardToken(openAttempt.servedItemIds, student.id, false, snapshot.boardId, 'connections', Math.floor(openAttempt.openedAt.getTime() / 1000), courseId, openAttempt.id, openAttempt.currentTokenNonce)
+    return Response.json({ ok: true, tiles, boardToken, difficultyHonored: false, boardId: snapshot.boardId })
+  }
+  if (openAttempt && isAttemptExpired(openAttempt)) {
+    return Response.json({ ok: false, error: 'previous board expired', expired: true }, { status: 409 })
+  }
 
   let allBoards: EligibleConnectionsBoard[]
   try {
@@ -180,13 +205,6 @@ export async function GET(req: Request) {
   // client, but the route must still SEND it, not silently rely on the
   // client's own default.
   const difficultyHonored = false
-  const boardToken = issueBoardToken(allItemIds, student.id, difficultyHonored, selection.boardId)
-  const nonce = readBoardToken(boardToken)?.nonce
-  if (!nonce) {
-    console.error('connections/board: freshly issued token failed to decode, refusing to serve it')
-    return Response.json({ ok: false, error: 'failed to issue board' }, { status: 500 })
-  }
-
   // FIX 1 (A5 adversarial review): the seed MUST NOT be derivable from
   // anything the client can see. It used to be sha256(nonce) -- and the
   // nonce rides the boardToken in plaintext base64url JSON (signed, not
@@ -213,6 +231,30 @@ export async function GET(req: Request) {
     seed
   )
 
+  const groups = [...new Map(rows.map((row) => [row.group_id, {
+    groupId: row.group_id,
+    label: row.group_label,
+    ordinal: row.group_ordinal,
+    members: rows.filter((member) => member.group_id === row.group_id)
+      .map((member) => ({ contentItemId: member.content_item_id, text: member.tile_text })),
+  }])).values()]
+  const attempt = await createBoardAttempt(sql, {
+    studentId: student.id, courseId, sessionId, gameType: 'connections', round, boardOrdinal,
+    boardId: selection.boardId, itemIds: allItemIds, shuffleSeed: seed, mode: null, lever: 'none',
+    scoringSnapshot: {
+      schemaVersion: 1, gameType: 'connections', boardId: selection.boardId, groups,
+      tileOrder: tiles.map((tile) => tile.contentItemId), points: getGame('connections').points as PartitionBoardPoints,
+    },
+  })
+  if (!attempt || attempt.scoringSnapshot.gameType !== 'connections') {
+    return Response.json({ ok: false, error: 'failed to create board attempt' }, { status: 409 })
+  }
+  const snapshot = attempt.scoringSnapshot
+  const tilesById = new Map(snapshot.groups.flatMap((group) => group.members.map((member) => [member.contentItemId, member] as const)))
+  const servedTiles = snapshot.tileOrder.map((id) => tilesById.get(id)).filter((tile): tile is { contentItemId: string; text: string } => tile !== undefined)
+  if (servedTiles.length !== 16) return Response.json({ ok: false, error: 'failed to load board' }, { status: 500 })
+  const boardToken = issueBoardToken(attempt.servedItemIds, student.id, difficultyHonored, snapshot.boardId, 'connections', Math.floor(attempt.openedAt.getTime() / 1000), undefined, attempt.id, attempt.currentTokenNonce)
+
   // Two server-only marker/log rows, same split match uses (board_token_issued
   // for the security supersession check; board_served is Connections' own
   // addition, §7 of the brief, carrying board_id + the shuffle seed). Both
@@ -221,30 +263,9 @@ export async function GET(req: Request) {
   // a first-class bigint column (db/011, amended in place before this
   // migration was ever applied) -- it does NOT ride in submitted_text; see
   // db/011's header for why that first draft was rejected.
-  try {
-    // courseId is guaranteed non-null here -- the course-scoping check above
-    // already returns 409 when it can't be resolved, before this point is
-    // ever reached. events.course_id (db/031-in-flight).
-    await sql`
-      insert into events
-        (session_id, student_id, course_id, event_type, game_type, question_id)
-      values
-        (${sessionId}, ${student.id}, ${courseId}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE}, 'connections', ${nonce})
-    `
-    await sql`
-      insert into events
-        (session_id, student_id, course_id, event_type, game_type, question_id, board_id, shuffle_seed, adapt_granularity)
-      values
-        (${sessionId}, ${student.id}, ${courseId}, 'board_served', 'connections', ${nonce}, ${selection.boardId}, ${seed}, 'board')
-    `
-  } catch (err) {
-    console.error('connections/board: failed to record issued-token/board_served marker', err)
-    return serviceUnavailable()
-  }
-
   return Response.json({
     ok: true,
-    tiles: tiles.map((t) => ({ contentItemId: t.contentItemId, text: t.text })),
+    tiles: servedTiles,
     boardToken,
     difficultyHonored,
     // FIX 6 (A5 review): the plain board id, not secret -- it does not reveal
@@ -253,6 +274,6 @@ export async function GET(req: Request) {
     // that event can actually be joined back to a board (see
     // app/api/events/route.ts and app/games/connections/page.tsx's
     // reportAmbiguous()).
-    boardId: selection.boardId,
+    boardId: snapshot.boardId,
   })
 }

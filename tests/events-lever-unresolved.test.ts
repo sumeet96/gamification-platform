@@ -143,9 +143,14 @@ test('resolveActiveEnrollment returns { ok: false, reason: "error" } only after 
 
 const ROUND_BASED_ROUTES: Array<{ path: string; leverVar: string; timeLimitVar: string }> = [
   { path: 'app/api/answer/route.ts', leverVar: 'serverLever', timeLimitVar: 'serverTimeLimit' },
-  { path: 'app/api/match/submit/route.ts', leverVar: 'lever', timeLimitVar: 'timeLimit' },
   { path: 'app/api/word/answer/route.ts', leverVar: 'lever', timeLimitVar: 'timeLimit' },
 ]
+
+test('Match finalization uses the immutable serve-time lever and time-limit snapshot', () => {
+  const src = readFileSync('app/api/match/submit/route.ts', 'utf8')
+  assert.match(src, /select completion_event_id,session_id,student_id,course_id,'board_complete','match',mode,lever/)
+  assert.match(src, /difficulty_level,time_limit/)
+})
 
 for (const { path, leverVar, timeLimitVar } of ROUND_BASED_ROUTES) {
   const src = readFileSync(path, 'utf8')
@@ -207,6 +212,6 @@ test("app/api/crossword/submit/route.ts: unlike the other three, time_limit is N
   const armResultDecl = src.indexOf('const boardCompleteArmResult = await getCurrentStudentArmResult()')
   assert.ok(timeLimitDecl !== -1 && armResultDecl !== -1)
   assert.ok(timeLimitDecl < armResultDecl, 'timeLimitSeconds must be resolved independently of, and before, the arm-lookup result')
-  const insertMatch = src.match(/\$\{grading\.notAttempted\}, \$\{timeLimitSeconds\}, \$\{timeTakenMs\}/)
+  const insertMatch = src.match(/timeLimit: timeLimitSeconds, clientElapsed: timeTakenMs/)
   assert.ok(insertMatch, 'the board_complete insert must write the unconditioned timeLimitSeconds, never a value gated on the arm lookup')
 })

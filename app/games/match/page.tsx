@@ -34,7 +34,7 @@ interface ClueItem { itemId: string; clue: string }
 // FIX 1: `boardToken` is the server-signed claim over this exact board (issued
 // by GET /api/match/board) -- it rides along with the board data and is sent
 // back verbatim on submit. Never generated or altered client-side.
-interface BoardData { clues: ClueItem[]; terms: string[]; boardToken: string }
+interface BoardData { clues: ClueItem[]; terms: string[]; boardToken: string; progressVersion: number }
 interface PairResult { itemId: string; correct: boolean; submitted: string | null; term: string }
 // FIX 10: a bank tile's identity is this synthetic `id`, assigned once at
 // fetch time -- NOT the term string. Two content_items rows can legitimately
@@ -79,7 +79,7 @@ const EMPTY_TOTALS: RoundTotals = {
 export default function MatchGame() {
   const router = useRouter()
   const {
-    getConfig, session, sessionId, studentId, setConfig,
+    getConfig, session, sessionId, setConfig,
     recordRound, registerContinue, announceRoundOffer, emit, abandonRound,
   } = useGame()
   // FIX 5 (A5 review): only a config this game's own setup screen set,
@@ -119,6 +119,10 @@ export default function MatchGame() {
   const [roundNo, setRoundNo] = useState(0)
   const [timeLeft, setTimeLeft] = useState(0)
   const [boardError, setBoardError] = useState<string | null>(null)
+  // Match progress is durable server state, not a client-side terminal
+  // payload. Every placement queues a complete, validated snapshot against
+  // this version; a terminal action only names the signed board attempt.
+  const [placementSyncError, setPlacementSyncError] = useState<string | null>(null)
   // FIX 9: bumped whenever a board submit fails so the countdown-timer effect
   // (deps below) is forced to re-run and re-arm a fresh interval. Without
   // this, a failed submit leaves `phase` unchanged, no other dep changes, and
@@ -132,6 +136,9 @@ export default function MatchGame() {
   // total, mirroring app/quiz/page.tsx's `round.net`. A ref because it must be
   // read synchronously inside submitBoard, not one render behind a setState.
   const roundNetRef = useRef(0)
+  const progressVersionRef = useRef(0)
+  const placementQueueRef = useRef<Promise<void>>(Promise.resolve())
+  const placementSyncErrorRef = useRef(false)
 
   const isTime = config?.lever === 'time'
 
@@ -144,7 +151,7 @@ export default function MatchGame() {
   // state -- beginRound computes the round number locally before that state
   // update has committed either, so reading state here could serve the wrong
   // round's exclusion set (FIX 1c).
-  async function fetchBoard(cfg: GameConfig, state: LeverState, round: number) {
+  async function fetchBoard(cfg: GameConfig, state: LeverState, round: number, boardOrdinal: number) {
     setPhase('loading')
     setBoardError(null)
     // FIX 4: match is board-grained, not item-grained -- pass the 'board'
@@ -152,11 +159,11 @@ export default function MatchGame() {
     // sized for six placements, not one MCQ.
     const { difficulty, timeLimit } = resolveLever(cfg, state, 'board')
     try {
-      const params = new URLSearchParams({ difficulty: String(difficulty), session_id: sessionId, round: String(round) })
+      const params = new URLSearchParams({ difficulty: String(difficulty), session_id: sessionId, round: String(round), board_ordinal: String(boardOrdinal) })
       const res = await fetch(`/api/match/board?${params.toString()}`)
       const data = await res.json() as {
         ok?: unknown; error?: unknown; retryable?: unknown
-        clues?: unknown; terms?: unknown; boardToken?: unknown; difficultyHonored?: unknown
+        clues?: unknown; terms?: unknown; boardToken?: unknown; difficultyHonored?: unknown; progressVersion?: unknown
       }
       const responseKind = classifyServeResponse(
         res.status,
@@ -186,7 +193,19 @@ export default function MatchGame() {
       const clues: ClueItem[] = data.clues as ClueItem[]
       const terms: string[] = data.terms as string[]
       const boardToken: string = data.boardToken as string
-      setBoard({ clues, terms, boardToken })
+      if (!Number.isInteger(data.progressVersion) || (data.progressVersion as number) < 0) {
+        console.error('match: board response missing progress version')
+        setBoardError('Boards are temporarily unavailable. Please try again.')
+        abandonRound(round, { game_type: MATCH_GAME_ID, mode: cfg.mode, lever: cfg.lever })
+        setPhase('setup')
+        return
+      }
+      const progressVersion = data.progressVersion as number
+      setBoard({ clues, terms, boardToken, progressVersion })
+      progressVersionRef.current = progressVersion
+      placementQueueRef.current = Promise.resolve()
+      placementSyncErrorRef.current = false
+      setPlacementSyncError(null)
       // Only ever true once the route actually exposes selectBoard's
       // difficultyHonored decision -- absent or non-boolean defaults to
       // false and the Level badge stays hidden, never a client-side guess.
@@ -223,7 +242,7 @@ export default function MatchGame() {
       event_type: 'round_start', game_type: MATCH_GAME_ID, mode: cfg.mode, lever: cfg.lever,
       round: nextRoundNo, difficulty_level: resolveLever(cfg, startState, 'board').difficulty,
     })
-    void fetchBoard(cfg, startState, nextRoundNo)
+    void fetchBoard(cfg, startState, nextRoundNo, 1)
   }
 
   function startRound() {
@@ -345,6 +364,57 @@ export default function MatchGame() {
 
   // ---- Board submit --------------------------------------------------------
 
+  /**
+   * Serialise snapshots locally as well as versioning them on the server. A
+   * click can move two slots at once; sending the complete next placement map
+   * means the server can validate the board as a legal partial bijection and
+   * expiry can honestly grade the last acknowledgement. The queue also keeps
+   * a fast sequence of clicks from turning network reordering into a stale
+   * write.
+   */
+  function acknowledgePlacements(nextPlacements: Record<string, string | null>) {
+    const boardToken = board?.boardToken
+    if (!boardToken) return
+    const snapshot = { ...nextPlacements }
+    const send = async () => {
+      const res = await fetch('/api/match/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        keepalive: true,
+        body: JSON.stringify({
+          action: 'progress',
+          board_token: boardToken,
+          progress_version: progressVersionRef.current + 1,
+          placements: snapshot,
+        }),
+      })
+      const data = await res.json() as { ok?: unknown; progressVersion?: unknown; error?: unknown }
+      if (!res.ok || data.ok !== true || !Number.isInteger(data.progressVersion) || (data.progressVersion as number) < 0) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'placement acknowledgement failed')
+      }
+      progressVersionRef.current = data.progressVersion as number
+      setBoard((current) => current && current.boardToken === boardToken
+        ? { ...current, progressVersion: progressVersionRef.current }
+        : current)
+      placementSyncErrorRef.current = false
+      setPlacementSyncError(null)
+    }
+    placementQueueRef.current = placementQueueRef.current.then(send, send).catch((error: unknown) => {
+      console.error('match: placement acknowledgement failed', error)
+      placementSyncErrorRef.current = true
+      setPlacementSyncError('Your latest placement has not saved yet. Make another move or try submitting again.')
+    })
+  }
+
+  async function awaitPlacementAcknowledgements(): Promise<boolean> {
+    // A transient failure leaves the server with an older snapshot. Requeueing
+    // the complete current map gives an explicit Submit a safe retry without
+    // ever treating unsaved browser state as scoreable.
+    if (placementSyncErrorRef.current) acknowledgePlacements(placements)
+    await placementQueueRef.current
+    return !placementSyncErrorRef.current
+  }
+
   // `trigger` (FIX 1) distinguishes WHY this submit fired, not just whether it
   // failed: 'timeout' means the countdown reached zero and force-submitted;
   // 'manual' means the student clicked Submit (or hit Retry on the FIX 1
@@ -366,12 +436,15 @@ export default function MatchGame() {
     commitGuardRef.current = true
     if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null }
     setSubmitting(true)
-    const elapsed = Date.now() - boardStartRef.current
-    // FIX 4: same 'board' profile as fetchBoard -- this must resolve to the
-    // exact timeLimit the board was actually served with, so time_limit below
-    // reflects reality rather than a per-item number.
-    const { difficulty, timeLimit } = resolveLever(cfg, state, 'board')
     try {
+      // An explicit exit finalises the last server-acknowledged snapshot. It
+      // cannot manufacture a terminal placement payload while the document is
+      // unloading. An ordinary submit waits for the queue, so its result and
+      // the expiry worker grade the same version.
+      if (opts?.terminalReason !== 'abandoned' && !await awaitPlacementAcknowledgements()) {
+        setTimerResetKey((k) => k + 1)
+        return
+      }
       const res = await fetch('/api/match/submit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -387,21 +460,9 @@ export default function MatchGame() {
         // FIX 1: board_token is the server-signed claim from THIS board's
         // fetch -- submit rejects anything that doesn't match it.
         body: JSON.stringify({
-          session_id: sessionId,
-          client_student_id: studentId ?? undefined,
+          action: opts?.terminalReason === 'abandoned' ? 'abandon' : 'submit',
           board_token: board.boardToken,
-          round: roundNo,
-          // FIX 5: the ordinal of the board this call completes (1-indexed),
-          // not the count before it -- see the matching comment in submit/route.ts.
-          boards_completed: roundTotals.boardsPlayed + 1,
-          submission: placements,
-          mode: cfg.mode,
-          lever: cfg.lever,
-          difficulty_level: difficulty,
-          time_limit: timeLimit,
-          round_net_before: roundNetRef.current,
-          time_taken_ms: elapsed,
-          ...(opts?.terminalReason ? { terminal_reason: opts.terminalReason } : {}),
+          progress_version: progressVersionRef.current + 1,
         }),
       })
       // Fire-and-forget: exitMidRound is navigating away regardless of what
@@ -439,9 +500,9 @@ export default function MatchGame() {
         totalPairs: t.totalPairs + result.total,
         boardsPlayed: t.boardsPlayed + 1,
         boardsSucceeded: t.boardsSucceeded + (succeeded ? 1 : 0),
-        peakDifficulty: Math.max(t.peakDifficulty, difficulty),
+        peakDifficulty: Math.max(t.peakDifficulty, state.difficulty),
         bestTimeMs: succeeded && cfg.lever === 'time'
-          ? (t.bestTimeMs == null ? elapsed : Math.min(t.bestTimeMs, elapsed))
+          ? (t.bestTimeMs == null ? Date.now() - boardStartRef.current : Math.min(t.bestTimeMs, Date.now() - boardStartRef.current))
           : t.bestTimeMs,
       }))
       // The lever fires BETWEEN boards, not between pairs -- one call here,
@@ -541,7 +602,7 @@ export default function MatchGame() {
     if (roundTotals.boardsPlayed >= BOARDS_PER_ROUND) {
       finishRound()
     } else {
-      void fetchBoard(config, leverState, roundNo)
+      void fetchBoard(config, leverState, roundNo, roundTotals.boardsPlayed + 1)
     }
   }
 
@@ -563,11 +624,10 @@ export default function MatchGame() {
     if (selected.source === 'slot' && selected.itemId === itemId) { setSelected(null); return }
     const incoming = selected.term
     const displaced = placements[itemId] ?? null
-    setPlacements((p) => {
-      const next = { ...p, [itemId]: incoming }
-      if (selected.source === 'slot') next[selected.itemId] = displaced
-      return next
-    })
+    const nextPlacements = { ...placements, [itemId]: incoming }
+    if (selected.source === 'slot') nextPlacements[selected.itemId] = displaced
+    setPlacements(nextPlacements)
+    acknowledgePlacements(nextPlacements)
     if (selected.source === 'bank') {
       // FIX 10: remove the exact tile that was placed, by id -- filtering by
       // `.term !== incoming` would remove EVERY tile sharing that text, which
@@ -916,6 +976,11 @@ export default function MatchGame() {
                 <p className="font-black text-white text-center">{submitting ? 'Scoring…' : 'Submit Board'}</p>
               </div>
             </button>
+            {placementSyncError && (
+              <p className="mt-3 text-center text-sm font-semibold text-amber-300" role="status">
+                {placementSyncError}
+              </p>
+            )}
           </>
         )}
 

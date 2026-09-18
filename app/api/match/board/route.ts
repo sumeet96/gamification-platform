@@ -1,9 +1,11 @@
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
-import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
+import { issueBoardToken } from '@/lib/auth/board-token'
 import { BOARD_SIZE } from '@/lib/games/match'
 import { selectBoard, shuffle, type EligibleRow } from '@/lib/games/match-board-select'
+import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt, type MatchAttemptScoringSnapshot } from '@/lib/games/board-attempt'
+import { getGame, type BoardPoints } from '@/lib/games/registry'
 
 // GET /api/match/board -- serves one match-the-following board (package A1).
 //
@@ -94,6 +96,13 @@ export async function GET(req: Request) {
   // exclusion query.
   const sessionId = searchParams.get('session_id')
   if (!sessionId) return Response.json({ ok: false, error: 'missing session_id' }, { status: 400 })
+  const roundParam = searchParams.get('round')
+  const ordinalParam = searchParams.get('board_ordinal')
+  if (!isBoardOrdinal(roundParam) || !isBoardOrdinal(ordinalParam)) {
+    return Response.json({ ok: false, error: 'missing or invalid board identity' }, { status: 400 })
+  }
+  const round = Number(roundParam)
+  const boardOrdinal = Number(ordinalParam)
 
   const sql = getSql()
   if (!sql) {
@@ -125,6 +134,26 @@ export async function GET(req: Request) {
   }
   const courseId = course.courseId
 
+  // An existing live attempt wins before any pool query. Its immutable
+  // snapshot remains replayable even if approval or retirement changed after
+  // serve; a rotated client session/round cannot create another open board.
+  const currentAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'match' })
+  if (currentAttempt) {
+    if (isAttemptExpired(currentAttempt) || currentAttempt.scoringSnapshot.gameType !== 'match') {
+      return Response.json({ ok: false, error: 'board attempt is awaiting expiry' }, { status: 409 })
+    }
+    const snapshot = currentAttempt.scoringSnapshot
+    const boardToken = issueBoardToken(currentAttempt.servedItemIds, student.id, currentAttempt.difficultyLevel !== null, undefined, 'match', Math.floor(currentAttempt.openedAt.getTime() / 1000), undefined, currentAttempt.id, currentAttempt.currentTokenNonce)
+    return Response.json({
+      ok: true,
+      clues: snapshot.pairs.map((pair) => ({ itemId: pair.itemId, clue: pair.clue })),
+      terms: snapshot.termOrder,
+      boardToken,
+      progressVersion: currentAttempt.currentProgressVersion,
+      difficultyHonored: currentAttempt.difficultyLevel !== null,
+    })
+  }
+
   // `retired_at is null` (db/009_add_item_retirement.sql) excludes soft-
   // withdrawn items -- e.g. chart-caption rows that are not real
   // term/definition pairs. The row is never deleted (events may already
@@ -146,10 +175,11 @@ export async function GET(req: Request) {
   // strict bar exists to prevent (CLAUDE.md, the `Extreme Programming` /
   // Scrum example). `recipe` is tagged at mint time by
   // author-connections-boards.mjs's --mint-file insert path.
-  let allRows: EligibleRow[]
+  type MatchEligibleRow = EligibleRow & { variants: string[] }
+  let allRows: MatchEligibleRow[]
   try {
     allRows = (await sql`
-      select ci.id, ci.term, ci.clue, ci.subject, ci.difficulty
+      select ci.id, ci.term, ci.clue, ci.subject, ci.difficulty, ci.variants
       from content_items ci
       join sources s on s.id = ci.source_id
       where ci.kind = 'term_definition'
@@ -159,7 +189,7 @@ export async function GET(req: Request) {
         and ci.retired_at is null
         and ci.reviewed_at is not null
         and ci.recipe is distinct from 'connections-tile-v1'
-    `) as EligibleRow[]
+    `) as MatchEligibleRow[]
   } catch (err) {
     console.error('match/board: content_items query failed', err)
     return serviceUnavailable()
@@ -204,43 +234,45 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
   }
 
-  const clues = selection.rows.map((r) => ({ itemId: r.id, clue: r.clue }))
+  const points = getGame('match').points
+  if (points.kind !== 'board') return Response.json({ ok: false, error: 'unsupported scoring shape for this game' }, { status: 500 })
+  const scoringSnapshot: MatchAttemptScoringSnapshot = {
+    schemaVersion: 1,
+    gameType: 'match',
+    pairs: selection.rows.map((row) => ({
+      itemId: row.id, clue: row.clue, term: row.term,
+      variants: Array.isArray((row as MatchEligibleRow).variants) ? (row as MatchEligibleRow).variants : [],
+    })),
+    termOrder: shuffle(selection.rows.map((row) => row.term)),
+    points: points as BoardPoints,
+  }
+  const attempt = await createBoardAttempt(sql, {
+    studentId: student.id, courseId, sessionId, gameType: 'match', round, boardOrdinal,
+    boardId: null, itemIds: selection.rows.map((r) => r.id),
+    scoringSnapshot,
+    difficultyLevel: selection.difficultyHonored ? targetDifficulty : null,
+  })
+  if (!attempt) return Response.json({ ok: false, error: 'board attempt is no longer available' }, { status: 409 })
+  if (attempt.scoringSnapshot.gameType !== 'match' || attempt.scoringSnapshot.pairs.length !== BOARD_SIZE || attempt.scoringSnapshot.termOrder.length !== BOARD_SIZE) {
+    console.error('match/board: persisted attempt has an invalid match snapshot', { attempt_id: attempt.id })
+    return Response.json({ ok: false, error: 'board changed since it was served' }, { status: 409 })
+  }
+  const clues = attempt.scoringSnapshot.pairs.map((pair) => ({ itemId: pair.itemId, clue: pair.clue }))
   // Shuffled independently of `clues` order -- a bare string array with no id,
   // so there is no positional or keyed way to recover the clue -> term mapping.
-  const terms = shuffle(selection.rows.map((r) => r.term))
+  const terms = attempt.scoringSnapshot.termOrder
 
   const boardToken = issueBoardToken(
-    selection.rows.map((r) => r.id),
+    attempt.servedItemIds,
     student.id,
-    selection.difficultyHonored
+    selection.difficultyHonored,
+    undefined,
+    'match',
+    Math.floor(attempt.openedAt.getTime() / 1000),
+    undefined,
+    attempt.id,
+    attempt.currentTokenNonce,
   )
-
-  // review-2 FIX 2: record this token's nonce as the new live marker for
-  // (student, session) BEFORE handing the token back. `issueBoardToken`
-  // doesn't return the raw nonce, so it's recovered by verifying the token we
-  // just signed -- cheap, and keeps issueBoardToken's signature (and its
-  // existing tests) untouched. If either step fails we must not serve a token
-  // that submit could never recognise as "the latest": fail the whole request
-  // rather than silently hand out an orphaned, unenforceable token.
-  const nonce = readBoardToken(boardToken)?.nonce
-  if (!nonce) {
-    console.error('match/board: freshly issued token failed to decode, refusing to serve it')
-    return Response.json({ ok: false, error: 'failed to issue board' }, { status: 500 })
-  }
-  try {
-    // courseId is guaranteed non-null here -- the course-scoping check above
-    // already returns 409 when it can't be resolved, before this point is
-    // ever reached. events.course_id (db/031-in-flight).
-    await sql`
-      insert into events
-        (session_id, student_id, course_id, event_type, game_type, question_id)
-      values
-        (${sessionId}, ${student.id}, ${courseId}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE}, 'match', ${nonce})
-    `
-  } catch (err) {
-    console.error('match/board: failed to record issued-token marker', err)
-    return serviceUnavailable()
-  }
 
   // `difficultyHonored` mirrors word/question's field (app/api/word/question/route.ts):
   // it was already computed above and threaded into the board token, but never
@@ -249,5 +281,5 @@ export async function GET(req: Request) {
   // reasoning as word: the page must default a missing field to false, and
   // that default must be indistinguishable from "the route forgot to send it"
   // only until the route actually starts sending it.
-  return Response.json({ ok: true, clues, terms, boardToken, difficultyHonored: selection.difficultyHonored })
+  return Response.json({ ok: true, clues, terms, boardToken, progressVersion: attempt.currentProgressVersion, difficultyHonored: attempt.difficultyLevel !== null })
 }

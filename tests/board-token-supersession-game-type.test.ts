@@ -26,7 +26,6 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const read = (rel: string) => readFileSync(root + rel, 'utf8')
 
 const ROUTES = [
-  { rel: 'app/api/match/submit/route.ts', selectHead: 'select question_id from events', gameType: 'match' },
   { rel: 'app/api/connections/submit/route.ts', selectHead: 'select question_id from events', gameType: 'connections' },
   { rel: 'app/api/crossword/submit/route.ts', selectHead: 'select question_id, time_limit from events', gameType: 'crossword' },
 ]
@@ -50,6 +49,13 @@ for (const { rel, selectHead, gameType } of ROUTES) {
     )
   })
 }
+
+test('app/api/match/submit/route.ts binds scoring to the server-owned match attempt', () => {
+  const src = read('app/api/match/submit/route.ts')
+  assert.match(src, /loadBoundBoardAttempt/)
+  assert.match(src, /attemptId/)
+  assert.match(src, /gameType: 'match'/)
+})
 
 // Negative control: without a distinct game_type literal per route, one route
 // could pass the loop above by accident (e.g. all three hard-coded to the

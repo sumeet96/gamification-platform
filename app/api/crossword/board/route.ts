@@ -8,6 +8,7 @@ import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
 import { checkBudget, computeClueNumbers } from '@/lib/games/crossword'
 import { getGame } from '@/lib/games/registry'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
+import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt, type CrosswordAttemptScoringSnapshot } from '@/lib/games/board-attempt'
 
 // GET /api/crossword/board -- serves one crossword board (package A6).
 // Mirrors app/api/connections/board/route.ts's structure closely: least-
@@ -68,6 +69,11 @@ export async function GET(req: Request) {
   const { searchParams } = new URL(req.url)
   const sessionId = searchParams.get('session_id')
   if (!sessionId) return Response.json({ ok: false, error: 'missing session_id' }, { status: 400 })
+  const roundParam = searchParams.get('round')
+  const ordinalParam = searchParams.get('board_ordinal')
+  if (!isBoardOrdinal(roundParam) || !isBoardOrdinal(ordinalParam)) {
+    return Response.json({ ok: false, error: 'missing or invalid board identity' }, { status: 400 })
+  }
 
   const sql = getSql()
   if (!sql) {
@@ -95,6 +101,26 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough boards' }, { status: 409 })
   }
   const courseId = course.courseId
+
+  // A currently open attempt is replayed solely from its immutable snapshot.
+  // Do this before consulting approval-gated live rows: a later withdrawal
+  // must not erase a board the student was already served.
+  const openAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'crossword' })
+  if (openAttempt && !isAttemptExpired(openAttempt) && openAttempt.scoringSnapshot.gameType === 'crossword') {
+    const snapshot = openAttempt.scoringSnapshot
+    const boardToken = issueBoardToken(openAttempt.servedItemIds, student.id, false, snapshot.boardId, 'crossword', Math.floor(openAttempt.openedAt.getTime() / 1000), courseId, openAttempt.id, openAttempt.currentTokenNonce)
+    return Response.json({
+      ok: true, boardId: snapshot.boardId, width: snapshot.width, height: snapshot.height,
+      entries: snapshot.entries.map((entry) => ({ contentItemId: entry.contentItemId, clue: entry.clue, x: entry.x, y: entry.y, direction: entry.direction, length: entry.answer.length, ordinal: entry.ordinal })),
+      boardToken, timeLimitSeconds: snapshot.timeWindowSeconds,
+      checksRemaining: 0,
+    })
+  }
+  if (openAttempt && isAttemptExpired(openAttempt)) {
+    // A terminal request or the bounded sweep closes this attempt. Do not
+    // select a second board while its fixed deadline is awaiting closure.
+    return Response.json({ ok: false, error: 'previous board expired', expired: true }, { status: 409 })
+  }
 
   let allBoardRows: Array<{ id: string; subject: string; width: number; height: number }>
   try {
@@ -236,20 +262,6 @@ export async function GET(req: Request) {
   // field and a genuinely-false field must read the same to the client, but
   // the client's own default must never be relied on for that.
   const difficultyHonored = false
-  // courseId is snapshotted into the token (7th arg -- gameType and iatOverride
-  // are skipped, hence the two undefineds) so crossword/submit can attribute a
-  // board_complete row with NO database lookup when its own course resolution
-  // fails. The payload is HMAC-signed and verified with timingSafeEqual, so
-  // reading it back there is trusting this route's own earlier, server-side
-  // assertion -- not a client claim. courseId is guaranteed non-null here by
-  // the early return above.
-  const boardToken = issueBoardToken(allItemIds, student.id, difficultyHonored, selection.boardId, undefined, undefined, courseId)
-  const nonce = readBoardToken(boardToken)?.nonce
-  if (!nonce) {
-    console.error('crossword/board: freshly issued token failed to decode, refusing to serve it')
-    return Response.json({ ok: false, error: 'failed to issue board' }, { status: 500 })
-  }
-
   // Resolved BEFORE the marker inserts below, so it can be SNAPSHOTTED onto
   // the board_token_issued row (MED 3 fix, 8 Aug 2026 adversarial review):
   // the window used to be independently re-derived at GET (display, here)
@@ -273,34 +285,32 @@ export async function GET(req: Request) {
   const timeDose = resolveArmTimeDose(arm)
   const timeLimitSeconds = await resolveCrosswordTimeWindowSeconds(sql, student.id, 'crossword/board', timeDose)
 
-  // Two server-only marker/log rows, same split connections/board.ts uses:
-  // board_token_issued for the security supersession check submit.ts relies
-  // on (now ALSO carrying the snapshotted `time_limit`, per the comment
-  // above), board_served carrying board_id for the least-recently-served
-  // lookup above. Both keyed on the nonce via question_id. No shuffle_seed
-  // here -- unlike Connections' shuffled tile order, a crossword grid's
-  // entry positions are fixed by authoring, not served in a randomised
-  // order, so there is nothing to reproduce from a seed.
-  try {
-    // courseId is guaranteed non-null here -- the course-scoping check above
-    // already returns 409 when it can't be resolved, before this point is
-    // ever reached. events.course_id (db/031-in-flight).
-    await sql`
-      insert into events
-        (session_id, student_id, course_id, event_type, game_type, question_id, time_limit)
-      values
-        (${sessionId}, ${student.id}, ${courseId}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE}, 'crossword', ${nonce}, ${timeLimitSeconds})
-    `
-    await sql`
-      insert into events
-        (session_id, student_id, course_id, event_type, game_type, question_id, board_id, adapt_granularity)
-      values
-        (${sessionId}, ${student.id}, ${courseId}, 'board_served', 'crossword', ${nonce}, ${selection.boardId}, 'board')
-    `
-  } catch (err) {
-    console.error('crossword/board: failed to record issued-token/board_served marker', err)
-    return serviceUnavailable()
+  const clueNumbers = computeClueNumbers(rows.map((r) => ({ contentItemId: r.content_item_id, x: r.x, y: r.y })))
+  const crosswordGame = getGame('crossword')
+  if (crosswordGame.points.kind !== 'grid') return Response.json({ ok: false, error: 'invalid crossword scoring shape' }, { status: 500 })
+  const scoringSnapshot: CrosswordAttemptScoringSnapshot = {
+    schemaVersion: 1,
+    gameType: 'crossword',
+    boardId: selection.boardId,
+    width: dims.width,
+    height: dims.height,
+    entries: rows.map((r) => ({
+      contentItemId: r.content_item_id, clue: r.clue, x: r.x, y: r.y,
+      direction: r.direction === 'H' ? 'H' : 'V', answer: r.fragment,
+      ordinal: clueNumbers.get(r.content_item_id) ?? 0,
+    })),
+    points: crosswordGame.points,
+    timeWindowSeconds: timeLimitSeconds,
   }
+  const attempt = await createBoardAttempt(sql, {
+    studentId: student.id, courseId, sessionId, gameType: 'crossword', round: Number(roundParam),
+    boardOrdinal: Number(ordinalParam), boardId: selection.boardId, itemIds: allItemIds,
+    scoringSnapshot, mode: null, lever: 'time', timeLimit: timeLimitSeconds,
+  })
+  if (!attempt || attempt.scoringSnapshot.gameType !== 'crossword') {
+    return Response.json({ ok: false, error: 'failed to create board attempt' }, { status: 409 })
+  }
+  const boardToken = issueBoardToken(attempt.servedItemIds, student.id, difficultyHonored, selection.boardId, 'crossword', Math.floor(attempt.openedAt.getTime() / 1000), courseId, attempt.id, attempt.currentTokenNonce)
 
   // HIGH 1 FIX: the authoritative check-budget state for the serve just
   // issued -- see this file's header. Called AFTER the marker rows above are
@@ -335,8 +345,6 @@ export async function GET(req: Request) {
   // corner numbers and the Across/Down clue lists (both driven by this one
   // field client-side) can never disagree with each other or with what was
   // stored.
-  const clueNumbers = computeClueNumbers(rows.map((r) => ({ contentItemId: r.content_item_id, x: r.x, y: r.y })))
-
   return Response.json({
     ok: true,
     boardId: selection.boardId,

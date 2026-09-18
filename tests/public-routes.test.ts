@@ -15,7 +15,7 @@ import {
 // should not be here exposes a page to the internet. The tests below are
 // therefore mostly about what is NOT public.
 
-test('the public surface is exactly three pages and three auth API routes', () => {
+test('the public surface is exactly three pages, three auth routes, and the bearer-authenticated cron route', () => {
   // Deliberately asserted as whole lists rather than membership. Adding a page
   // to either list is a decision about what the internet can read, and it
   // should not be possible to do it without a test turning red and making
@@ -24,7 +24,7 @@ test('the public surface is exactly three pages and three auth API routes', () =
   assert.deepEqual([...ALWAYS_PUBLIC_PAGES], ['/about'])
   assert.deepEqual(
     [...PUBLIC_API_ROUTES],
-    ['/api/auth/login', '/api/auth/signup', '/api/auth/logout']
+    ['/api/auth/login', '/api/auth/signup', '/api/auth/logout', '/api/cron/stale-board-expiry']
   )
 })
 

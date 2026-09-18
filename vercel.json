@@ -1,0 +1,3 @@
+{
+  "crons": [{ "path": "/api/cron/stale-board-expiry", "schedule": "0 3 * * *" }]
+}

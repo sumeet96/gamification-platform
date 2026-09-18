@@ -1,4 +1,5 @@
 import { NeonDbError } from '@neondatabase/serverless'
+import { randomUUID } from 'node:crypto'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
@@ -9,6 +10,7 @@ import {
   type ConnectionsBoard, type ConnectionsGroup, type TerminalReason,
 } from '@/lib/games/connections'
 import { insertGroupSolvedIfMissing } from '@/lib/games/connections-group-solved'
+import { isAttemptExpired, loadBoundBoardAttempt } from '@/lib/games/board-attempt'
 
 // POST /api/connections/submit -- scores Connections play (package A5).
 // Mirrors app/api/match/submit/route.ts's security shape (board-token
@@ -151,6 +153,45 @@ async function boardProgress(
 
 const TERMINAL_REASONS = ['solved', 'budget', 'abandoned'] as const
 
+// Claim, score and close one attempt in a single statement. The claim is the
+// first referenced CTE: no terminal row can be written after another request
+// has already closed this attempt.
+export async function finalizeConnectionsAttempt(sql: NonNullable<ReturnType<typeof getSql>>, input: {
+  attemptId: string; studentId: string; courseId: string; nonce: string; reason: TerminalReason
+  terminalSource?: 'client' | 'pagehide' | 'expiry'
+  perGroup: number; perfectBonus: number; mistakePenalty: number; floorAtOrBelow: number; floorPenalty: number
+}) {
+  return sql.query(`
+    with event_ids as (
+      select nextval(pg_get_serial_sequence('events', 'id')) as completion_id,
+             nextval(pg_get_serial_sequence('events', 'id')) as stop_id
+    ), claimed as (
+      update board_attempts set state='closed', finalization_id=$11,
+        terminal_reason=$5, terminal_source=$12, terminal_at=case when $12='expiry' then expires_at else now() end,
+        completion_event_id=(select completion_id from event_ids),
+        round_stop_event_id=case when $5='abandoned' then (select stop_id from event_ids) else null end
+      where id=$1 and student_id=$2 and course_id=$3 and game_type='connections'
+        and current_token_nonce=$4 and state='open'
+      returning *
+    ), progress as (
+      select c.*, count(*) filter (where e.event_type='guess_submitted' and e.is_correct)::int groups,
+        count(*) filter (where e.event_type='guess_submitted' and e.is_correct=false)::int mistakes
+      from claimed c left join events e on e.board_attempt_id=c.id group by c.id
+    ), complete as (
+      insert into events (id,session_id,student_id,course_id,event_type,game_type,round,question_id,board_id,board_attempt_id,groups_solved,mistakes_made,terminal_reason,points_delta,occurred_at)
+      select completion_event_id,session_id,student_id,course_id,'board_complete','connections',client_round,current_token_nonce,board_id,id,groups,mistakes,
+        case when groups=4 then 'solved' when mistakes >= 3 then 'budget' else 'abandoned' end,
+        case when groups=4 and mistakes=0 then $7 else 0 end + mistakes*$8 + case when mistakes>=3 and groups <= $9 then $10 else 0 end, terminal_at
+      from progress returning id,board_attempt_id
+    ), stopped as (
+      insert into events (id,session_id,student_id,course_id,event_type,game_type,round,board_attempt_id,occurred_at)
+      select p.round_stop_event_id,p.session_id,p.student_id,p.course_id,'round_stop','connections',p.client_round,p.id,p.terminal_at from progress p
+      where $5='abandoned' returning id,board_attempt_id
+    )
+    select c.id from claimed c join complete x on x.board_attempt_id=c.id left join stopped s on s.board_attempt_id=c.id
+  `, [input.attemptId,input.studentId,input.courseId,input.nonce,input.reason,input.perGroup,input.perfectBonus,input.mistakePenalty,input.floorAtOrBelow,input.floorPenalty,randomUUID(),input.terminalSource ?? 'client'])
+}
+
 export async function POST(req: Request) {
   let body: Record<string, unknown>
   try {
@@ -262,6 +303,33 @@ export async function POST(req: Request) {
     }
   }
 
+  // The signed board token carries the opaque, server-minted attempt identity.
+  // Client round/session values remain telemetry only; they never authorize a
+  // mutation or terminal transition. A score-affecting Connections request
+  // must retain attributable course scope, because that scope is part of the
+  // immutable attempt binding.
+  if (!courseId || !tokenPayload.attemptId || tokenPayload.gameType !== 'connections') {
+    return Response.json({ ok: false, error: 'board attempt cannot be verified' }, { status: 409 })
+  }
+  const attempt = await loadBoundBoardAttempt(sql, {
+    attemptId: tokenPayload.attemptId,
+    studentId: student.id,
+    courseId,
+    gameType: 'connections',
+    nonce: tokenPayload.nonce,
+    boardId: tokenPayload.boardId,
+    itemIds: tokenPayload.itemIds,
+  })
+  if (!attempt || attempt.state !== 'open') {
+    return Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
+  }
+  if (isAttemptExpired(attempt)) {
+    return Response.json({ ok: false, error: 'board attempt expired', expired: true }, { status: 409 })
+  }
+  if (attempt.scoringSnapshot.gameType !== 'connections') {
+    return Response.json({ ok: false, error: 'invalid board attempt snapshot' }, { status: 409 })
+  }
+
   // The board, reconstructed server-side WITH group ids/labels -- never
   // trusted from anything the client sent, and never returned to the client
   // wholesale (only individual solved-group labels leak out below, and only
@@ -369,11 +437,11 @@ export async function POST(req: Request) {
         insert into events
           (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
            question_id, board_id, guess_hash, submitted_text, is_correct, points_delta,
-           is_forced, one_away, negative_applied, adapt_granularity, time_taken_ms)
+           is_forced, one_away, negative_applied, adapt_granularity, time_taken_ms, board_attempt_id)
         values
           (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'guess_submitted', 'connections', ${null}, 'none', ${round},
            ${tokenPayload.nonce}, ${tokenPayload.boardId}, ${hash}, ${submittedText}, ${evaluation.correct}, ${null},
-           ${evaluation.forced}, ${evaluation.oneAway}, ${!evaluation.correct}, 'board', ${timeTakenMs})
+           ${evaluation.forced}, ${evaluation.oneAway}, ${!evaluation.correct}, 'board', ${timeTakenMs}, ${attempt.id})
         on conflict (question_id, guess_hash) where event_type = 'guess_submitted' do nothing
         returning id
       ` as unknown as Promise<Array<{ id: unknown }>>
@@ -561,22 +629,19 @@ export async function POST(req: Request) {
   // Summing points_delta over (group_solved, board_complete) for this nonce
   // equals scoreBoard().net exactly -- asserted in
   // tests/connections.test.ts.
-  const insertBoardComplete = (studentId: string | null) =>
-    sql`
-      insert into events
-        (session_id, student_id, course_id, event_type, game_type, mode, lever, round, question_id,
-         board_id, adapt_granularity, boards_completed, groups_solved, mistakes_made,
-         deselect_count, shuffle_count, time_taken_ms, terminal_reason,
-         is_correct, points_delta, negative_applied, net_after)
-      values
-        (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'board_complete', 'connections', ${null}, 'none', ${round}, ${tokenPayload.nonce},
-         ${tokenPayload.boardId}, 'board', ${boardsCompleted}, ${groupsSolved}, ${mistakes},
-         ${deselectCount}, ${shuffleCount}, ${timeTakenMs}, ${terminalReason},
-         ${groupsSolved === 4}, ${scored.mistakeCost + scored.bonus + scored.floor}, ${scored.floor !== 0}, ${netAfter})
-      on conflict (question_id) where event_type = 'board_complete' do nothing
-      returning id
-    ` as unknown as Promise<Array<{ id: unknown }>>
-  const commit = await insertAnswerAtomic(insertBoardComplete, studentIdForInsert, 'connections/submit complete')
+  let commit: { outcome: 'inserted' | 'conflict' | 'error' }
+  try {
+    const finalized = await finalizeConnectionsAttempt(sql, {
+      attemptId: attempt.id, studentId: student.id, courseId, nonce: tokenPayload.nonce,
+      reason: terminalReason, perGroup: points.perGroup, perfectBonus: points.perfectBonus,
+      mistakePenalty: points.mistakePenalty, floorAtOrBelow: points.floorAtOrBelow,
+      floorPenalty: points.floorPenalty,
+    })
+    commit = { outcome: finalized.length > 0 ? 'inserted' : 'conflict' }
+  } catch (err) {
+    console.error('connections/submit: attempt finalization failed', err)
+    commit = { outcome: 'error' }
+  }
 
   if (commit.outcome === 'conflict') {
     // FIX 7 (A5 adversarial review): a lost response to the FIRST 'complete'

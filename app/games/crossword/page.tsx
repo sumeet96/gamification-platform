@@ -125,6 +125,7 @@ interface CheckResponse {
   // handler for where the tier is actually resolved.
   tier?: CheckTier
   checksRemaining?: number
+  progressVersion?: number
   // Per-cell detail for the single entry just checked. `correctLetter` is
   // present ONLY on a wrong cell of a HARD check -- a soft check's cells
   // never carry a letter at all. See lib/games/crossword.ts's CellCorrection
@@ -258,6 +259,7 @@ export default function CrosswordGame() {
   const [phase, setPhase] = useState<Phase>('setup')
   const [board, setBoard] = useState<BoardData | null>(null)
   const [grid, setGrid] = useState<GridState>({})
+  const [progressVersion, setProgressVersion] = useState(0)
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null)
   const [entryFeedback, setEntryFeedback] = useState<Record<string, 'correct' | 'wrong'>>({})
   // Per-cell check detail, keyed "x,y" (cellKey) -- drives the grid's
@@ -368,7 +370,7 @@ export default function CrosswordGame() {
     setPhase('loading')
     setBoardError(null)
     try {
-      const params = new URLSearchParams({ session_id: sessionId })
+      const params = new URLSearchParams({ session_id: sessionId, round: String(round), board_ordinal: '1' })
       const res = await fetch(`/api/crossword/board?${params.toString()}`)
       const data = (await res.json()) as BoardFetchResponse
       const responseKind = classifyServeResponse(
@@ -395,6 +397,7 @@ export default function CrosswordGame() {
         timeLimitSeconds: typeof data.timeLimitSeconds === 'number' ? data.timeLimitSeconds : 0,
       })
       setGrid({})
+      setProgressVersion(0)
       setSelectedEntryId(entries[0]?.contentItemId ?? null)
       setEntryFeedback({})
       setCellFeedback({})
@@ -434,6 +437,26 @@ export default function CrosswordGame() {
     const iv = setInterval(() => setElapsedMs(Date.now() - boardStartRef.current), 1000)
     return () => clearInterval(iv)
   }, [phase])
+
+  // Backgrounding is not abandonment. Persist only the latest acknowledged
+  // grid so an OS kill after this point has factual server-side progress.
+  useEffect(() => {
+    if (phase !== 'playing' || !board) return
+    const activeBoard = board
+    function flushProgress() {
+      if (document.visibilityState !== 'hidden') return
+      void fetch('/api/crossword/submit', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, keepalive: true,
+        body: JSON.stringify({ kind: 'progress', session_id: sessionId, client_student_id: studentId ?? undefined,
+          board_token: activeBoard.boardToken, round: roundNo, grid, progress_version: progressVersion + 1 }),
+      }).then(async (res) => {
+        const data = await res.json().catch(() => null)
+        if (res.ok && typeof data?.progressVersion === 'number') setProgressVersion(data.progressVersion)
+      }).catch(() => {})
+    }
+    document.addEventListener('visibilitychange', flushProgress)
+    return () => document.removeEventListener('visibilitychange', flushProgress)
+  }, [phase, board, sessionId, studentId, roundNo, grid, progressVersion])
 
   // Keeps bannerHeight in sync with the banner's actual rendered height (it
   // can wrap to two lines on a long clue), so the scroll-margin applied to
@@ -487,17 +510,12 @@ export default function CrosswordGame() {
   //
   // Shared by every exit path (Exit button, tab close/refresh, browser Back,
   // any client-side navigation) via useAbandonOnPagehide below -- this is the
-  // one implementation, not a copy kept in sync by hand. `abandonRound` is
-  // real and not "pointless once unloading": it emits round_stop (lib/game/
-  // game-context.tsx -> logEvent.ts), which already fires
-  // fetch('/api/events', { keepalive: true }) with no preceding await, so
-  // it's exactly as durable as the board abandon-submit below.
+  // one implementation, not a copy kept in sync by hand. The completion
+  // finalizer owns BOTH terminal rows now: clients must not independently
+  // emit round_stop, or a pagehide race would create an unlinked duplicate.
   function abandonInFlightBoard() {
     if (phase === 'playing' && board) {
       void completeBoard('abandoned', { keepalive: true })
-    }
-    if (roundNo > 0) {
-      abandonRound(roundNo, { game_type: CROSSWORD_GAME_ID, mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever })
     }
   }
 
@@ -719,6 +737,7 @@ export default function CrosswordGame() {
           round: roundNo,
           content_item_id: selectedEntryId,
           grid,
+          progress_version: progressVersion + 1,
           time_taken_ms: elapsed,
         }),
       })
@@ -785,6 +804,7 @@ export default function CrosswordGame() {
       // decremented locally, so a retried/raced check can never drift from
       // what the route actually counted.
       if (typeof data.checksRemaining === 'number') setChecksRemaining(data.checksRemaining)
+      if (typeof data.progressVersion === 'number') setProgressVersion(data.progressVersion)
     } catch (err) {
       console.error('crossword: check failed', err)
       setCheckError('Could not check that entry. Try again.')

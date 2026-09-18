@@ -1,4 +1,5 @@
 import { NeonDbError } from '@neondatabase/serverless'
+import { randomUUID } from 'node:crypto'
 import { getSql } from '@/lib/db/client'
 import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
 import { getCurrentStudent, getCurrentStudentArmResult, resolveActiveCourseIdUncached, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
@@ -16,6 +17,7 @@ import {
   type CrosswordBoard, type Direction, type GridState, type BoardGrading,
 } from '@/lib/games/crossword'
 import { resolveCrosswordServeAnchor, claimCrosswordCheckSlot } from '@/lib/games/crossword-serve-anchor'
+import { acknowledgeBoardProgress, isAttemptExpired, loadBoundBoardAttempt } from '@/lib/games/board-attempt'
 
 // POST /api/crossword/submit -- scores crossword play (package A6).
 // Mirrors app/api/connections/submit/route.ts's security shape (board-token
@@ -408,6 +410,42 @@ function parseGrid(raw: unknown): GridState | null {
 
 const TERMINAL_REASONS = ['solved', 'abandoned'] as const
 
+export async function finalizeCrosswordAttempt(sql: NonNullable<ReturnType<typeof getSql>>, input: {
+  attemptId: string; studentId: string; courseId: string; nonce: string
+  terminalReason: 'solved' | 'abandoned'; terminalSource: 'client' | 'pagehide' | 'expiry'
+  checksUsed: number; correct: number; wrong: number; notAttempted: number
+  timeLimit: number | null; clientElapsed: number | null; serverElapsed: number | null
+  lever: EventLever; perfect: boolean; net: number; negativeApplied: boolean
+}) {
+  // Preallocate the event ids before closing. db/042's lifecycle CHECK then
+  // sees a complete terminal shape in the one row update, while every event
+  // insert remains dependent on the same winning `claimed` CTE.
+  return sql.query(`
+    with event_ids as (
+      select nextval(pg_get_serial_sequence('events', 'id')) as completion_id,
+             nextval(pg_get_serial_sequence('events', 'id')) as stop_id
+    ), claimed as (
+      update board_attempts set state='closed', finalization_id=$18,
+        terminal_reason=$5, terminal_source=$6, terminal_at=case when $6='expiry' then expires_at else now() end,
+        completion_event_id=(select completion_id from event_ids),
+        round_stop_event_id=case when $5='abandoned' then (select stop_id from event_ids) else null end
+      where id=$1 and student_id=$2 and course_id=$3 and game_type='crossword'
+        and current_token_nonce=$4 and state='open' returning *
+    ), completion as (
+      insert into events (id,session_id,student_id,course_id,event_type,game_type,lever,round,question_id,board_id,adapt_granularity,checks_used,entries_correct,entries_wrong,entries_not_attempted,time_limit,time_taken_ms,server_time_taken_ms,terminal_reason,is_correct,points_delta,negative_applied,board_attempt_id,occurred_at)
+      select completion_event_id,session_id,student_id,course_id,'board_complete','crossword',$14,client_round,current_token_nonce,board_id,'board',$7,$8,$9,$10,$11,$12,$13,$5,$15,$16,$17,id,terminal_at from claimed
+      returning id,board_attempt_id
+    ), stopped as (
+      insert into events (id,session_id,student_id,course_id,event_type,game_type,round,terminal_reason,board_attempt_id,occurred_at)
+      select c.round_stop_event_id,c.session_id,c.student_id,c.course_id,'round_stop','crossword',c.client_round,'abandoned',c.id,c.terminal_at from claimed c where $5='abandoned'
+      returning id,board_attempt_id
+    )
+    select c.id from claimed c join completion x on x.board_attempt_id=c.id left join stopped s on s.board_attempt_id=c.id
+  `, [input.attemptId,input.studentId,input.courseId,input.nonce,input.terminalReason,input.terminalSource,
+    input.checksUsed,input.correct,input.wrong,input.notAttempted,input.timeLimit,input.clientElapsed,
+    input.serverElapsed,input.lever,input.perfect,input.net,input.negativeApplied,randomUUID()])
+}
+
 export async function POST(req: Request) {
   let body: Record<string, unknown>
   try {
@@ -417,7 +455,7 @@ export async function POST(req: Request) {
   }
 
   const kind = body.kind
-  if (kind !== 'check' && kind !== 'complete') {
+  if (kind !== 'check' && kind !== 'complete' && kind !== 'progress') {
     return Response.json({ ok: false, error: 'invalid kind' }, { status: 400 })
   }
 
@@ -692,6 +730,20 @@ export async function POST(req: Request) {
     }
   }
 
+  const attemptCourseId = courseId ?? tokenPayload.courseId
+  if (!attemptCourseId || !tokenPayload.attemptId || tokenPayload.gameType !== 'crossword') {
+    return Response.json({ ok: false, error: 'board attempt cannot be verified' }, { status: 409 })
+  }
+  const attempt = await loadBoundBoardAttempt(sql, {
+    attemptId: tokenPayload.attemptId, studentId: student.id, courseId: attemptCourseId,
+    gameType: 'crossword', nonce: tokenPayload.nonce, boardId: tokenPayload.boardId,
+    itemIds: tokenPayload.itemIds,
+  })
+  if (!attempt || attempt.scoringSnapshot.gameType !== 'crossword' || attempt.state !== 'open') {
+    return Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
+  }
+  if (isAttemptExpired(attempt)) return Response.json({ ok: false, error: 'board attempt expired', expired: true }, { status: 409 })
+
   // The board, reconstructed server-side WITH answers -- never trusted from
   // anything the client sent, and never returned to the client wholesale
   // (only the reveal array below, and only once the board is genuinely being
@@ -742,6 +794,21 @@ export async function POST(req: Request) {
 
   const grid = parseGrid(body.grid)
   if (!grid) return Response.json({ ok: false, error: 'invalid grid' }, { status: 400 })
+
+  if (kind === 'progress') {
+    const version = parseSafeInt32(body.progress_version)
+    if (!version.ok || version.value === null || version.value < 1) {
+      return Response.json({ ok: false, error: 'invalid progress_version' }, { status: 400 })
+    }
+    const acknowledged = await acknowledgeBoardProgress(sql, {
+      attemptId: attempt.id, studentId: student.id, courseId: attemptCourseId,
+      gameType: 'crossword', nonce: tokenPayload.nonce, boardId: tokenPayload.boardId,
+      itemIds: tokenPayload.itemIds, version: version.value,
+      snapshot: { schemaVersion: 1, gameType: 'crossword', cells: Object.fromEntries(grid), hardCheckedItemIds: [], checksUsed: 0 },
+    })
+    if (!acknowledged) return Response.json({ ok: false, error: 'progress rejected' }, { status: 409 })
+    return Response.json({ ok: true, progressVersion: acknowledged.version })
+  }
 
   if (kind === 'check') {
     const contentItemId = typeof body.content_item_id === 'string' ? body.content_item_id : null
@@ -922,6 +989,26 @@ export async function POST(req: Request) {
       return Response.json({ ok: false, error: 'failed to record check' }, { status: 500 })
     }
 
+    // A hard check mutates the factual grid (revealed letters) and its forced-
+    // wrong state. Acknowledge that state before returning any letters; a
+    // killed request can then be expired from the same committed snapshot.
+    const progressVersion = parseSafeInt32(body.progress_version)
+    if (!progressVersion.ok || progressVersion.value === null || progressVersion.value < 1) {
+      return Response.json({ ok: false, error: 'invalid progress_version' }, { status: 400 })
+    }
+    const progressedGrid = Object.fromEntries(grid)
+    if (tier === 'hard') {
+      for (const cell of cells) if (!cell.correct && cell.correctLetter) progressedGrid[`${cell.x},${cell.y}`] = cell.correctLetter
+    }
+    const progress = await acknowledgeBoardProgress(sql, {
+      attemptId: attempt.id, studentId: student.id, courseId: attemptCourseId,
+      gameType: 'crossword', nonce: tokenPayload.nonce, boardId: tokenPayload.boardId,
+      itemIds: tokenPayload.itemIds, version: progressVersion.value,
+      snapshot: { schemaVersion: 1, gameType: 'crossword', cells: progressedGrid,
+        hardCheckedItemIds: tier === 'hard' && !correct ? [contentItemId] : [], checksUsed: checkOrdinal },
+    })
+    if (!progress) return Response.json({ ok: false, error: 'failed to acknowledge checked grid' }, { status: 409 })
+
     return Response.json({
       ok: true,
       contentItemId,
@@ -929,6 +1016,7 @@ export async function POST(req: Request) {
       tier,
       checksRemaining: Math.max(0, budget - checkOrdinal),
       cells,
+      progressVersion: progress.version,
     })
   }
 
@@ -1059,22 +1147,21 @@ export async function POST(req: Request) {
   // rule genuinely drops it from round 2's eligible set. See this file's
   // "FIFTH FIX" header block and lib/games/crossword-serve-anchor.ts's own
   // header note for the full trace.
-  const insertBoardComplete = (studentId: string | null) =>
-    sql`
-      insert into events
-        (session_id, student_id, course_id, event_type, game_type, mode, lever, round, question_id,
-         board_id, adapt_granularity, checks_used, entries_correct, entries_wrong,
-         entries_not_attempted, time_limit, time_taken_ms, server_time_taken_ms, terminal_reason,
-         is_correct, points_delta, negative_applied, net_after)
-      values
-        (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'board_complete', 'crossword', ${null}, ${boardCompleteLever}, ${round}, ${anchor.nonce},
-         ${tokenPayload.boardId}, 'board', ${checksUsed}, ${grading.correct}, ${grading.wrong},
-         ${grading.notAttempted}, ${timeLimitSeconds}, ${timeTakenMs}, ${serverElapsedMs}, ${terminalReason},
-         ${scored.perfect}, ${scored.net}, ${grading.wrong > 0}, ${netAfter})
-      on conflict (question_id) where event_type = 'board_complete' do nothing
-      returning id
-    ` as unknown as Promise<Array<{ id: unknown }>>
-  const commit = await insertAnswerAtomic(insertBoardComplete, studentIdForInsert, 'crossword/submit complete')
+  let commit: { outcome: 'inserted' | 'conflict' | 'error' }
+  try {
+    const finalized = await finalizeCrosswordAttempt(sql, {
+      attemptId: attempt.id, studentId: student.id, courseId: attemptCourseId,
+      nonce: tokenPayload.nonce, terminalReason, terminalSource: 'client', checksUsed,
+      correct: grading.correct, wrong: grading.wrong, notAttempted: grading.notAttempted,
+      timeLimit: timeLimitSeconds, clientElapsed: timeTakenMs, serverElapsed: serverElapsedMs,
+      lever: boardCompleteLever, perfect: scored.perfect, net: scored.net,
+      negativeApplied: grading.wrong > 0,
+    })
+    commit = { outcome: finalized.length > 0 ? 'inserted' : 'conflict' }
+  } catch (err) {
+    console.error('crossword/submit: attempt finalization failed', err)
+    commit = { outcome: 'error' }
+  }
 
   if (commit.outcome === 'conflict') {
     // A lost response to the FIRST 'complete' (network drop, tab suspend) --
@@ -1102,15 +1189,13 @@ export async function POST(req: Request) {
     // 'complete' request is in flight to make this practically unreachable
     // even though the route itself does not guarantee it.
     try {
-      // Keyed to `anchor.nonce`, matching the insert above (FIFTH FIX) --
-      // this is a read-back of whatever attempt actually won the conflict,
-      // and the winning row's `question_id` is always the anchor's nonce
-      // now, never necessarily this request's own token.
+      // The attempt nonce is the terminal identity. A refreshed legacy
+      // anchor cannot redirect an attempt-owned completion or its replay.
       const stored = (await sql`
         select checks_used, entries_correct, entries_wrong, entries_not_attempted, terminal_reason,
                points_delta, time_limit, server_time_taken_ms
         from events
-        where question_id = ${anchor.nonce} and event_type = 'board_complete'
+        where question_id = ${tokenPayload.nonce} and event_type = 'board_complete'
         limit 1
       `) as Array<{
         checks_used: number | null
