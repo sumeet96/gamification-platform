@@ -1,11 +1,14 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
 import { issueBoardToken } from '@/lib/auth/board-token'
 import { BOARD_SIZE } from '@/lib/games/match'
 import { selectBoard, shuffle, type EligibleRow } from '@/lib/games/match-board-select'
-import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt, type MatchAttemptScoringSnapshot } from '@/lib/games/board-attempt'
+import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt, loadLatestBoardAttemptProgress, type MatchAttemptScoringSnapshot } from '@/lib/games/board-attempt'
+import { expireBoardAttempt } from '@/lib/games/expire-board-attempt'
 import { getGame, type BoardPoints } from '@/lib/games/registry'
+import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
+import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
 
 // GET /api/match/board -- serves one match-the-following board (package A1).
 //
@@ -103,6 +106,8 @@ export async function GET(req: Request) {
   }
   const round = Number(roundParam)
   const boardOrdinal = Number(ordinalParam)
+  const modeParam = searchParams.get('mode')
+  const mode = modeParam === 'rapid' || modeParam === 'normal' ? modeParam : null
 
   const sql = getSql()
   if (!sql) {
@@ -133,16 +138,40 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
   }
   const courseId = course.courseId
+  const armResult = await getCurrentStudentArmResult()
+  if (!armResult.ok) return serviceUnavailable()
+  const effectiveLever = resolveArmLever(armResult.arm)
+  const timeLimit = await resolveRoundLeverTimeLimit(
+    effectiveLever,
+    resolveArmTimeDose(armResult.arm),
+    'board',
+    { sql, studentId: student.id, sessionId, round, gameType: 'match', eventType: 'board_complete' },
+    'match/board',
+  )
 
   // An existing live attempt wins before any pool query. Its immutable
   // snapshot remains replayable even if approval or retirement changed after
   // serve; a rotated client session/round cannot create another open board.
-  const currentAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'match' })
+  let currentAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'match' })
+  if (currentAttempt && isAttemptExpired(currentAttempt)) {
+    try {
+      await expireBoardAttempt(sql, currentAttempt)
+    } catch (error) {
+      console.error('match/board: request-time expiry failed', { attemptId: currentAttempt.id, error })
+      return serviceUnavailable()
+    }
+    currentAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'match' })
+    if (currentAttempt && isAttemptExpired(currentAttempt)) return serviceUnavailable()
+  }
   if (currentAttempt) {
-    if (isAttemptExpired(currentAttempt) || currentAttempt.scoringSnapshot.gameType !== 'match') {
+    if (currentAttempt.scoringSnapshot.gameType !== 'match') {
       return Response.json({ ok: false, error: 'board attempt is awaiting expiry' }, { status: 409 })
     }
     const snapshot = currentAttempt.scoringSnapshot
+    const saved = await loadLatestBoardAttemptProgress(sql, currentAttempt)
+    if (currentAttempt.currentProgressVersion > 0 && (!saved || saved.gameType !== 'match')) return serviceUnavailable()
+    const placements = saved?.gameType === 'match' ? saved.placements : Object.fromEntries(snapshot.pairs.map((pair) => [pair.itemId, null]))
+    const clock = await sql`select case when time_limit is null then null else greatest(0, time_limit - floor(extract(epoch from (now() - opened_at)))::int) end as remaining_seconds from board_attempts where id=${currentAttempt.id}` as Array<{ remaining_seconds: number | null }>
     const boardToken = issueBoardToken(currentAttempt.servedItemIds, student.id, currentAttempt.difficultyLevel !== null, undefined, 'match', Math.floor(currentAttempt.openedAt.getTime() / 1000), undefined, currentAttempt.id, currentAttempt.currentTokenNonce)
     return Response.json({
       ok: true,
@@ -150,6 +179,9 @@ export async function GET(req: Request) {
       terms: snapshot.termOrder,
       boardToken,
       progressVersion: currentAttempt.currentProgressVersion,
+      placements,
+      remainingTimeSeconds: clock[0]?.remaining_seconds ?? null,
+      lever: currentAttempt.lever,
       difficultyHonored: currentAttempt.difficultyLevel !== null,
     })
   }
@@ -250,7 +282,10 @@ export async function GET(req: Request) {
     studentId: student.id, courseId, sessionId, gameType: 'match', round, boardOrdinal,
     boardId: null, itemIds: selection.rows.map((r) => r.id),
     scoringSnapshot,
+    mode,
+    lever: effectiveLever,
     difficultyLevel: selection.difficultyHonored ? targetDifficulty : null,
+    timeLimit,
   })
   if (!attempt) return Response.json({ ok: false, error: 'board attempt is no longer available' }, { status: 409 })
   if (attempt.scoringSnapshot.gameType !== 'match' || attempt.scoringSnapshot.pairs.length !== BOARD_SIZE || attempt.scoringSnapshot.termOrder.length !== BOARD_SIZE) {
@@ -281,5 +316,5 @@ export async function GET(req: Request) {
   // reasoning as word: the page must default a missing field to false, and
   // that default must be indistinguishable from "the route forgot to send it"
   // only until the route actually starts sending it.
-  return Response.json({ ok: true, clues, terms, boardToken, progressVersion: attempt.currentProgressVersion, difficultyHonored: attempt.difficultyLevel !== null })
+  return Response.json({ ok: true, clues, terms, boardToken, progressVersion: attempt.currentProgressVersion, placements: Object.fromEntries(attempt.scoringSnapshot.gameType === 'match' ? attempt.scoringSnapshot.pairs.map((pair) => [pair.itemId, null]) : []), remainingTimeSeconds: attempt.timeLimit, lever: attempt.lever, difficultyHonored: attempt.difficultyLevel !== null })
 }

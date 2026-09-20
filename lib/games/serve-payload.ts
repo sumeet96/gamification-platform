@@ -62,6 +62,8 @@ export function isMatchServePayload(value: unknown): boolean {
 export function isConnectionsServePayload(value: unknown): boolean {
   if (!isRecord(value) || value.ok !== true) return false
   if (!isNonEmptyString(value.boardId) || !isNonEmptyString(value.boardToken)) return false
+  if (!isIntegerInRange(value.progressVersion, 0, Number.MAX_SAFE_INTEGER)
+    || !isIntegerInRange(value.mistakes, 0, Number.MAX_SAFE_INTEGER) || !Array.isArray(value.solvedGroups)) return false
   if (!Array.isArray(value.tiles) || value.tiles.length !== 16) return false
 
   const itemIds: string[] = []
@@ -69,7 +71,11 @@ export function isConnectionsServePayload(value: unknown): boolean {
     if (!isRecord(tile) || !isNonEmptyString(tile.contentItemId) || !isNonEmptyString(tile.text)) return false
     itemIds.push(tile.contentItemId)
   }
-  return new Set(itemIds).size === itemIds.length
+  if (new Set(itemIds).size !== itemIds.length) return false
+  return value.solvedGroups.every((group) => isRecord(group)
+    && isNonEmptyString(group.groupId) && isIntegerInRange(group.groupOrdinal, 0, 3)
+    && isNonEmptyString(group.label) && Array.isArray(group.tileIds)
+    && group.tileIds.length === 4 && group.tileIds.every(isNonEmptyString))
 }
 
 export function isCrosswordServePayload(value: unknown): boolean {

@@ -61,6 +61,7 @@ export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBindin
         last_activity_at=now()
       where id=$1 and student_id=$2 and course_id=$3 and game_type='match' and current_token_nonce=$4
         and state='open' and current_progress_version=$5
+        and (($13='expiry' and expires_at <= now()) or ($13 <> 'expiry' and expires_at > now()))
       returning *
     ), completion as (
       insert into events (id,session_id,student_id,course_id,event_type,game_type,mode,lever,round,question_id,adapt_granularity,boards_completed,difficulty_level,time_limit,time_taken_ms,is_correct,points_delta,negative_applied,net_after,terminal_reason,board_attempt_id,occurred_at)
@@ -79,6 +80,33 @@ export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBindin
   return rows[0] ? scored : null
 }
 
+/** A terminal request may have committed while its response was lost. Closed
+ * attempts are therefore readable, but only through the attempt-owned event
+ * set; a fresh request body never supplies the placements or score. */
+async function replayMatchAttempt(sql: Sql, attempt: BoardAttempt): Promise<ScoredBoard | null> {
+  if (attempt.scoringSnapshot.gameType !== 'match' || !attempt.terminalReason) return null
+  const rows = await sql.query(
+    `select content_item_id, submitted_text
+       from events
+      where board_attempt_id=$1 and event_type='question_answered' and game_type='match'`,
+    [attempt.id],
+  ) as Array<{ content_item_id: string | null; submitted_text: string | null }>
+  if (rows.length !== attempt.scoringSnapshot.pairs.length) return null
+  const placements = Object.fromEntries(attempt.scoringSnapshot.pairs.map((pair) => [pair.itemId, null])) as Record<string, string | null>
+  for (const row of rows) {
+    if (!row.content_item_id || !(row.content_item_id in placements)) return null
+    placements[row.content_item_id] = row.submitted_text
+  }
+  const terminalReason: MatchTerminalReason = attempt.terminalReason === 'submitted' ? 'submitted' : 'abandoned'
+  return scoreBoard(attempt.scoringSnapshot.pairs, placements, attempt.scoringSnapshot.points, terminalReason)
+}
+
+function terminalMatchResponse(scored: ScoredBoard, terminalReason: MatchTerminalReason) {
+  // A student who abandoned (including server expiry) never earned a reveal.
+  // Keep the score facts replayable, but do not return clue-to-term mappings.
+  return terminalReason === 'submitted' ? scored : { ...scored, pairs: [] }
+}
+
 export async function POST(req: Request) {
   let body: Record<string, unknown>
   try { body = await req.json() } catch { return Response.json({ ok: false, error: 'bad json' }, { status: 400 }) }
@@ -94,7 +122,13 @@ export async function POST(req: Request) {
   if (!sql) return Response.json({ ok: false, error: 'database not configured' }, { status: 500 })
   const binding: BoardAttemptBinding = { attemptId: token.attemptId, studentId: student.id, courseId: course.courseId, gameType: 'match', nonce: token.nonce, boardId: null, itemIds: token.itemIds }
   const attempt = await loadBoundBoardAttempt(sql, binding)
-  if (!attempt || attempt.state !== 'open') return Response.json({ ok: false, error: 'board already finalized', duplicate: true }, { status: 409 })
+  if (!attempt) return Response.json({ ok: false, error: 'board attempt not found' }, { status: 409 })
+  if (attempt.state !== 'open') {
+    const replay = await replayMatchAttempt(sql, attempt)
+    return replay
+      ? Response.json({ ok: true, duplicate: true, ...terminalMatchResponse(replay, attempt.terminalReason === 'submitted' ? 'submitted' : 'abandoned') })
+      : Response.json({ ok: false, error: 'board already finalized', duplicate: true }, { status: 409 })
+  }
   const version = readVersion(body.progress_version)
   if (!version) return Response.json({ ok: false, error: 'invalid progress version' }, { status: 400 })
   if (action === 'progress') {
@@ -107,5 +141,5 @@ export async function POST(req: Request) {
   const terminalReason: MatchTerminalReason = action === 'submit' ? 'submitted' : 'abandoned'
   const scored = await finalizeMatchAttempt(sql, binding, attempt, terminalReason, 'client', version - 1)
   if (!scored) return Response.json({ ok: false, error: 'board changed before finalization', duplicate: true }, { status: 409 })
-  return Response.json({ ok: true, ...scored })
+  return Response.json({ ok: true, ...terminalMatchResponse(scored, terminalReason) })
 }

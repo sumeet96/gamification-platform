@@ -7,6 +7,7 @@ import { selectConnectionsBoard, type EligibleConnectionsBoard } from '@/lib/gam
 import { getGame, type PartitionBoardPoints } from '@/lib/games/registry'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
 import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt } from '@/lib/games/board-attempt'
+import { expireBoardAttempt } from '@/lib/games/expire-board-attempt'
 
 // GET /api/connections/board -- serves one Connections board (package A5).
 // Mirrors app/api/match/board/route.ts's structure closely: least-recently-
@@ -79,19 +80,47 @@ export async function GET(req: Request) {
   // Replay a live attempt before reading approval-gated authoring tables.
   // A board already served remains scoreable even if an instructor retires a
   // member while the student is working.
-  const openAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'connections' })
+  let openAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'connections' })
+  if (openAttempt && isAttemptExpired(openAttempt)) {
+    try {
+      await expireBoardAttempt(sql, openAttempt)
+    } catch (error) {
+      console.error('connections/board: request-time expiry failed', { attemptId: openAttempt.id, error })
+      return serviceUnavailable()
+    }
+    openAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'connections' })
+    if (openAttempt && isAttemptExpired(openAttempt)) return serviceUnavailable()
+  }
   if (openAttempt && !isAttemptExpired(openAttempt) && openAttempt.scoringSnapshot.gameType === 'connections') {
     const snapshot = openAttempt.scoringSnapshot
     const tilesById = new Map(snapshot.groups.flatMap((group) => group.members.map((member) => [member.contentItemId, member] as const)))
     const tiles = snapshot.tileOrder.map((id) => tilesById.get(id)).filter((tile): tile is { contentItemId: string; text: string } => tile !== undefined)
     if (tiles.length !== 16) return Response.json({ ok: false, error: 'failed to load board' }, { status: 500 })
+    let progressRows: Array<{ event_type: 'guess_submitted' | 'group_solved'; group_ordinal: number | null; is_correct: boolean | null }>
+    try {
+      progressRows = await sql`
+        select event_type, group_ordinal, is_correct
+        from events
+        where board_attempt_id = ${openAttempt.id}
+          and game_type = 'connections'
+          and event_type in ('guess_submitted', 'group_solved')
+      ` as typeof progressRows
+    } catch (error) {
+      console.error('connections/board: failed to load replay progress', { attemptId: openAttempt.id, error })
+      return serviceUnavailable()
+    }
+    const solvedOrdinals = new Set(progressRows
+      .filter((row) => row.event_type === 'group_solved' && row.group_ordinal !== null)
+      .map((row) => row.group_ordinal as number))
+    const solvedGroups = snapshot.groups
+      .filter((group) => solvedOrdinals.has(group.ordinal))
+      .map((group) => ({ groupId: group.groupId, groupOrdinal: group.ordinal, label: group.label,
+        tileIds: group.members.map((member) => member.contentItemId) }))
+    const mistakes = progressRows.filter((row) => row.event_type === 'guess_submitted' && row.is_correct === false).length
     const boardToken = issueBoardToken(openAttempt.servedItemIds, student.id, false, snapshot.boardId, 'connections', Math.floor(openAttempt.openedAt.getTime() / 1000), courseId, openAttempt.id, openAttempt.currentTokenNonce)
-    return Response.json({ ok: true, tiles, boardToken, difficultyHonored: false, boardId: snapshot.boardId })
+    return Response.json({ ok: true, tiles, boardToken, difficultyHonored: false, boardId: snapshot.boardId,
+      progressVersion: openAttempt.currentProgressVersion, solvedGroups, mistakes })
   }
-  if (openAttempt && isAttemptExpired(openAttempt)) {
-    return Response.json({ ok: false, error: 'previous board expired', expired: true }, { status: 409 })
-  }
-
   let allBoards: EligibleConnectionsBoard[]
   try {
     // Approval gating is BOARD-level here, not row-level, because this route
@@ -275,5 +304,8 @@ export async function GET(req: Request) {
     // app/api/events/route.ts and app/games/connections/page.tsx's
     // reportAmbiguous()).
     boardId: snapshot.boardId,
+    progressVersion: attempt.currentProgressVersion,
+    solvedGroups: [],
+    mistakes: 0,
   })
 }

@@ -67,6 +67,9 @@ test('board payloads reject duplicate identities and incomplete crossword geomet
     ok: true,
     boardId: 'board',
     boardToken: 'signed',
+    progressVersion: 0,
+    mistakes: 0,
+    solvedGroups: [],
     tiles: Array.from({ length: 16 }, (_, index) => ({ contentItemId: `c${index}`, text: `Tile ${index}` })),
   }
   assert.equal(isConnectionsServePayload(connections), true)
@@ -102,9 +105,9 @@ test('all five serving routes preserve typed course failures and explicit infras
   const expectedCalls: Record<string, number> = {
     'app/api/questions/route.ts': 2,
     'app/api/word/question/route.ts': 7,
-    'app/api/match/board/route.ts': 3,
-    'app/api/connections/board/route.ts': 4,
-    'app/api/crossword/board/route.ts': 5,
+    'app/api/match/board/route.ts': 7,
+    'app/api/connections/board/route.ts': 7,
+    'app/api/crossword/board/route.ts': 8,
   }
 
   for (const [relativePath, expected] of Object.entries(expectedCalls)) {

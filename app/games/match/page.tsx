@@ -34,7 +34,7 @@ interface ClueItem { itemId: string; clue: string }
 // FIX 1: `boardToken` is the server-signed claim over this exact board (issued
 // by GET /api/match/board) -- it rides along with the board data and is sent
 // back verbatim on submit. Never generated or altered client-side.
-interface BoardData { clues: ClueItem[]; terms: string[]; boardToken: string; progressVersion: number }
+interface BoardData { clues: ClueItem[]; terms: string[]; boardToken: string; progressVersion: number; timeLimited: boolean }
 interface PairResult { itemId: string; correct: boolean; submitted: string | null; term: string }
 // FIX 10: a bank tile's identity is this synthetic `id`, assigned once at
 // fetch time -- NOT the term string. Two content_items rows can legitimately
@@ -159,11 +159,11 @@ export default function MatchGame() {
     // sized for six placements, not one MCQ.
     const { difficulty, timeLimit } = resolveLever(cfg, state, 'board')
     try {
-      const params = new URLSearchParams({ difficulty: String(difficulty), session_id: sessionId, round: String(round), board_ordinal: String(boardOrdinal) })
+      const params = new URLSearchParams({ difficulty: String(difficulty), mode: cfg.mode, session_id: sessionId, round: String(round), board_ordinal: String(boardOrdinal) })
       const res = await fetch(`/api/match/board?${params.toString()}`)
       const data = await res.json() as {
         ok?: unknown; error?: unknown; retryable?: unknown
-        clues?: unknown; terms?: unknown; boardToken?: unknown; difficultyHonored?: unknown; progressVersion?: unknown
+        clues?: unknown; terms?: unknown; boardToken?: unknown; difficultyHonored?: unknown; progressVersion?: unknown; placements?: unknown; remainingTimeSeconds?: unknown; lever?: unknown
       }
       const responseKind = classifyServeResponse(
         res.status,
@@ -201,7 +201,10 @@ export default function MatchGame() {
         return
       }
       const progressVersion = data.progressVersion as number
-      setBoard({ clues, terms, boardToken, progressVersion })
+      const restoredPlacements = data.placements as Record<string, string | null>
+      if (!restoredPlacements || typeof restoredPlacements !== 'object') throw new Error('match board response missing placements')
+      if (data.lever !== 'time' && data.lever !== 'none') throw new Error('match board response missing effective lever')
+      setBoard({ clues, terms, boardToken, progressVersion, timeLimited: data.lever === 'time' })
       progressVersionRef.current = progressVersion
       placementQueueRef.current = Promise.resolve()
       placementSyncErrorRef.current = false
@@ -213,10 +216,18 @@ export default function MatchGame() {
       // FIX 10: assign each tile a stable id at fetch time, independent of
       // its term text, so duplicate term strings never collide on removal or
       // on the React `key` below.
-      setBank(terms.map((term, i) => ({ id: `tile-${i}`, term })))
-      setPlacements(Object.fromEntries(clues.map((c) => [c.itemId, null])))
+      const placed = new Map<string, number>()
+      for (const value of Object.values(restoredPlacements)) if (value !== null) placed.set(value, (placed.get(value) ?? 0) + 1)
+      const remainingTerms = terms.filter((term) => {
+        const count = placed.get(term) ?? 0
+        if (count === 0) return true
+        placed.set(term, count - 1)
+        return false
+      })
+      setBank(remainingTerms.map((term, i) => ({ id: `tile-${i}`, term })))
+      setPlacements(restoredPlacements)
       setSelected(null)
-      setTimeLeft(timeLimit)
+      setTimeLeft(typeof data.remainingTimeSeconds === 'number' ? data.remainingTimeSeconds : timeLimit)
       boardStartRef.current = Date.now()
       setPhase('playing')
     } catch (err) {
@@ -565,7 +576,7 @@ export default function MatchGame() {
   // interval after a failed submit -- without it, `phase` stays 'playing',
   // no other dep changes, and the clock is frozen for the rest of the board.
   useEffect(() => {
-    if (phase !== 'playing' || !config || config.lever !== 'time') return
+    if (phase !== 'playing' || !config || !board?.timeLimited) return
     const iv = setInterval(() => {
       if (commitGuardRef.current) return
       setTimeLeft((prev) => {
@@ -579,7 +590,7 @@ export default function MatchGame() {
     }, 1000)
     timerRef.current = iv
     return () => { clearInterval(iv); if (timerRef.current === iv) timerRef.current = null }
-  }, [phase, config, leverState, timerResetKey])
+  }, [phase, config, leverState, timerResetKey, board?.timeLimited])
 
   // Reveal pairs one at a time with a running combo counter before showing
   // the board total -- the thrill is deliberately in the reveal.

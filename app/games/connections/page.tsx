@@ -55,7 +55,7 @@ interface Tile { contentItemId: string; text: string }
 // boardId (FIX 6, A5 review): the plain board id the board route now also
 // returns -- not secret (unlike the shuffle seed, which never leaves the
 // server), needed so board_reported_ambiguous can be joined back to a board.
-interface BoardData { tiles: Tile[]; boardToken: string; boardId: string }
+interface BoardData { tiles: Tile[]; boardToken: string; boardId: string; progressVersion: number }
 interface SolvedGroup { groupId: string; groupOrdinal: number; label: string; tileIds: string[] }
 
 interface GuessResponse {
@@ -68,7 +68,9 @@ interface GuessResponse {
   forced?: boolean
   mistakesAfter?: number
   pointsDelta?: number
+  progressVersion?: number
   duplicate?: boolean
+  stale?: boolean
   reason?: string
 }
 
@@ -148,7 +150,8 @@ export default function ConnectionsGame() {
       const res = await fetch(`/api/connections/board?${params.toString()}`)
       const data = await res.json() as {
         ok?: unknown; error?: unknown; retryable?: unknown
-        tiles?: unknown; boardToken?: unknown; boardId?: unknown
+        tiles?: unknown; boardToken?: unknown; boardId?: unknown; progressVersion?: unknown
+        solvedGroups?: unknown; mistakes?: unknown
       }
       const responseKind = classifyServeResponse(
         res.status,
@@ -170,10 +173,11 @@ export default function ConnectionsGame() {
       }
       const tiles: Tile[] = data.tiles as Tile[]
       tilesByIdRef.current = new Map(tiles.map((t) => [t.contentItemId, t]))
-      setBoard({ tiles, boardToken: data.boardToken as string, boardId: data.boardId as string })
+      setBoard({ tiles, boardToken: data.boardToken as string, boardId: data.boardId as string,
+        progressVersion: data.progressVersion as number })
       setTileOrder(tiles.map((t) => t.contentItemId))
-      setSolvedGroups([])
-      setMistakes(0)
+      setSolvedGroups(data.solvedGroups as SolvedGroup[])
+      setMistakes(data.mistakes as number)
       setSelectedTileIds([])
       setDeselectCount(0)
       setShuffleCount(0)
@@ -312,11 +316,14 @@ export default function ConnectionsGame() {
           round: roundNo,
           guessed_item_ids: guessedIds,
           time_taken_ms: elapsed,
+          progress_version: board.progressVersion,
         }),
       })
       const data = (await res.json()) as GuessResponse
       if (!res.ok || !data?.ok) {
-        if (data?.duplicate) {
+        if (data?.stale) {
+          void fetchBoard(roundNo, roundTotals.boardsPlayed + 1)
+        } else if (data?.duplicate) {
           // The server already scored this exact combination (a race or a
           // retried request) -- reconcile from the read-back rather than
           // treating it as a fresh failure.
@@ -333,6 +340,9 @@ export default function ConnectionsGame() {
         return
       }
       applyGuessResult(data, guessedIds)
+      if (typeof data.progressVersion === 'number') {
+        setBoard((current) => current ? { ...current, progressVersion: data.progressVersion! } : current)
+      }
     } catch (err) {
       console.error('connections: guess submit failed', err)
       setGuessError('Could not submit that guess. Try again.')

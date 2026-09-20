@@ -188,30 +188,21 @@ for (const { path, leverVar, timeLimitVar } of ROUND_BASED_ROUTES) {
   })
 }
 
-test("app/api/crossword/submit/route.ts: board_complete's lever also falls back to 'unresolved' on a lookup error", () => {
+test("app/api/crossword/submit/route.ts: board_complete reuses the immutable serve-time lever", () => {
   const src = readFileSync('app/api/crossword/submit/route.ts', 'utf8')
-  assert.match(src, /getCurrentStudentArmResult/, 'crossword/submit must import getCurrentStudentArmResult')
-  assert.doesNotMatch(
-    src,
-    /\bgetCurrentStudentArm\(\)/,
-    'crossword/submit must not call the plain getCurrentStudentArm() any more'
-  )
   assert.match(
     src,
-    /const boardCompleteArmResult = await getCurrentStudentArmResult\(\)\s*\n\s*const boardCompleteLever(?:: EventLever)? = boardCompleteArmResult\.ok \? resolveArmLever\(boardCompleteArmResult\.arm\) : 'unresolved'/,
-    "crossword/submit's board_complete row must write lever:'unresolved' on a lookup error"
+    /const boardCompleteLever: EventLever = attempt\.lever \?\? 'unresolved'/,
+    "crossword/submit must never re-resolve an arm after the board was served"
   )
 })
 
-test("app/api/crossword/submit/route.ts: unlike the other three, time_limit is NOT nulled when the lever is unresolved", () => {
+test("app/api/crossword/submit/route.ts: time_limit remains the immutable serve-time window", () => {
   const src = readFileSync('app/api/crossword/submit/route.ts', 'utf8')
-  // timeLimitSeconds is resolved from the GET-time snapshot BEFORE
-  // boardCompleteArmResult exists, and the board_complete insert uses it
-  // unconditionally -- never gated on boardCompleteArmResult.ok.
-  const timeLimitDecl = src.indexOf('const timeLimitSeconds = latestTimeLimitSeconds')
-  const armResultDecl = src.indexOf('const boardCompleteArmResult = await getCurrentStudentArmResult()')
-  assert.ok(timeLimitDecl !== -1 && armResultDecl !== -1)
-  assert.ok(timeLimitDecl < armResultDecl, 'timeLimitSeconds must be resolved independently of, and before, the arm-lookup result')
+  const timeLimitDecl = src.indexOf('const timeLimitSeconds = snapshot.timeWindowSeconds')
+  const leverDecl = src.indexOf("const boardCompleteLever: EventLever = attempt.lever ?? 'unresolved'")
+  assert.ok(timeLimitDecl !== -1 && leverDecl !== -1)
+  assert.ok(timeLimitDecl < leverDecl, 'timeLimitSeconds must come from the immutable attempt snapshot')
   const insertMatch = src.match(/timeLimit: timeLimitSeconds, clientElapsed: timeTakenMs/)
   assert.ok(insertMatch, 'the board_complete insert must write the unconditioned timeLimitSeconds, never a value gated on the arm lookup')
 })

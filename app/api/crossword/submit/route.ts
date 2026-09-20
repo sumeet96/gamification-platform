@@ -1,14 +1,10 @@
-import { NeonDbError } from '@neondatabase/serverless'
 import { randomUUID } from 'node:crypto'
 import { getSql } from '@/lib/db/client'
-import { isEventsStudentFkViolation } from '@/lib/db/fk-violation'
-import { getCurrentStudent, getCurrentStudentArmResult, resolveActiveCourseIdUncached, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
-import { resolveArmLever } from '@/lib/game/experimental-arm'
+import { getCurrentStudent, resolveActiveCourseIdUncached, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import type { EventLever } from '@/lib/game/engine'
 import {
-  readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS,
+  readBoardToken, BOARD_TOKEN_TTL_SECONDS,
 } from '@/lib/auth/board-token'
-import { getGame } from '@/lib/games/registry'
 import { attributeStudent, insertAnswerAtomic } from '@/lib/game/answer-commit'
 import { parseSafeInt32 } from '@/lib/game/safe-int32'
 import {
@@ -16,14 +12,13 @@ import {
   applyCheckedWrongOverride,
   type CrosswordBoard, type Direction, type GridState, type BoardGrading,
 } from '@/lib/games/crossword'
-import { resolveCrosswordServeAnchor, claimCrosswordCheckSlot } from '@/lib/games/crossword-serve-anchor'
-import { acknowledgeBoardProgress, isAttemptExpired, loadBoundBoardAttempt } from '@/lib/games/board-attempt'
+import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
+import { acknowledgeBoardProgress, isAttemptExpired, loadBoundBoardAttempt, loadLatestBoardAttemptProgress, validateBoardProgressAgainstAttempt, type CrosswordAttemptProgressSnapshot, type CrosswordAttemptScoringSnapshot } from '@/lib/games/board-attempt'
 
 // POST /api/crossword/submit -- scores crossword play (package A6).
 // Mirrors app/api/connections/submit/route.ts's security shape (board-token
-// verification, the latest-nonce supersession check, cookie-only student
-// attribution, board reconstruction with a live-itemIds match against the
-// token's claim) but, like that route, ONE handler covers TWO operations,
+// verification, immutable attempt binding, and cookie-only student
+// attribution) but, like that route, ONE handler covers TWO operations,
 // distinguished by `body.kind`:
 //
 //   'check'    -- spend one budgeted hint on a single named entry. Fired
@@ -75,13 +70,9 @@ import { acknowledgeBoardProgress, isAttemptExpired, loadBoundBoardAttempt } fro
 //     needed revisiting.
 //   - MED 3 FIX: the full-bonus WINDOW itself (seconds) is no longer
 //     independently re-resolved here. board/route.ts now SNAPSHOTS the
-//     window it showed the student onto that GET's own board_token_issued
-//     row (`time_limit` column) at issue time; this route reads that
-//     snapshot back (see the `latestTimeLimitSeconds` lookup below, folded
-//     into the same query that already checks token supersession) instead
-//     of calling resolveCrosswordTimeWindowSeconds a second time -- so the
-//     window a student is scored against can never drift from the one they
-//     were shown, even if another crossword board completes in between.
+//     window it showed the student in the immutable board-attempt snapshot,
+//     instead of resolving it again at submission time -- so the window a
+//     student is scored against can never drift from the one they were shown.
 //
 // PER-LETTER CHECK (added 8 Aug 2026, same day: `check` started returning
 // checkEntryCells' full auto-correction -- every wrong cell's correct
@@ -256,123 +247,32 @@ import { acknowledgeBoardProgress, isAttemptExpired, loadBoundBoardAttempt } fro
 // everywhere" -- Connections' own derivation exists for exactly the opposite
 // reason.
 
-/** Same small helper app/api/connections/submit/route.ts keeps locally (see
- *  that file's header on why lib/game/answer-commit.ts's insertAnswerAtomic
- *  isn't reused here): a best-effort insert with one retry under a null
- *  student_id on an FK violation (a stale session cookie pointing at a
- *  students row that's gone). Used only for check_spent below.
- *
- *  UPDATED (8 Aug 2026, HIGH 1 + MED 3, two independent adversarial reviews
- *  of the per-letter-check diff): the docstring here used to reason that a
- *  failed insert "only risks UNDER-counting checksUsed on the next lookup
- *  (one free check), never over-counting" -- that was true when `check`'s
- *  full auto-correction still just returned right/wrong, but it stopped
- *  being true the moment `check` started returning every wrong cell's
- *  correct letter (checkEntryCells): a failed insert that still let the
- *  response carry `cells` was not "one free check", it was an unbounded
- *  ANSWER-KEY ORACLE bounded only by the check budget, because the failure
- *  never counted against that budget. `round`/`time_taken_ms` int4-overflow
- *  (a client-triggerable 22003 from Postgres) was one concrete way to force
- *  that failure on demand. The caller now discards `cells` unless this
- *  function returns `true` -- i.e. unless the insert is CONFIRMED committed
- *  -- so a failed insert now correctly costs the student the whole check
- *  (no letters, no budget spent), never the reverse.
- *
- *  check_spent still has no ON CONFLICT dedupe target for the SAME reason as
- *  before -- repeat checks of one entry are deliberately allowed to
- *  double-spend (see the file header) -- except for this same review's
- *  MED 3 (the per-letter-check diff's MED 3, not the pre-existing time-lever
- *  MED 3 higher up this file): `check_ordinal` below, keyed to
- *  `check_anchor_nonce` (SECOND-OPINION REVIEW FIX, 9 Aug 2026 -- see this
- *  file header's block by that name, and
- *  lib/games/crossword-serve-anchor.ts's own header note, for why the lock is
- *  no longer keyed to the request's own token nonce), whose unique index
- *  (db/020, superseding db/018's wrong-keyed one) exists purely to make
- *  concurrent duplicate inserts within one serve cycle collide; a 23505 from
- *  that index lands here as an ordinary insert failure (logged, then
- *  `false`), never a special-cased success. SUPERSEDED-BUT-KEPT 9 Aug 2026
- *  (FOURTH FIX, escalated review): both `check_ordinal` and
- *  `check_anchor_nonce` are now written from `claimCrosswordCheckSlot`'s
- *  atomic result (lib/games/crossword-serve-anchor.ts) rather than a
- *  separately-counted value, so one anchor row can structurally never hand
- *  out the same ordinal twice -- this 23505 branch should be unreachable in
- *  normal operation now. Left in place as defence in depth (db/020's index
- *  still exists, additive-only, and a bug elsewhere should fail closed here
- *  rather than crash), not because the race it once guarded against is still
- *  live. */
-async function insertBestEffort(
-  insert: (studentId: string | null) => Promise<unknown>,
-  studentId: string | null,
-  label: string
-): Promise<boolean> {
-  try {
-    await insert(studentId)
-    return true
-  } catch (err) {
-    // events now carries a SECOND foreign key (course_id -> courses(id),
-    // db/031-in-flight) alongside the pre-existing student_id -> students(id)
-    // one, so a bare `err.code === '23503'` is no longer unambiguously a
-    // student_id violation -- isEventsStudentFkViolation (lib/db/fk-violation.ts)
-    // disambiguates by the violated constraint's own name so a courses FK
-    // violation can never trigger this retry and misfile a real student's
-    // row as anonymous.
-    if (isEventsStudentFkViolation(err)) {
-      console.error(`crossword/submit: student_id fk violation on ${label}, retrying with null student_id`, {
-        student_id: studentId,
-        message: err.message,
-      })
-      try {
-        await insert(null)
-        return true
-      } catch (retryErr) {
-        console.error(`crossword/submit: retry insert with null student_id also failed (${label})`, retryErr)
-        return false
-      }
-    }
-    if (err instanceof NeonDbError && err.code === '23505') {
-      // Lost a concurrency race against db/020's (check_anchor_nonce,
-      // check_ordinal) unique index (this review's MED 3, the per-letter-
-      // check diff, hardened again 9 Aug 2026 by the SECOND-OPINION REVIEW
-      // FIX -- see the docstring above) -- another request racing the SAME
-      // serve cycle (whatever token nonce it happened to carry) already
-      // claimed this ordinal. Expected, not a real error; logged distinctly
-      // so it isn't confused with a genuine failure at analysis time. Still
-      // returns `false`: the caller must treat this exactly like any other
-      // failed insert (no cells).
-      console.error(`crossword/submit: ${label} lost a concurrency race on check_ordinal (expected under contention)`, {
-        student_id: studentId,
-      })
-      return false
-    }
-    console.error(`crossword/submit: ${label} insert failed`, err)
-    return false
-  }
-}
-
-type BoardRow = {
-  content_item_id: string
-  fragment: string
-  x: number
-  y: number
-  direction: string
-  subject: string
-}
-
-/** Reassemble the full CrosswordBoard (WITH answers -- server-side only,
- *  never sent back to the client except inside `reveal` on a genuine
- *  'complete') from the flat query result. */
-function buildBoard(rows: readonly BoardRow[], boardId: string): CrosswordBoard {
+function buildBoard(snapshot: CrosswordAttemptScoringSnapshot): CrosswordBoard {
   return {
-    boardId,
-    subject: rows[0]?.subject ?? '',
-    entries: rows.map((r) => ({
-      contentItemId: r.content_item_id,
-      answer: r.fragment,
-      x: r.x,
-      y: r.y,
-      direction: r.direction as Direction,
+    boardId: snapshot.boardId,
+    subject: '',
+    entries: snapshot.entries.map((entry) => ({
+      contentItemId: entry.contentItemId,
+      answer: entry.answer,
+      x: entry.x,
+      y: entry.y,
+      direction: entry.direction as Direction,
     })),
   }
+}
+
+function mergeProgress(board: CrosswordBoard, prior: CrosswordAttemptProgressSnapshot | null, grid: GridState): CrosswordAttemptProgressSnapshot {
+  const cells = Object.fromEntries(grid)
+  const hardCheckedItemIds = prior?.hardCheckedItemIds ?? []
+  for (const entry of board.entries) {
+    if (!hardCheckedItemIds.includes(entry.contentItemId)) continue
+    for (let offset = 0; offset < entry.answer.length; offset++) {
+      const x = entry.direction === 'H' ? entry.x + offset : entry.x
+      const y = entry.direction === 'V' ? entry.y + offset : entry.y
+      cells[`${x},${y}`] = entry.answer[offset] ?? ''
+    }
+  }
+  return { schemaVersion: 1, gameType: 'crossword', cells, hardCheckedItemIds, checksUsed: prior?.checksUsed ?? 0 }
 }
 
 /** Defensive parse of the client's cell-keyed fill state -- an object, never
@@ -413,6 +313,8 @@ const TERMINAL_REASONS = ['solved', 'abandoned'] as const
 export async function finalizeCrosswordAttempt(sql: NonNullable<ReturnType<typeof getSql>>, input: {
   attemptId: string; studentId: string; courseId: string; nonce: string
   terminalReason: 'solved' | 'abandoned'; terminalSource: 'client' | 'pagehide' | 'expiry'
+  progressVersion: number
+  progressSnapshot?: CrosswordAttemptProgressSnapshot
   checksUsed: number; correct: number; wrong: number; notAttempted: number
   timeLimit: number | null; clientElapsed: number | null; serverElapsed: number | null
   lever: EventLever; perfect: boolean; net: number; negativeApplied: boolean
@@ -428,9 +330,20 @@ export async function finalizeCrosswordAttempt(sql: NonNullable<ReturnType<typeo
       update board_attempts set state='closed', finalization_id=$18,
         terminal_reason=$5, terminal_source=$6, terminal_at=case when $6='expiry' then expires_at else now() end,
         completion_event_id=(select completion_id from event_ids),
-        round_stop_event_id=case when $5='abandoned' then (select stop_id from event_ids) else null end
+        round_stop_event_id=case when $5='abandoned' then (select stop_id from event_ids) else null end,
+        current_progress_version=case when $20::jsonb is null then current_progress_version else current_progress_version + 1 end
       where id=$1 and student_id=$2 and course_id=$3 and game_type='crossword'
-        and current_token_nonce=$4 and state='open' returning *
+        and current_token_nonce=$4 and state='open' and current_progress_version=$19
+        and (($6='expiry' and expires_at <= now()) or ($6 <> 'expiry' and expires_at > now())) returning *
+    ), progress_event as (
+      insert into events (session_id,student_id,course_id,event_type,game_type,lever,round,question_id,board_id,adapt_granularity,board_attempt_id,occurred_at)
+      select session_id,student_id,course_id,'board_progress','crossword',lever,client_round,current_token_nonce,board_id,'board',id,terminal_at
+      from claimed where $20::jsonb is not null returning id,board_attempt_id,created_at
+    ), progress as (
+      insert into board_attempt_progress (attempt_id,version,snapshot,event_id,acknowledged_at)
+      select c.id,c.current_progress_version,$20::jsonb,e.id,e.created_at
+      from claimed c join progress_event e on e.board_attempt_id=c.id
+      returning attempt_id
     ), completion as (
       insert into events (id,session_id,student_id,course_id,event_type,game_type,lever,round,question_id,board_id,adapt_granularity,checks_used,entries_correct,entries_wrong,entries_not_attempted,time_limit,time_taken_ms,server_time_taken_ms,terminal_reason,is_correct,points_delta,negative_applied,board_attempt_id,occurred_at)
       select completion_event_id,session_id,student_id,course_id,'board_complete','crossword',$14,client_round,current_token_nonce,board_id,'board',$7,$8,$9,$10,$11,$12,$13,$5,$15,$16,$17,id,terminal_at from claimed
@@ -440,10 +353,66 @@ export async function finalizeCrosswordAttempt(sql: NonNullable<ReturnType<typeo
       select c.round_stop_event_id,c.session_id,c.student_id,c.course_id,'round_stop','crossword',c.client_round,'abandoned',c.id,c.terminal_at from claimed c where $5='abandoned'
       returning id,board_attempt_id
     )
-    select c.id from claimed c join completion x on x.board_attempt_id=c.id left join stopped s on s.board_attempt_id=c.id
+    select c.id from claimed c join completion x on x.board_attempt_id=c.id
+      left join stopped s on s.board_attempt_id=c.id left join progress p on p.attempt_id=c.id
   `, [input.attemptId,input.studentId,input.courseId,input.nonce,input.terminalReason,input.terminalSource,
     input.checksUsed,input.correct,input.wrong,input.notAttempted,input.timeLimit,input.clientElapsed,
-    input.serverElapsed,input.lever,input.perfect,input.net,input.negativeApplied,randomUUID()])
+    input.serverElapsed,input.lever,input.perfect,input.net,input.negativeApplied,randomUUID(),input.progressVersion,
+    input.progressSnapshot ? JSON.stringify(input.progressSnapshot) : null])
+}
+
+/** Replays a committed terminal result from the attempt snapshot and its last
+ * acknowledged grid. This is deliberately independent of the retry body's
+ * grid: a lost response must not let later client edits change the reveal. */
+async function replayCrosswordCompletion(
+  sql: NonNullable<ReturnType<typeof getSql>>,
+  attempt: import('@/lib/games/board-attempt').BoardAttempt,
+) {
+  if (attempt.scoringSnapshot.gameType !== 'crossword') return null
+  const stored = (await sql`
+    select checks_used, entries_correct, entries_wrong, entries_not_attempted,
+           points_delta, time_limit, server_time_taken_ms
+      from events
+     where board_attempt_id = ${attempt.id} and event_type = 'board_complete' and game_type = 'crossword'
+     limit 1
+  `) as Array<{
+    checks_used: number | null; entries_correct: number | null; entries_wrong: number | null
+    entries_not_attempted: number | null; points_delta: number | null
+    time_limit: number | null; server_time_taken_ms: number | null
+  }>
+  if (!stored[0]) return null
+  const snapshot = attempt.scoringSnapshot
+  const board = buildBoard(snapshot)
+  const progress = await loadLatestBoardAttemptProgress(sql, attempt)
+  if (attempt.currentProgressVersion > 0 && progress?.gameType !== 'crossword') return null
+  const persisted = progress?.gameType === 'crossword' ? progress : null
+  const grading = applyCheckedWrongOverride(
+    gradeBoard(board, new Map(Object.entries(persisted?.cells ?? {}))),
+    new Set(persisted?.hardCheckedItemIds ?? []),
+  )
+  const checksUsed = stored[0].checks_used ?? persisted?.checksUsed ?? 0
+  const scored = scoreBoard(
+    {
+      correct: stored[0].entries_correct ?? grading.correct,
+      wrong: stored[0].entries_wrong ?? grading.wrong,
+      notAttempted: stored[0].entries_not_attempted ?? grading.notAttempted,
+      statuses: grading.statuses,
+    },
+    checksUsed,
+    board.entries.length,
+    snapshot.points,
+    timeBonusFor(stored[0].server_time_taken_ms ?? Number.POSITIVE_INFINITY, (stored[0].time_limit ?? 0) * 1000, snapshot.points.maxTimeBonus),
+  )
+  return {
+    checksUsed,
+    ...scored,
+    net: stored[0].points_delta ?? scored.net,
+    ...(attempt.terminalReason === 'solved' ? { reveal: board.entries.map((entry) => ({
+      contentItemId: entry.contentItemId,
+      answer: entry.answer,
+      status: grading.statuses.get(entry.contentItemId)!,
+    })) } : {}),
+  }
 }
 
 export async function POST(req: Request) {
@@ -458,12 +427,6 @@ export async function POST(req: Request) {
   if (kind !== 'check' && kind !== 'complete' && kind !== 'progress') {
     return Response.json({ ok: false, error: 'invalid kind' }, { status: 400 })
   }
-
-  const game = getGame('crossword')
-  if (game.points.kind !== 'grid') {
-    return Response.json({ ok: false, error: 'unsupported scoring shape for this game' }, { status: 400 })
-  }
-  const points = game.points
 
   const sql = getSql()
   if (!sql) return Response.json({ ok: false, error: 'database not configured' }, { status: 500 })
@@ -493,35 +456,9 @@ export async function POST(req: Request) {
   const sessionId = typeof body.session_id === 'string' ? body.session_id : null
   if (!sessionId) return Response.json({ ok: false, error: 'missing session_id' }, { status: 400 })
 
-  // Same supersession check connections/submit uses: a token that is no
-  // longer the LATEST issued for this (student, session) is rejected, whether
-  // or not the newer board was ever played. Also fetches `time_limit` off
-  // that same row (MED 3 fix): once `isTokenCurrent` below confirms
-  // `latestNonce === tokenPayload.nonce`, this row IS the board_token_issued
-  // row for the token being redeemed, so its snapshotted `time_limit` is the
-  // exact window this student was shown at GET time -- read here instead of
-  // a second, independently-resolved query further down.
-  let latestNonce: string | null = null
-  let latestTimeLimitSeconds: number | null = null
-  try {
-    const latest = (await sql`
-      select question_id, time_limit from events
-      where event_type = ${BOARD_TOKEN_ISSUED_EVENT_TYPE}
-        and student_id = ${student.id}
-        and session_id = ${sessionId}
-        and game_type = 'crossword'
-      order by id desc
-      limit 1
-    `) as Array<{ question_id: string | null; time_limit: number | null }>
-    latestNonce = latest.length > 0 ? latest[0].question_id : null
-    latestTimeLimitSeconds = latest.length > 0 ? latest[0].time_limit : null
-  } catch (err) {
-    console.error('crossword/submit: latest-token lookup failed', err)
-    return Response.json({ ok: false, error: 'failed to verify board token' }, { status: 500 })
-  }
-  if (!isTokenCurrent(latestNonce, tokenPayload.nonce)) {
-    return Response.json({ ok: false, error: 'board token superseded', duplicate: true }, { status: 409 })
-  }
+  // The bound board attempt is the authority for this token. A restored tab
+  // has a new client session id but must still be able to continue the
+  // server-owned open attempt, so no per-session marker gates this request.
 
   // HIGH 1 FIX (see parseSafeInt32's own header comment): reject an
   // out-of-int4-range or non-integer `round`/`time_taken_ms` at the door,
@@ -739,57 +676,21 @@ export async function POST(req: Request) {
     gameType: 'crossword', nonce: tokenPayload.nonce, boardId: tokenPayload.boardId,
     itemIds: tokenPayload.itemIds,
   })
-  if (!attempt || attempt.scoringSnapshot.gameType !== 'crossword' || attempt.state !== 'open') {
+  if (!attempt || attempt.scoringSnapshot.gameType !== 'crossword') {
     return Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
+  }
+  if (attempt.state !== 'open') {
+    if (kind !== 'complete') return Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
+    const replay = await replayCrosswordCompletion(sql, attempt)
+    return replay
+      ? Response.json({ ok: true, duplicate: true, ...replay })
+      : Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
   }
   if (isAttemptExpired(attempt)) return Response.json({ ok: false, error: 'board attempt expired', expired: true }, { status: 409 })
 
-  // The board, reconstructed server-side WITH answers -- never trusted from
-  // anything the client sent, and never returned to the client wholesale
-  // (only the reveal array below, and only once the board is genuinely being
-  // completed).
-  let boardRows: BoardRow[]
-  try {
-    boardRows = (await sql`
-      select
-        ce.content_item_id,
-        ce.fragment,
-        ce.x,
-        ce.y,
-        ce.direction,
-        cb.subject as subject
-      from crossword_entries ce
-      join content_items ci on ci.id = ce.content_item_id
-      join crossword_boards cb on cb.id = ce.board_id
-      where ce.board_id = ${tokenPayload.boardId}
-        and ci.retired_at is null
-        -- Must match the serve route's predicate exactly. If serve and grade
-        -- disagree, a board served a second before an item was un-approved
-        -- grades against a different row set -- a correctness bug, not a policy
-        -- gap. See DECISIONS.md "Serving is gated on approval, 17 Aug 2026".
-        and ci.reviewed_at is not null
-      order by ce.ordinal
-    `) as BoardRow[]
-  } catch (err) {
-    console.error('crossword/submit: board reconstruction query failed', err)
-    return Response.json({ ok: false, error: 'lookup failed' }, { status: 500 })
-  }
-  if (boardRows.length === 0) {
-    console.error('crossword/submit: reconstructed board has no live entries', { board_id: tokenPayload.boardId })
-    return Response.json({ ok: false, error: 'unknown or changed board' }, { status: 404 })
-  }
-  // Defence in depth: the token's itemIds claim must still be exactly this
-  // board's live entry set. A mismatch would mean the board changed between
-  // issue and redeem (a retirement mid-flight) -- reject rather than score
-  // against a board the student was never actually shown.
-  const liveItemIds = boardRows.map((r) => r.content_item_id).sort()
-  if (JSON.stringify(liveItemIds) !== JSON.stringify([...tokenPayload.itemIds].sort())) {
-    console.error('crossword/submit: token itemIds no longer match the live board', {
-      board_id: tokenPayload.boardId,
-    })
-    return Response.json({ ok: false, error: 'board changed since it was served' }, { status: 409 })
-  }
-  const board = buildBoard(boardRows, tokenPayload.boardId)
+  const snapshot = attempt.scoringSnapshot
+  const points = snapshot.points
+  const board = buildBoard(snapshot)
   const entryCount = board.entries.length
 
   const grid = parseGrid(body.grid)
@@ -800,11 +701,12 @@ export async function POST(req: Request) {
     if (!version.ok || version.value === null || version.value < 1) {
       return Response.json({ ok: false, error: 'invalid progress_version' }, { status: 400 })
     }
+    const prior = await loadLatestBoardAttemptProgress(sql, attempt)
     const acknowledged = await acknowledgeBoardProgress(sql, {
       attemptId: attempt.id, studentId: student.id, courseId: attemptCourseId,
       gameType: 'crossword', nonce: tokenPayload.nonce, boardId: tokenPayload.boardId,
       itemIds: tokenPayload.itemIds, version: version.value,
-      snapshot: { schemaVersion: 1, gameType: 'crossword', cells: Object.fromEntries(grid), hardCheckedItemIds: [], checksUsed: 0 },
+      snapshot: mergeProgress(board, prior?.gameType === 'crossword' ? prior : null, grid),
     })
     if (!acknowledged) return Response.json({ ok: false, error: 'progress rejected' }, { status: 409 })
     return Response.json({ ok: true, progressVersion: acknowledged.version })
@@ -887,18 +789,20 @@ export async function POST(req: Request) {
     // guaranteed within `[1, budget]` -- both the budget gate AND the tier
     // boundary are now the SAME claim, not two things that could drift apart
     // under contention.
-    const budget = checkBudget(entryCount, points)
-    const claim = await claimCrosswordCheckSlot(sql, anchor.id, budget)
-    if (claim.outcome === 'error') {
-      return Response.json({ ok: false, error: 'failed to claim check budget' }, { status: 500 })
+    const progressVersion = parseSafeInt32(body.progress_version)
+    if (!progressVersion.ok || progressVersion.value === null || progressVersion.value < 1) {
+      return Response.json({ ok: false, error: 'invalid progress_version' }, { status: 400 })
     }
-    if (claim.outcome === 'exhausted') {
+    const prior = await loadLatestBoardAttemptProgress(sql, attempt)
+    const priorCrossword = prior?.gameType === 'crossword' ? prior : null
+    const budget = checkBudget(entryCount, points)
+    const checkOrdinal = (priorCrossword?.checksUsed ?? 0) + 1
+    if (checkOrdinal > budget) {
       return Response.json(
         { ok: false, error: 'check budget exhausted', duplicate: false, budgetExhausted: true },
         { status: 409 }
       )
     }
-    const checkOrdinal = claim.ordinal
 
     // `tier` is derived EXCLUSIVELY from the ordinal the atomic claim just
     // returned, never from a separate read. Structurally non-null here:
@@ -960,18 +864,6 @@ export async function POST(req: Request) {
     // audit trail and as defence-in-depth against their unique index, even
     // though `checks_claimed` (db/021) is what actually enforced uniqueness
     // for this ordinal (see the FOURTH FIX header block).
-    const insertCheckSpent = (studentId: string | null) =>
-      sql`
-        insert into events
-          (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
-           question_id, board_id, content_item_id, is_correct, adapt_granularity, time_taken_ms,
-           corrected_cell_count, corrected_cells, check_ordinal, check_tier, check_anchor_nonce)
-        values
-          (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'check_spent', 'crossword', ${null}, ${checkSpentLever}, ${round},
-           ${tokenPayload.nonce}, ${tokenPayload.boardId}, ${contentItemId}, ${correct}, 'board', ${timeTakenMs},
-           ${correctedCells.length}, ${JSON.stringify(correctedCells)}::jsonb, ${checkOrdinal}, ${tier},
-           ${anchor.nonce})
-      `
     // HIGH 1 FIX (per-letter-check diff, unchanged by this pass): `cells`
     // (the per-letter answer key for this entry, on a HARD check) is emitted
     // ONLY once the insert above is CONFIRMED committed. A failure here --
@@ -984,30 +876,49 @@ export async function POST(req: Request) {
     // a lockout: the total budget is a small flat constant, and a genuine
     // round boundary resets it regardless of how many claims a prior cycle
     // lost to transient insert failures.
-    const committed = await insertBestEffort(insertCheckSpent, studentIdForInsert, 'check_spent')
-    if (!committed) {
-      return Response.json({ ok: false, error: 'failed to record check' }, { status: 500 })
-    }
-
     // A hard check mutates the factual grid (revealed letters) and its forced-
-    // wrong state. Acknowledge that state before returning any letters; a
-    // killed request can then be expired from the same committed snapshot.
-    const progressVersion = parseSafeInt32(body.progress_version)
-    if (!progressVersion.ok || progressVersion.value === null || progressVersion.value < 1) {
-      return Response.json({ ok: false, error: 'invalid progress_version' }, { status: 400 })
-    }
+    // wrong state. The check event and full acknowledgement are one statement:
+    // a failed request commits neither answer material nor a stale snapshot.
     const progressedGrid = Object.fromEntries(grid)
     if (tier === 'hard') {
       for (const cell of cells) if (!cell.correct && cell.correctLetter) progressedGrid[`${cell.x},${cell.y}`] = cell.correctLetter
     }
-    const progress = await acknowledgeBoardProgress(sql, {
-      attemptId: attempt.id, studentId: student.id, courseId: attemptCourseId,
-      gameType: 'crossword', nonce: tokenPayload.nonce, boardId: tokenPayload.boardId,
-      itemIds: tokenPayload.itemIds, version: progressVersion.value,
-      snapshot: { schemaVersion: 1, gameType: 'crossword', cells: progressedGrid,
-        hardCheckedItemIds: tier === 'hard' && !correct ? [contentItemId] : [], checksUsed: checkOrdinal },
-    })
-    if (!progress) return Response.json({ ok: false, error: 'failed to acknowledge checked grid' }, { status: 409 })
+    const hardCheckedItemIds = new Set(priorCrossword?.hardCheckedItemIds ?? [])
+    if (tier === 'hard' && !correct) hardCheckedItemIds.add(contentItemId)
+    const progressSnapshot = { schemaVersion: 1 as const, gameType: 'crossword' as const, cells: progressedGrid,
+      hardCheckedItemIds: [...hardCheckedItemIds], checksUsed: checkOrdinal }
+    if (!validateBoardProgressAgainstAttempt(attempt, progressSnapshot)) {
+      return Response.json({ ok: false, error: 'invalid checked grid' }, { status: 400 })
+    }
+    const progress = await sql.query(`
+      with claimed as (
+        update board_attempts set current_progress_version=$8, last_activity_at=now()
+        where id=$1 and student_id=$2 and course_id=$3 and game_type='crossword'
+          and current_token_nonce=$4 and state='open' and expires_at > now()
+          and current_progress_version=$8-1
+        returning *
+      ), check_event as (
+        insert into events
+          (session_id,student_id,course_id,event_type,game_type,mode,lever,round,question_id,board_id,
+           content_item_id,is_correct,adapt_granularity,time_taken_ms,corrected_cell_count,corrected_cells,
+           check_ordinal,check_tier,check_anchor_nonce,board_attempt_id)
+        select session_id,$5,$6,'check_spent','crossword',null,$7,$9,current_token_nonce,board_id,
+               $10,$11,'board',$12,$13,$14::jsonb,$15,$16,current_token_nonce,id
+        from claimed returning id,board_attempt_id,created_at
+      ), progress_event as (
+        insert into events (session_id,student_id,course_id,event_type,game_type,mode,lever,round,question_id,board_id,adapt_granularity,board_attempt_id,occurred_at)
+        select c.session_id,$5,$6,'board_progress','crossword',c.mode,c.lever,c.client_round,c.current_token_nonce,c.board_id,'board',c.id,now()
+        from claimed c join check_event e on e.board_attempt_id=c.id returning id,board_attempt_id,created_at
+      ), progress as (
+        insert into board_attempt_progress (attempt_id,version,snapshot,event_id,acknowledged_at)
+        select c.id,$8,$17::jsonb,e.id,e.created_at from claimed c join progress_event e on e.board_attempt_id=c.id
+        returning version
+      ) select version from progress
+    `, [attempt.id, student.id, attemptCourseId, tokenPayload.nonce, studentIdForInsert,
+      studentIdForInsert === null ? null : courseId, checkSpentLever, progressVersion.value,
+      round, contentItemId, correct, timeTakenMs, correctedCells.length, JSON.stringify(correctedCells),
+      checkOrdinal, tier, JSON.stringify(progressSnapshot)]) as Array<{ version: number }>
+    if (!progress[0]) return Response.json({ ok: false, error: 'failed to acknowledge checked grid' }, { status: 409 })
 
     return Response.json({
       ok: true,
@@ -1016,7 +927,7 @@ export async function POST(req: Request) {
       tier,
       checksRemaining: Math.max(0, budget - checkOrdinal),
       cells,
-      progressVersion: progress.version,
+      progressVersion: progress[0].version,
     })
   }
 
@@ -1037,7 +948,13 @@ export async function POST(req: Request) {
   // alone is no longer trustworthy here: full auto-correction on `check`
   // means a checked-wrong entry's cells now hold the CORRECT letters, so
   // gradeBoard would otherwise score it 'correct'.
-  const rawGrading = gradeBoard(board, grid)
+  const latestProgress = await loadLatestBoardAttemptProgress(sql, attempt)
+  const scoringProgress = latestProgress?.gameType === 'crossword' ? latestProgress : null
+  const completionProgress = mergeProgress(board, scoringProgress, grid)
+  if (!validateBoardProgressAgainstAttempt(attempt, completionProgress)) {
+    return Response.json({ ok: false, error: 'invalid completion grid' }, { status: 400 })
+  }
+  const rawGrading = gradeBoard(board, new Map(Object.entries(completionProgress.cells)))
 
   // Never trust a client-supplied checks-used count OR elapsed time: both are
   // recomputed fresh, together, from the ANCHORED serve cycle for this
@@ -1056,7 +973,7 @@ export async function POST(req: Request) {
     })
     return Response.json({ ok: false, error: 'failed to compute check budget' }, { status: 500 })
   }
-  const checksUsed = anchor.checksUsed
+  const checksUsed = scoringProgress?.checksUsed ?? 0
   const serverElapsedMs: number | null = anchor.elapsedMs
 
   // FORCED-WRONG GRADING: any entry with a committed, HARD-tier check_spent
@@ -1067,17 +984,11 @@ export async function POST(req: Request) {
   // never from anything the client claims. Scoped to the SAME cycle
   // `checksUsed` above is scoped to, so a round-1 hard check never bleeds
   // into round 2's grading.
-  const grading = applyCheckedWrongOverride(rawGrading, anchor.checkedWrongEntries)
+  const grading = applyCheckedWrongOverride(rawGrading, new Set(completionProgress.hardCheckedItemIds))
 
-  // The full-bonus window (seconds) -- read back from the SNAPSHOT
-  // board/route.ts wrote onto this token's own board_token_issued row at
-  // issue time (MED 3 fix, `latestTimeLimitSeconds` above), never
-  // independently re-resolved here and never trusted from anything the
-  // client sent. A null snapshot (a token issued before this fix shipped, or
-  // a write that failed at GET time -- both "should not happen" for a live
-  // token) falls through to `timeBonusFor`'s own windowMs<=0 guard, which
-  // pays zero bonus rather than fabricate a window.
-  const timeLimitSeconds = latestTimeLimitSeconds
+  // The full-bonus window was stored in this immutable attempt snapshot at
+  // serve time. It is never independently re-resolved or client-supplied.
+  const timeLimitSeconds = snapshot.timeWindowSeconds
   const timeBonus = timeBonusFor(
     serverElapsedMs ?? Number.POSITIVE_INFINITY,
     (timeLimitSeconds ?? 0) * 1000,
@@ -1129,8 +1040,10 @@ export async function POST(req: Request) {
   // actually scored against regardless of arm, and nulling it here would
   // stop the bonus decaying at all, a scoring ADVANTAGE, not a safe default.
   // Only the lever LABEL is uncertain on a lookup failure.
-  const boardCompleteArmResult = await getCurrentStudentArmResult()
-  const boardCompleteLever: EventLever = boardCompleteArmResult.ok ? resolveArmLever(boardCompleteArmResult.arm) : 'unresolved'
+  // The attempt owns the effective lever resolved at serve time. Re-reading
+  // an enrollment here could relabel a board after the fact and makes expiry
+  // depend on a later lookup rather than the treatment the student received.
+  const boardCompleteLever: EventLever = attempt.lever ?? 'unresolved'
   //
   // FIFTH FIX (9 Aug 2026, escalated review, HIGH finding): `question_id`
   // below is `anchor.nonce`, NOT `tokenPayload.nonce` -- this used to key
@@ -1152,6 +1065,8 @@ export async function POST(req: Request) {
     const finalized = await finalizeCrosswordAttempt(sql, {
       attemptId: attempt.id, studentId: student.id, courseId: attemptCourseId,
       nonce: tokenPayload.nonce, terminalReason, terminalSource: 'client', checksUsed,
+      progressVersion: attempt.currentProgressVersion,
+      progressSnapshot: completionProgress,
       correct: grading.correct, wrong: grading.wrong, notAttempted: grading.notAttempted,
       timeLimit: timeLimitSeconds, clientElapsed: timeTakenMs, serverElapsed: serverElapsedMs,
       lever: boardCompleteLever, perfect: scored.perfect, net: scored.net,
@@ -1242,11 +1157,11 @@ export async function POST(req: Request) {
         )
         const storedScored = scoreBoard(storedGrading, storedChecksUsed, entryCount, points, storedTimeBonus)
         const exactNet = stored[0].points_delta ?? storedScored.net
-        const reveal = board.entries.map((e) => ({
+        const reveal = terminalReason === 'solved' ? board.entries.map((e) => ({
           contentItemId: e.contentItemId,
           answer: e.answer,
           status: freshGrading.statuses.get(e.contentItemId)!,
-        }))
+        })) : undefined
         return Response.json(
           {
             ok: false,
@@ -1255,7 +1170,7 @@ export async function POST(req: Request) {
             checksUsed: storedChecksUsed,
             ...storedScored,
             net: exactNet,
-            reveal,
+            ...(reveal ? { reveal } : {}),
           },
           { status: 409 }
         )
@@ -1275,11 +1190,11 @@ export async function POST(req: Request) {
   // 'inserted': the board is genuinely being completed for the first time.
   // Only now does the answer key reach the client, entry by entry, alongside
   // each entry's graded status.
-  const reveal = board.entries.map((e) => ({
+  const reveal = terminalReason === 'solved' ? board.entries.map((e) => ({
     contentItemId: e.contentItemId,
     answer: e.answer,
     status: grading.statuses.get(e.contentItemId)!,
-  }))
+  })) : undefined
 
-  return Response.json({ ok: true, checksUsed, ...scored, reveal })
+  return Response.json({ ok: true, checksUsed, ...scored, ...(reveal ? { reveal } : {}) })
 }

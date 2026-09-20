@@ -2,15 +2,14 @@ import { NeonDbError } from '@neondatabase/serverless'
 import { randomUUID } from 'node:crypto'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
-import { readBoardToken, isTokenCurrent, BOARD_TOKEN_ISSUED_EVENT_TYPE } from '@/lib/auth/board-token'
-import { getGame } from '@/lib/games/registry'
+import { readBoardToken } from '@/lib/auth/board-token'
 import { attributeStudent, insertAnswerAtomic } from '@/lib/game/answer-commit'
+import { parseSafeInt32 } from '@/lib/game/safe-int32'
 import {
   evaluateGuess, guessHash, scoreBoard, isMistakeBudgetExhausted, deriveTerminalReason,
-  type ConnectionsBoard, type ConnectionsGroup, type TerminalReason,
+  type ConnectionsBoard, type TerminalReason,
 } from '@/lib/games/connections'
-import { insertGroupSolvedIfMissing } from '@/lib/games/connections-group-solved'
-import { isAttemptExpired, loadBoundBoardAttempt } from '@/lib/games/board-attempt'
+import { isAttemptExpired, loadBoundBoardAttempt, type ConnectionsAttemptScoringSnapshot } from '@/lib/games/board-attempt'
 
 // POST /api/connections/submit -- scores Connections play (package A5).
 // Mirrors app/api/match/submit/route.ts's security shape (board-token
@@ -41,83 +40,14 @@ import { isAttemptExpired, loadBoundBoardAttempt } from '@/lib/games/board-attem
 // Never reveals a group's label before it is actually solved, and never
 // reveals another group's membership -- see the response shapes below.
 
-/** Same small helper app/api/match/submit/route.ts keeps locally (see that
- *  file's header on why lib/game/answer-commit.ts's insertAnswerAtomic isn't
- *  reused here): a best-effort insert with one retry under a null student_id
- *  on an FK violation (a stale session cookie pointing at a students row
- *  that's gone). Used only for the group_solved event below.
- *
- *  REVISED (Finding 2 fix, GPT-5.6 Sol review, 21 Aug 2026): this file used
- *  to reason that group_solved "can only ever be attempted once per group
- *  per serve" because a correct guess's guess_hash is unique -- true for the
- *  FIRST attempt, but false once a retry is possible. guess_submitted dedupes
- *  on (question_id, guess_hash) (see insertGuessEvent's own ON CONFLICT), so
- *  a client that retries after THIS insert fails lands on that dedupe and
- *  never reaches this call again -- see insertGroupSolvedIfMissing below,
- *  which is what actually closes that gap now. This helper itself is
- *  unchanged; it just no longer gets to assume its insert body is only ever
- *  invoked once. */
-async function insertBestEffort(
-  insert: (studentId: string | null) => Promise<unknown>,
-  studentId: string | null,
-  label: string
-): Promise<boolean> {
-  try {
-    await insert(studentId)
-    return true
-  } catch (err) {
-    // events now carries a SECOND foreign key (course_id -> courses(id),
-    // db/031-in-flight) alongside the pre-existing student_id -> students(id)
-    // one, so a bare `err.code === '23503'` is no longer unambiguously a
-    // student_id violation -- disambiguate by the violated constraint's own
-    // name (Postgres's default single-column inline-FK naming convention:
-    // `<table>_<column>_fkey`, same reasoning as lib/game/answer-commit.ts's
-    // insertAnswerAtomic) so a courses FK violation can never trigger this
-    // retry and misfile a real student's scored answer as anonymous.
-    if (err instanceof NeonDbError && err.code === '23503' && err.constraint === 'events_student_id_fkey') {
-      console.error(`connections/submit: student_id fk violation on ${label}, retrying with null student_id`, {
-        student_id: studentId,
-        message: err.message,
-      })
-      try {
-        await insert(null)
-        return true
-      } catch (retryErr) {
-        console.error(`connections/submit: retry insert with null student_id also failed (${label})`, retryErr)
-        return false
-      }
-    }
-    console.error(`connections/submit: ${label} insert failed`, err)
-    return false
+function buildBoardFromSnapshot(snapshot: ConnectionsAttemptScoringSnapshot): ConnectionsBoard {
+  return {
+    boardId: snapshot.boardId,
+    subject: '',
+    groups: [...snapshot.groups]
+      .sort((left, right) => left.ordinal - right.ordinal)
+      .map((group) => ({ groupId: group.groupId, label: group.label, tiles: group.members })),
   }
-}
-
-type BoardRow = {
-  group_ordinal: number
-  group_id: string
-  group_label: string
-  content_item_id: string
-  tile_text: string
-  subject: string
-}
-
-/** Reassemble the full ConnectionsBoard (WITH group ids/labels -- server-side
- *  only, never sent back to the client except a group's own label once it is
- *  actually solved) from the flat 16-row query result. Rows arrive ordered by
- *  (group_ordinal, member ordinal), so consecutive rows sharing a
- *  group_ordinal are always the same group. */
-function buildBoard(rows: readonly BoardRow[], boardId: string): ConnectionsBoard {
-  const groupsByOrdinal = new Map<number, ConnectionsGroup & { tiles: { contentItemId: string; text: string }[] }>()
-  for (const r of rows) {
-    let g = groupsByOrdinal.get(r.group_ordinal)
-    if (!g) {
-      g = { groupId: r.group_id, label: r.group_label, tiles: [] }
-      groupsByOrdinal.set(r.group_ordinal, g)
-    }
-    g.tiles.push({ contentItemId: r.content_item_id, text: r.tile_text })
-  }
-  const groups = [...groupsByOrdinal.entries()].sort((a, b) => a[0] - b[0]).map(([, g]) => g)
-  return { boardId, subject: rows[0]?.subject ?? '', groups }
 }
 
 /** groups_solved / mistakes so far for one board serve (nonce), counted from
@@ -126,14 +56,14 @@ function buildBoard(rows: readonly BoardRow[], boardId: string): ConnectionsBoar
  *  `mistakesAfter`) and the 'complete' path (the actual scoring input). */
 async function boardProgress(
   sql: ReturnType<typeof getSql>,
-  nonce: string
+  attemptId: string
 ): Promise<{ groupsSolved: number; mistakes: number }> {
   const rows = (await sql!`
     select
       count(*) filter (where event_type = 'group_solved') as groups_solved,
       count(*) filter (where event_type = 'guess_submitted' and is_correct = false) as mistakes
     from events
-    where question_id = ${nonce} and game_type = 'connections'
+    where board_attempt_id = ${attemptId} and game_type = 'connections'
   `) as Array<{ groups_solved: string | number; mistakes: string | number }>
   return {
     groupsSolved: Number(rows[0]?.groups_solved ?? 0),
@@ -141,55 +71,80 @@ async function boardProgress(
   }
 }
 
-// insertGroupSolvedIfMissing (Finding 2 fix, GPT-5.6 Sol review, 21 Aug
-// 2026) lives in lib/games/connections-group-solved.ts, not here -- pulled
-// out to a plain-relative-import-free, next/headers-free module so it can be
-// exercised with a fake `sql` under `node --test`, same relationship
-// lib/games/crossword-lever.ts has to its route callers. See that file's
-// header for the full failure mode and why the fix is a CTE'd
-// advisory-lock-guarded conditional insert rather than a migration. Called
-// from both the first correct-guess path and the retry-recovery path below,
-// so group_solved is written from exactly one place.
-
 const TERMINAL_REASONS = ['solved', 'budget', 'abandoned'] as const
+
+async function replayConnectionsCompletion(
+  sql: NonNullable<ReturnType<typeof getSql>>,
+  attemptId: string,
+  points: ConnectionsAttemptScoringSnapshot['points'],
+) {
+  const rows = (await sql`
+    select groups_solved, mistakes_made, terminal_reason
+      from events
+     where board_attempt_id = ${attemptId} and event_type = 'board_complete' and game_type = 'connections'
+     limit 1
+  `) as Array<{ groups_solved: number | null; mistakes_made: number | null; terminal_reason: string | null }>
+  const stored = rows[0]
+  if (!stored || !stored.terminal_reason || !(TERMINAL_REASONS as readonly string[]).includes(stored.terminal_reason)) return null
+  const groupsSolved = stored.groups_solved ?? 0
+  const mistakes = stored.mistakes_made ?? 0
+  return { groupsSolved, mistakes, ...scoreBoard(groupsSolved, mistakes, points, stored.terminal_reason as TerminalReason) }
+}
 
 // Claim, score and close one attempt in a single statement. The claim is the
 // first referenced CTE: no terminal row can be written after another request
 // has already closed this attempt.
 export async function finalizeConnectionsAttempt(sql: NonNullable<ReturnType<typeof getSql>>, input: {
-  attemptId: string; studentId: string; courseId: string; nonce: string; reason: TerminalReason
+  attemptId: string; studentId: string; courseId: string; nonce: string
+  progressVersion: number
   terminalSource?: 'client' | 'pagehide' | 'expiry'
-  perGroup: number; perfectBonus: number; mistakePenalty: number; floorAtOrBelow: number; floorPenalty: number
 }) {
   return sql.query(`
     with event_ids as (
       select nextval(pg_get_serial_sequence('events', 'id')) as completion_id,
              nextval(pg_get_serial_sequence('events', 'id')) as stop_id
     ), claimed as (
-      update board_attempts set state='closed', finalization_id=$11,
-        terminal_reason=$5, terminal_source=$12, terminal_at=case when $12='expiry' then expires_at else now() end,
+      update board_attempts a set state='closed', finalization_id=$5,
+        terminal_reason=case
+          when (select count(*) from events e where e.board_attempt_id=a.id and e.event_type='group_solved')
+            = jsonb_array_length(a.scoring_snapshot->'groups') then 'solved'
+          when (select count(*) from events e where e.board_attempt_id=a.id and e.event_type='guess_submitted' and e.is_correct=false)
+            >= ((a.scoring_snapshot->'points'->>'maxMistakes')::int) then 'budget'
+          else 'abandoned'
+        end,
+        terminal_source=$6, terminal_at=case when $6='expiry' then expires_at else now() end,
         completion_event_id=(select completion_id from event_ids),
-        round_stop_event_id=case when $5='abandoned' then (select stop_id from event_ids) else null end
+        round_stop_event_id=case when
+          (select count(*) from events e where e.board_attempt_id=a.id and e.event_type='group_solved')
+            < jsonb_array_length(a.scoring_snapshot->'groups')
+          and (select count(*) from events e where e.board_attempt_id=a.id and e.event_type='guess_submitted' and e.is_correct=false)
+            < ((a.scoring_snapshot->'points'->>'maxMistakes')::int)
+          then (select stop_id from event_ids) else null end
       where id=$1 and student_id=$2 and course_id=$3 and game_type='connections'
-        and current_token_nonce=$4 and state='open'
+        and current_token_nonce=$4 and state='open' and current_progress_version=$7
+        and (($6='expiry' and expires_at <= now()) or ($6 <> 'expiry' and expires_at > now()))
       returning *
     ), progress as (
-      select c.*, count(*) filter (where e.event_type='guess_submitted' and e.is_correct)::int groups,
+      select c.*, count(*) filter (where e.event_type='group_solved')::int groups,
         count(*) filter (where e.event_type='guess_submitted' and e.is_correct=false)::int mistakes
       from claimed c left join events e on e.board_attempt_id=c.id group by c.id
     ), complete as (
       insert into events (id,session_id,student_id,course_id,event_type,game_type,round,question_id,board_id,board_attempt_id,groups_solved,mistakes_made,terminal_reason,points_delta,occurred_at)
       select completion_event_id,session_id,student_id,course_id,'board_complete','connections',client_round,current_token_nonce,board_id,id,groups,mistakes,
-        case when groups=4 then 'solved' when mistakes >= 3 then 'budget' else 'abandoned' end,
-        case when groups=4 and mistakes=0 then $7 else 0 end + mistakes*$8 + case when mistakes>=3 and groups <= $9 then $10 else 0 end, terminal_at
+        terminal_reason,
+        case when terminal_reason='solved' and mistakes=0 then (scoring_snapshot->'points'->>'perfectBonus')::int else 0 end
+          + mistakes * ((scoring_snapshot->'points'->>'mistakePenalty')::int)
+          + case when terminal_reason='budget' and groups <= ((scoring_snapshot->'points'->>'floorAtOrBelow')::int)
+              then ((scoring_snapshot->'points'->>'floorPenalty')::int) else 0 end,
+        terminal_at
       from progress returning id,board_attempt_id
     ), stopped as (
-      insert into events (id,session_id,student_id,course_id,event_type,game_type,round,board_attempt_id,occurred_at)
-      select p.round_stop_event_id,p.session_id,p.student_id,p.course_id,'round_stop','connections',p.client_round,p.id,p.terminal_at from progress p
-      where $5='abandoned' returning id,board_attempt_id
+      insert into events (id,session_id,student_id,course_id,event_type,game_type,round,terminal_reason,board_attempt_id,occurred_at)
+      select p.round_stop_event_id,p.session_id,p.student_id,p.course_id,'round_stop','connections',p.client_round,'abandoned',p.id,p.terminal_at from progress p
+      where p.terminal_reason='abandoned' returning id,board_attempt_id
     )
     select c.id from claimed c join complete x on x.board_attempt_id=c.id left join stopped s on s.board_attempt_id=c.id
-  `, [input.attemptId,input.studentId,input.courseId,input.nonce,input.reason,input.perGroup,input.perfectBonus,input.mistakePenalty,input.floorAtOrBelow,input.floorPenalty,randomUUID(),input.terminalSource ?? 'client'])
+  `, [input.attemptId,input.studentId,input.courseId,input.nonce,randomUUID(),input.terminalSource ?? 'client',input.progressVersion])
 }
 
 export async function POST(req: Request) {
@@ -204,12 +159,6 @@ export async function POST(req: Request) {
   if (kind !== 'guess' && kind !== 'complete') {
     return Response.json({ ok: false, error: 'invalid kind' }, { status: 400 })
   }
-
-  const game = getGame('connections')
-  if (game.points.kind !== 'partition') {
-    return Response.json({ ok: false, error: 'unsupported scoring shape for this game' }, { status: 400 })
-  }
-  const points = game.points
 
   const sql = getSql()
   if (!sql) return Response.json({ ok: false, error: 'database not configured' }, { status: 500 })
@@ -239,30 +188,10 @@ export async function POST(req: Request) {
   const sessionId = typeof body.session_id === 'string' ? body.session_id : null
   if (!sessionId) return Response.json({ ok: false, error: 'missing session_id' }, { status: 400 })
 
-  // Same supersession check match's submit route uses: a token that is no
-  // longer the LATEST issued for this (student, session) is rejected, whether
-  // or not the newer board was ever played. Applied to BOTH operations here
-  // (match only has one operation to gate) -- see the report for why this is
-  // defence in depth rather than strictly load-bearing for 'guess'.
-  let latestNonce: string | null = null
-  try {
-    const latest = (await sql`
-      select question_id from events
-      where event_type = ${BOARD_TOKEN_ISSUED_EVENT_TYPE}
-        and student_id = ${student.id}
-        and session_id = ${sessionId}
-        and game_type = 'connections'
-      order by id desc
-      limit 1
-    `) as Array<{ question_id: string | null }>
-    latestNonce = latest.length > 0 ? latest[0].question_id : null
-  } catch (err) {
-    console.error('connections/submit: latest-token lookup failed', err)
-    return Response.json({ ok: false, error: 'failed to verify board token' }, { status: 500 })
-  }
-  if (!isTokenCurrent(latestNonce, tokenPayload.nonce)) {
-    return Response.json({ ok: false, error: 'board token superseded', duplicate: true }, { status: 409 })
-  }
+  // The attempt binding below is the authority for attempt-backed tokens.
+  // Do not require a board_token_issued marker under this browser session:
+  // restoring a tab deliberately rotates that client telemetry id while the
+  // server-owned attempt remains valid and replayable.
 
   const round = typeof body.round === 'number' ? body.round : null
   const clientStudentId = typeof body.client_student_id === 'string' ? body.client_student_id : null
@@ -320,76 +249,38 @@ export async function POST(req: Request) {
     boardId: tokenPayload.boardId,
     itemIds: tokenPayload.itemIds,
   })
-  if (!attempt || attempt.state !== 'open') {
+  if (!attempt) {
     return Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
-  }
-  if (isAttemptExpired(attempt)) {
-    return Response.json({ ok: false, error: 'board attempt expired', expired: true }, { status: 409 })
   }
   if (attempt.scoringSnapshot.gameType !== 'connections') {
     return Response.json({ ok: false, error: 'invalid board attempt snapshot' }, { status: 409 })
   }
-
-  // The board, reconstructed server-side WITH group ids/labels -- never
-  // trusted from anything the client sent, and never returned to the client
-  // wholesale (only individual solved-group labels leak out below, and only
-  // once actually solved).
-  let boardRows: BoardRow[]
-  try {
-    boardRows = (await sql`
-      select
-        cbg.ordinal as group_ordinal,
-        cg.id as group_id,
-        cg.label as group_label,
-        ci.id as content_item_id,
-        ci.term as tile_text,
-        cb.subject as subject
-      from connection_board_groups cbg
-      join connection_groups cg on cg.id = cbg.group_id
-      join connection_group_members gm on gm.group_id = cg.id
-      join content_items ci on ci.id = gm.content_item_id
-      join connection_boards cb on cb.id = cbg.board_id
-      where cbg.board_id = ${tokenPayload.boardId}
-        and ci.retired_at is null
-        -- Must match the serve route's predicate exactly. If serve and grade
-        -- disagree, a board served a second before an item was un-approved
-        -- grades against a different row set -- a correctness bug, not a policy
-        -- gap. See DECISIONS.md "Serving is gated on approval, 17 Aug 2026".
-        and ci.reviewed_at is not null
-      order by cbg.ordinal, gm.ordinal
-    `) as BoardRow[]
-  } catch (err) {
-    console.error('connections/submit: board reconstruction query failed', err)
-    return Response.json({ ok: false, error: 'lookup failed' }, { status: 500 })
+  const snapshot = attempt.scoringSnapshot
+  const points = snapshot.points
+  if (attempt.state !== 'open') {
+    if (kind !== 'complete') return Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
+    const replay = await replayConnectionsCompletion(sql, attempt.id, points)
+    return replay
+      ? Response.json({ ok: true, duplicate: true, ...replay })
+      : Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
   }
-  if (boardRows.length !== 16) {
-    console.error('connections/submit: reconstructed board does not have exactly 16 live tiles', {
-      board_id: tokenPayload.boardId,
-      found: boardRows.length,
-    })
-    return Response.json({ ok: false, error: 'unknown or changed board' }, { status: 404 })
+  if (isAttemptExpired(attempt)) {
+    return Response.json({ ok: false, error: 'board attempt expired', expired: true }, { status: 409 })
   }
-  // Defence in depth: the token's itemIds claim must still be exactly this
-  // board's live tile set. A mismatch would mean the board changed between
-  // issue and redeem (a retirement mid-flight) -- reject rather than score
-  // against a board the student was never actually shown.
-  const liveItemIds = boardRows.map((r) => r.content_item_id).sort()
-  if (JSON.stringify(liveItemIds) !== JSON.stringify([...tokenPayload.itemIds].sort())) {
-    console.error('connections/submit: token itemIds no longer match the live board', {
-      board_id: tokenPayload.boardId,
-    })
-    return Response.json({ ok: false, error: 'board changed since it was served' }, { status: 409 })
-  }
-  const board = buildBoard(boardRows, tokenPayload.boardId)
+  const board = buildBoardFromSnapshot(snapshot)
 
   if (kind === 'guess') {
+    const progressVersion = parseSafeInt32(body.progress_version)
+    if (!progressVersion.ok || progressVersion.value === null || progressVersion.value < 0) {
+      return Response.json({ ok: false, error: 'invalid progress_version' }, { status: 400 })
+    }
     const guessedRaw = body.guessed_item_ids
     if (!Array.isArray(guessedRaw) || !guessedRaw.every((x) => typeof x === 'string')) {
       return Response.json({ ok: false, error: 'invalid guess payload' }, { status: 400 })
     }
     const guessedItemIds = guessedRaw as string[]
 
-    const { groupsSolved: groupsSolvedBefore, mistakes: priorMistakes } = await boardProgress(sql, tokenPayload.nonce)
+    const { groupsSolved: groupsSolvedBefore, mistakes: priorMistakes } = await boardProgress(sql, attempt.id)
 
     // FIX 2 (A5 adversarial review): once the mistake budget is spent, no
     // FURTHER guess may be recorded or scored -- correct or not. Without
@@ -432,22 +323,64 @@ export async function POST(req: Request) {
     // tile ids, sorted, nothing else.
     const submittedText = JSON.stringify([...guessedItemIds].sort())
 
-    const insertGuessEvent = (studentId: string | null) =>
-      sql`
+    const insertGuessEvent = (studentId: string | null) => sql.query(`
+      with locked as (
+        select a.* from board_attempts a
+        where a.id=$1 and a.student_id=$2 and a.course_id=$3 and a.game_type='connections'
+          and a.current_token_nonce=$4 and a.state='open' and a.expires_at > now()
+          and a.current_progress_version=$17
+        for update
+      ), eligible as (
+        select c.* from locked c
+        where (select count(*) from events e where e.board_attempt_id=c.id
+               and e.event_type='guess_submitted' and e.is_correct=false)
+              < ((c.scoring_snapshot->'points'->>'maxMistakes')::int)
+      ), guessed as (
         insert into events
           (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
            question_id, board_id, guess_hash, submitted_text, is_correct, points_delta,
            is_forced, one_away, negative_applied, adapt_granularity, time_taken_ms, board_attempt_id)
-        values
-          (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'guess_submitted', 'connections', ${null}, 'none', ${round},
-           ${tokenPayload.nonce}, ${tokenPayload.boardId}, ${hash}, ${submittedText}, ${evaluation.correct}, ${null},
-           ${evaluation.forced}, ${evaluation.oneAway}, ${!evaluation.correct}, 'board', ${timeTakenMs}, ${attempt.id})
-        on conflict (question_id, guess_hash) where event_type = 'guess_submitted' do nothing
-        returning id
-      ` as unknown as Promise<Array<{ id: unknown }>>
+        select session_id,student_id,course_id,'guess_submitted','connections',null,'none',client_round,
+               current_token_nonce,board_id,$8,$9,$10,null,$11,$12,$13,'board',$14,id
+        from eligible
+        on conflict (question_id, guess_hash) where event_type='guess_submitted' do nothing
+        returning id,board_attempt_id
+      ), solved as (
+        insert into events
+          (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
+           question_id, board_id, group_ordinal, is_forced, points_delta, adapt_granularity, board_attempt_id)
+        select e.session_id,e.student_id,e.course_id,'group_solved','connections',null,'none',e.round,
+               e.question_id,e.board_id,$15,$11,$16,'board',e.board_attempt_id
+        from guessed e where $10
+        on conflict (question_id, group_ordinal) where event_type='group_solved' do nothing
+        returning board_attempt_id
+      ), advanced as (
+        update board_attempts a
+        set last_activity_at=now(), current_progress_version=a.current_progress_version+1
+        from guessed g
+        where a.id=g.board_attempt_id
+        returning a.id
+      )
+      select g.id from guessed g join advanced a on a.id=g.board_attempt_id
+    `, [attempt.id, student.id, courseId, tokenPayload.nonce, studentId,
+      studentId === null ? null : courseId, round, hash, submittedText,
+      evaluation.correct, evaluation.forced, evaluation.oneAway, !evaluation.correct,
+      timeTakenMs, evaluation.groupOrdinal ?? null, points.perGroup, progressVersion.value]) as unknown as Promise<Array<{ id: unknown }>>
     const commit = await insertAnswerAtomic(insertGuessEvent, studentIdForInsert, 'connections/submit guess')
 
     if (commit.outcome === 'conflict') {
+      const currentAttempt = await loadBoundBoardAttempt(sql, {
+        attemptId: tokenPayload.attemptId,
+        studentId: student.id,
+        courseId,
+        gameType: 'connections',
+        nonce: tokenPayload.nonce,
+        boardId: tokenPayload.boardId,
+        itemIds: tokenPayload.itemIds,
+      })
+      if (currentAttempt?.state === 'open' && currentAttempt.currentProgressVersion !== progressVersion.value) {
+        return Response.json({ ok: false, error: 'board progress superseded', stale: true }, { status: 409 })
+      }
       // ALREADY-GUESSED (including an already-solved group's exact tiles --
       // the only way to name a group's 4 tiles at all is this exact hash, so
       // "already solved" and "this literal guess was already submitted" are
@@ -457,11 +390,12 @@ export async function POST(req: Request) {
       // (including `pointsDelta`, a display-only value never stored -- FIX 3
       // above) is recomputed from `evaluation`, a pure function of (board,
       // guessedItemIds) alone, so it is identical either way.
+      let stored: Array<{ is_forced: boolean | null }> | null = null
       let storedForced = evaluation.forced
       try {
-        const stored = (await sql`
+        stored = (await sql`
           select is_forced from events
-          where question_id = ${tokenPayload.nonce} and guess_hash = ${hash} and event_type = 'guess_submitted'
+          where board_attempt_id = ${attempt.id} and guess_hash = ${hash} and event_type = 'guess_submitted'
           limit 1
         `) as Array<{ is_forced: boolean | null }>
         if (stored.length > 0) {
@@ -470,34 +404,11 @@ export async function POST(req: Request) {
       } catch (err) {
         console.error('connections/submit: stored-guess lookup failed', err)
       }
-      // RETRY RECOVERY (Finding 2 fix): this dedupe hit means guess_submitted
-      // already committed on some earlier attempt -- but that attempt's own
-      // group_solved insert may be exactly what failed and drove the client
-      // to retry in the first place (see insertGroupSolvedIfMissing's header
-      // for the full failure mode). Ensure the row exists before returning
-      // the "already guessed" response, using storedForced (the ORIGINAL
-      // attempt's own state) rather than a freshly re-evaluated `forced`, and
-      // the same idempotent insert the first-attempt path uses below -- if
-      // the row was already written, this is a no-op; if it wasn't, this is
-      // the only remaining chance to record it.
-      if (evaluation.correct) {
-        const committed = await insertBestEffort(
-          insertGroupSolvedIfMissing(sql, {
-            sessionId,
-            courseId,
-            nonce: tokenPayload.nonce,
-            boardId: tokenPayload.boardId,
-            round,
-            groupOrdinal: evaluation.groupOrdinal!,
-            forced: storedForced,
-            pointsPerGroup: points.perGroup,
-          }),
-          studentIdForInsert,
-          'group_solved (retry recovery)'
-        )
-        if (!committed) {
-          return Response.json({ ok: false, error: 'failed to record group solved' }, { status: 500 })
-        }
+      if (stored === null || stored.length === 0) {
+        // A zero-row CTE can also mean its attempt claim was rejected. The
+        // guess and group_solved rows now commit together, so never create a
+        // recovery group event unless this attempt already has its guess.
+        return Response.json({ ok: false, error: 'board progress superseded', stale: true }, { status: 409 })
       }
       const group = evaluation.correct ? board.groups[evaluation.groupOrdinal!] : null
       return Response.json(
@@ -520,49 +431,9 @@ export async function POST(req: Request) {
       return Response.json({ ok: false, error: 'failed to record guess' }, { status: 500 })
     }
 
-    // 'inserted': a genuinely new guess. Only now does a correct guess reveal
-    // its group's label and only fire group_solved.
-    //
-    // REVERSED (adversarial review of the course_id wiring, 21 Aug 2026): this
-    // insert's result used to be discarded entirely -- the doc comment here
-    // reasoned that a dropped group_solved row would only ever UNDERcount
-    // groupsSolved at board_complete time, "never inflated points". That
-    // reasoning missed board_complete's own terminal-reason/score derivation:
-    // deriveTerminalReason and scoreBoard both read groupsSolved straight off
-    // this same count, so a silently-lost group_solved is not a harmless
-    // diagnostic gap, it corrupts the actual scored outcome -- and a
-    // pre-migration deploy (events.course_id not yet applied) would drop
-    // EVERY group_solved row the same non-retryable way. Scoring correctness
-    // outranks best-effort logging here: a failed commit is now a hard 500,
-    // never silently swallowed.
-    let groupLabel: string | null = null
-    if (evaluation.correct) {
-      const group = board.groups[evaluation.groupOrdinal!]
-      groupLabel = group.label
-      // Same idempotent insert the retry-recovery path above uses (Finding 2
-      // fix) -- a plain unconditional insert here would leave the FIRST
-      // attempt's own group_solved un-recoverable if it failed while
-      // guess_submitted still committed, exactly the bug this fix closes.
-      // On this path there is nothing "stored" yet to prefer, so `forced`
-      // is this evaluation's own freshly-computed value, same as before.
-      const committed = await insertBestEffort(
-        insertGroupSolvedIfMissing(sql, {
-          sessionId,
-          courseId,
-          nonce: tokenPayload.nonce,
-          boardId: tokenPayload.boardId,
-          round,
-          groupOrdinal: evaluation.groupOrdinal!,
-          forced: evaluation.forced,
-          pointsPerGroup: points.perGroup,
-        }),
-        studentIdForInsert,
-        'group_solved'
-      )
-      if (!committed) {
-        return Response.json({ ok: false, error: 'failed to record group solved' }, { status: 500 })
-      }
-    }
+    // A new correct guess and its group_solved accrual are one CTE above.
+    // Revealing the label here therefore cannot be separated from scoring.
+    const groupLabel = evaluation.correct ? board.groups[evaluation.groupOrdinal!].label : null
 
     return Response.json({
       ok: true,
@@ -574,6 +445,7 @@ export async function POST(req: Request) {
       forced: evaluation.forced,
       mistakesAfter: priorMistakes + (evaluation.correct ? 0 : 1),
       pointsDelta,
+      progressVersion: progressVersion.value + 1,
     })
   }
 
@@ -588,7 +460,7 @@ export async function POST(req: Request) {
   let groupsSolved: number
   let mistakes: number
   try {
-    ;({ groupsSolved, mistakes } = await boardProgress(sql, tokenPayload.nonce))
+    ;({ groupsSolved, mistakes } = await boardProgress(sql, attempt.id))
   } catch (err) {
     console.error('connections/submit: board progress lookup failed', err)
     return Response.json({ ok: false, error: 'failed to compute board state' }, { status: 500 })
@@ -633,9 +505,7 @@ export async function POST(req: Request) {
   try {
     const finalized = await finalizeConnectionsAttempt(sql, {
       attemptId: attempt.id, studentId: student.id, courseId, nonce: tokenPayload.nonce,
-      reason: terminalReason, perGroup: points.perGroup, perfectBonus: points.perfectBonus,
-      mistakePenalty: points.mistakePenalty, floorAtOrBelow: points.floorAtOrBelow,
-      floorPenalty: points.floorPenalty,
+      progressVersion: attempt.currentProgressVersion,
     })
     commit = { outcome: finalized.length > 0 ? 'inserted' : 'conflict' }
   } catch (err) {

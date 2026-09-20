@@ -104,6 +104,8 @@ interface BoardFetchResponse {
   // failure. See board/route.ts's header. Never re-derived from the flat
   // budget client-side; see fetchBoard below.
   checksRemaining?: number
+  grid?: GridState
+  progressVersion?: number
   error?: string
 }
 
@@ -396,8 +398,8 @@ export default function CrosswordGame() {
         boardId: data.boardId, width: data.width, height: data.height, entries, boardToken: data.boardToken,
         timeLimitSeconds: typeof data.timeLimitSeconds === 'number' ? data.timeLimitSeconds : 0,
       })
-      setGrid({})
-      setProgressVersion(0)
+      setGrid(data.grid && typeof data.grid === 'object' ? data.grid : {})
+      setProgressVersion(typeof data.progressVersion === 'number' ? data.progressVersion : 0)
       setSelectedEntryId(entries[0]?.contentItemId ?? null)
       setEntryFeedback({})
       setCellFeedback({})

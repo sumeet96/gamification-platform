@@ -1,6 +1,6 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, getCurrentStudentArm, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
-import { resolveArmTimeDose } from '@/lib/game/experimental-arm'
+import { getCurrentStudent, getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { issueBoardToken, readBoardToken, BOARD_TOKEN_ISSUED_EVENT_TYPE, BOARD_TOKEN_TTL_SECONDS } from '@/lib/auth/board-token'
 import { selectCrosswordBoard, type EligibleCrosswordBoard } from '@/lib/games/crossword-board-select'
 import { resolveCrosswordTimeWindowSeconds } from '@/lib/games/crossword-lever'
@@ -8,7 +8,8 @@ import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
 import { checkBudget, computeClueNumbers } from '@/lib/games/crossword'
 import { getGame } from '@/lib/games/registry'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
-import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt, type CrosswordAttemptScoringSnapshot } from '@/lib/games/board-attempt'
+import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt, loadLatestBoardAttemptProgress, type CrosswordAttemptScoringSnapshot } from '@/lib/games/board-attempt'
+import { expireBoardAttempt } from '@/lib/games/expire-board-attempt'
 
 // GET /api/crossword/board -- serves one crossword board (package A6).
 // Mirrors app/api/connections/board/route.ts's structure closely: least-
@@ -105,23 +106,31 @@ export async function GET(req: Request) {
   // A currently open attempt is replayed solely from its immutable snapshot.
   // Do this before consulting approval-gated live rows: a later withdrawal
   // must not erase a board the student was already served.
-  const openAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'crossword' })
+  let openAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'crossword' })
+  if (openAttempt && isAttemptExpired(openAttempt)) {
+    try {
+      await expireBoardAttempt(sql, openAttempt)
+    } catch (error) {
+      console.error('crossword/board: request-time expiry failed', { attemptId: openAttempt.id, error })
+      return serviceUnavailable()
+    }
+    openAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'crossword' })
+    if (openAttempt && isAttemptExpired(openAttempt)) return serviceUnavailable()
+  }
   if (openAttempt && !isAttemptExpired(openAttempt) && openAttempt.scoringSnapshot.gameType === 'crossword') {
     const snapshot = openAttempt.scoringSnapshot
+    const progress = await loadLatestBoardAttemptProgress(sql, openAttempt)
+    const saved = progress?.gameType === 'crossword' ? progress : null
+    const checkBudgetTotal = snapshot.points.softCheckBudget + snapshot.points.hardCheckBudget
     const boardToken = issueBoardToken(openAttempt.servedItemIds, student.id, false, snapshot.boardId, 'crossword', Math.floor(openAttempt.openedAt.getTime() / 1000), courseId, openAttempt.id, openAttempt.currentTokenNonce)
     return Response.json({
       ok: true, boardId: snapshot.boardId, width: snapshot.width, height: snapshot.height,
       entries: snapshot.entries.map((entry) => ({ contentItemId: entry.contentItemId, clue: entry.clue, x: entry.x, y: entry.y, direction: entry.direction, length: entry.answer.length, ordinal: entry.ordinal })),
       boardToken, timeLimitSeconds: snapshot.timeWindowSeconds,
-      checksRemaining: 0,
+      checksRemaining: Math.max(0, checkBudgetTotal - (saved?.checksUsed ?? 0)),
+      grid: saved?.cells ?? {}, progressVersion: openAttempt.currentProgressVersion,
     })
   }
-  if (openAttempt && isAttemptExpired(openAttempt)) {
-    // A terminal request or the bounded sweep closes this attempt. Do not
-    // select a second board while its fixed deadline is awaiting closure.
-    return Response.json({ ok: false, error: 'previous board expired', expired: true }, { status: 409 })
-  }
-
   let allBoardRows: Array<{ id: string; subject: string; width: number; height: number }>
   try {
     allBoardRows = (await sql`
@@ -281,8 +290,10 @@ export async function GET(req: Request) {
   // game -- resolveArmTimeDose falls back to TIGHT_TIME_DOSE for a null arm
   // (no enrollment, legacy 'none', or a lookup failure), never a live or
   // generous dose the student never earned.
-  const arm = await getCurrentStudentArm()
-  const timeDose = resolveArmTimeDose(arm)
+  const armResult = await getCurrentStudentArmResult()
+  if (!armResult.ok) return serviceUnavailable()
+  const timeDose = resolveArmTimeDose(armResult.arm)
+  const effectiveLever = resolveArmLever(armResult.arm)
   const timeLimitSeconds = await resolveCrosswordTimeWindowSeconds(sql, student.id, 'crossword/board', timeDose)
 
   const clueNumbers = computeClueNumbers(rows.map((r) => ({ contentItemId: r.content_item_id, x: r.x, y: r.y })))
@@ -305,7 +316,7 @@ export async function GET(req: Request) {
   const attempt = await createBoardAttempt(sql, {
     studentId: student.id, courseId, sessionId, gameType: 'crossword', round: Number(roundParam),
     boardOrdinal: Number(ordinalParam), boardId: selection.boardId, itemIds: allItemIds,
-    scoringSnapshot, mode: null, lever: 'time', timeLimit: timeLimitSeconds,
+    scoringSnapshot, mode: null, lever: effectiveLever, timeLimit: timeLimitSeconds,
   })
   if (!attempt || attempt.scoringSnapshot.gameType !== 'crossword') {
     return Response.json({ ok: false, error: 'failed to create board attempt' }, { status: 409 })
