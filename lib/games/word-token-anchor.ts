@@ -40,6 +40,9 @@ import type { NeonQueryFunction } from '@neondatabase/serverless'
 // header note on the "@/*" alias: node's native TS test runner has to
 // resolve this module directly.
 import { BOARD_TOKEN_ISSUED_EVENT_TYPE } from '../auth/board-token.ts'
+import type { ExperimentalArm } from '../game/experimental-arm.ts'
+import { resolveArmLever, resolveArmTimeDose } from '../game/experimental-arm.ts'
+import { resolveRoundTimeLimit } from '../game/round-lever.ts'
 
 type Sql = NeonQueryFunction<false, false>
 
@@ -63,6 +66,22 @@ export const ITEM_TOKEN_TTL_SECONDS = 5 * 60
 // widths (both 5 minutes) is the design's chosen value, not the only legal
 // one, but shrinking the bucket without also shrinking the TTL reopens this.
 export const SERVE_BUCKET_MS = ITEM_TOKEN_TTL_SECONDS * 1000
+
+export interface WordServeTiming {
+  lever: 'time' | 'none'
+  timeLimit: number | null
+}
+
+/** Choose Word uses one fixed server-owned window per served item. It does
+ * not consult client session/round or answer history: those values can be
+ * rotated by the caller and cannot define an experimental deadline. */
+export function resolveWordServeTiming(arm: ExperimentalArm | null): WordServeTiming {
+  const lever = resolveArmLever(arm)
+  return {
+    lever: lever === 'time' ? 'time' : 'none',
+    timeLimit: lever === 'time' ? resolveRoundTimeLimit(lever, resolveArmTimeDose(arm), [], 'item') : null,
+  }
+}
 
 /**
  * `serve_bucket` is computed here, in TypeScript, and NEVER in SQL --
@@ -96,9 +115,124 @@ export interface WordTokenAnchor {
    *  route's header for why a fresh iat on re-issue would let the two
    *  windows drift apart. */
   createdAtIat: number
+  lever: 'time' | 'none'
+  timeLimit: number | null
+  deadlineAtMs: number | null
+  expiresAtMs: number
 }
 
-type AnchorRow = { id: string | number; nonce: string | null; created_at_iat: string | number }
+/** A recoverable, still-open Word attempt. The question payload deliberately
+ * contains only the shuffled option set; the term itself stays server-only. */
+export interface PendingWordServeAnchor extends WordTokenAnchor {
+  itemId: string
+  expired: boolean
+  remainingTimeSeconds: number | null
+  question: {
+    clue: string
+    options: string[]
+  }
+}
+
+export type LoadPendingWordServeAnchorResult =
+  | { outcome: 'found'; anchor: PendingWordServeAnchor }
+  | { outcome: 'none' | 'error' }
+
+function shuffledOptions(term: string, distractors: string[]): string[] {
+  const options = [term, ...distractors.slice(0, 3)]
+  for (let index = options.length - 1; index > 0; index--) {
+    const next = Math.floor(Math.random() * (index + 1))
+    ;[options[index], options[next]] = [options[next], options[index]]
+  }
+  return options
+}
+
+/**
+ * Resolve the one open attempt for an enrollment before choosing from the
+ * active release. This joins the marker to its own still-published release,
+ * rather than courses.active_content_release_id, so publication cannot make a
+ * previously served item disappear. Never expose the stored term/answer.
+ */
+export async function loadPendingWordServeAnchor(
+  sql: Sql,
+  studentId: string,
+  courseId: string,
+): Promise<LoadPendingWordServeAnchorResult> {
+  try {
+    const rows = (await sql`
+      select s.id, s.question_id as nonce, s.content_item_id,
+             extract(epoch from s.created_at) as created_at_iat,
+             s.lever, s.time_limit, s.answer_deadline_at, s.answer_expires_at,
+             (s.answer_expires_at <= clock_timestamp()) as expired,
+             case when s.answer_deadline_at is null then null
+               else greatest(0, ceil(extract(epoch from (s.answer_deadline_at - clock_timestamp())))::int)
+             end as remaining_time_seconds,
+             ci.clue, ci.term, ci.distractors
+      from events s
+      join content_items ci on ci.id = s.content_item_id
+      join content_releases cr on cr.id = ci.content_release_id
+        and cr.course_id = s.course_id and cr.published_at is not null
+      where s.event_type = 'board_token_issued'
+        and s.game_type = 'choose-word'
+        and s.student_id = ${studentId}
+        and s.course_id = ${courseId}::bigint
+        and s.lever in ('time', 'none')
+        and s.answer_consumed_at is null
+        and s.answer_invalidated_at is null
+      order by s.id asc
+      limit 1
+    `) as Array<AnchorRow & {
+      content_item_id: string
+      expired: boolean
+      remaining_time_seconds: number | null
+      clue: string | null
+      term: string | null
+      distractors: unknown
+    }>
+    const row = rows[0]
+    if (!row) return { outcome: 'none' }
+    if (
+      row.nonce === null || row.answer_expires_at === null
+      || (row.lever !== 'time' && row.lever !== 'none')
+      || typeof row.clue !== 'string' || row.clue.trim() === ''
+      || typeof row.term !== 'string' || row.term.trim() === ''
+      || !Array.isArray(row.distractors) || row.distractors.length < 3
+      || !row.distractors.slice(0, 3).every((value) => typeof value === 'string' && value.trim() !== '')
+      || (row.lever === 'time' && (
+        typeof row.time_limit !== 'number' || row.time_limit <= 0 || row.answer_deadline_at === null
+      ))
+      || (row.lever === 'none' && (row.time_limit !== null || row.answer_deadline_at !== null))
+    ) return { outcome: 'error' }
+    return {
+      outcome: 'found',
+      anchor: {
+        id: String(row.id),
+        nonce: row.nonce,
+        itemId: row.content_item_id,
+        createdAtIat: Math.floor(Number(row.created_at_iat)),
+        lever: row.lever,
+        timeLimit: typeof row.time_limit === 'number' ? row.time_limit : null,
+        deadlineAtMs: row.answer_deadline_at === null ? null : new Date(row.answer_deadline_at).getTime(),
+        expiresAtMs: new Date(row.answer_expires_at).getTime(),
+        expired: row.expired,
+        remainingTimeSeconds: typeof row.remaining_time_seconds === 'number' ? row.remaining_time_seconds : null,
+        question: { clue: row.clue, options: shuffledOptions(row.term, row.distractors as string[]) },
+      },
+    }
+  } catch (err) {
+    console.error('word-token-anchor: pending attempt lookup failed', err)
+    return { outcome: 'error' }
+  }
+}
+
+type AnchorRow = {
+  id: string | number
+  nonce: string | null
+  created_at_iat: string | number
+  lever: string | null
+  time_limit: number | null
+  answer_deadline_at: string | Date | null
+  answer_expires_at: string | Date | null
+}
 
 /**
  * Resolves the anchor `board_token_issued` marker for one (student, item,
@@ -116,26 +250,32 @@ type AnchorRow = { id: string | number; nonce: string | null; created_at_iat: st
  */
 export async function resolveWordTokenAnchor(
   sql: Sql,
-  params: { studentId: string; itemId: string; gameType: string; ttlSeconds: number }
+  params: { studentId: string; itemId: string; gameType: string }
 ): Promise<WordTokenAnchor | null> {
   try {
     const rows = (await sql`
-      select s.id as id, s.question_id as nonce, extract(epoch from s.created_at) as created_at_iat
+      select s.id as id, s.question_id as nonce, extract(epoch from s.created_at) as created_at_iat,
+             s.lever, s.time_limit, s.answer_deadline_at, s.answer_expires_at
       from events s
       where s.event_type = 'board_token_issued' and s.game_type = ${params.gameType}
         and s.student_id = ${params.studentId} and s.content_item_id = ${params.itemId}
-        and s.created_at >= now() - make_interval(secs => ${params.ttlSeconds})
-        and not exists (
-          select 1 from events r
-          where r.event_type = 'question_answered' and r.answer_nonce = s.question_id
-        )
+        and s.answer_expires_at > clock_timestamp()
+        and s.answer_consumed_at is null and s.answer_invalidated_at is null
       order by s.id asc
       limit 1
     `) as AnchorRow[]
     if (rows.length === 0) return null
     const r = rows[0]
-    if (r.nonce === null) return null
-    return { id: String(r.id), nonce: r.nonce, createdAtIat: Math.floor(Number(r.created_at_iat)) }
+    if (r.nonce === null || r.answer_expires_at === null || (r.lever !== 'time' && r.lever !== 'none')) return null
+    return {
+      id: String(r.id),
+      nonce: r.nonce,
+      createdAtIat: Math.floor(Number(r.created_at_iat)),
+      lever: r.lever,
+      timeLimit: typeof r.time_limit === 'number' ? r.time_limit : null,
+      deadlineAtMs: r.answer_deadline_at === null ? null : new Date(r.answer_deadline_at).getTime(),
+      expiresAtMs: new Date(r.answer_expires_at).getTime(),
+    }
   } catch (err) {
     console.error('word-token-anchor: anchor lookup failed', err)
     return null
@@ -150,7 +290,10 @@ export async function resolveWordTokenAnchor(
  *  boolean would have collapsed both into "not inserted" and silently
  *  degraded a real outage into an infinite exclude-and-retry loop over the
  *  whole item pool. */
-export type ServeMarkerOutcome = 'inserted' | 'conflict' | 'error'
+export type ServeMarkerResult =
+  | { outcome: 'inserted'; anchor: WordTokenAnchor }
+  | { outcome: 'conflict' }
+  | { outcome: 'error' }
 
 /**
  * Rule 1b's supply-side fix (revision 3): the marker INSERT becomes
@@ -185,22 +328,130 @@ export async function insertServeMarker(
     gameType: string
     nonce: string
     serveBucket: string
+    round: number
+    lever: 'time' | 'none'
+    timeLimit: number | null
   }
-): Promise<ServeMarkerOutcome> {
+): Promise<ServeMarkerResult> {
   try {
     const rows = (await sql`
       insert into events
-        (session_id, student_id, course_id, event_type, game_type, question_id, content_item_id, serve_bucket)
+        (session_id, student_id, course_id, event_type, game_type, question_id,
+         content_item_id, serve_bucket, round, lever, time_limit,
+         answer_deadline_at, answer_expires_at)
       values
-        (${params.sessionId}, ${params.studentId}, ${params.courseId}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE}, ${params.gameType}, ${params.nonce}, ${params.itemId}, ${params.serveBucket})
-      on conflict (student_id, content_item_id, game_type, serve_bucket)
-        where event_type = 'board_token_issued' and serve_bucket is not null
-        do nothing
-      returning question_id
-    `) as Array<{ question_id: string }>
-    return rows.length > 0 ? 'inserted' : 'conflict'
+        (${params.sessionId}, ${params.studentId}, ${params.courseId}, ${BOARD_TOKEN_ISSUED_EVENT_TYPE},
+         ${params.gameType}, ${params.nonce}, ${params.itemId}, ${params.serveBucket},
+         ${params.round}, ${params.lever}, ${params.timeLimit},
+         case when ${params.timeLimit}::int is null then null
+              else clock_timestamp() + make_interval(secs => ${params.timeLimit}::int) end,
+         case when ${params.timeLimit}::int is null then clock_timestamp() + interval '24 hours'
+              else clock_timestamp() + interval '5 minutes' end)
+      on conflict do nothing
+      returning id, question_id as nonce, extract(epoch from created_at) as created_at_iat,
+                lever, time_limit, answer_deadline_at, answer_expires_at
+    `) as AnchorRow[]
+    if (rows.length === 0) return { outcome: 'conflict' }
+    const row = rows[0]
+    if (row.nonce === null || row.answer_expires_at === null || (row.lever !== 'time' && row.lever !== 'none')) {
+      return { outcome: 'error' }
+    }
+    return {
+      outcome: 'inserted',
+      anchor: {
+        id: String(row.id),
+        nonce: row.nonce,
+        createdAtIat: Math.floor(Number(row.created_at_iat)),
+        lever: row.lever,
+        timeLimit: typeof row.time_limit === 'number' ? row.time_limit : null,
+        deadlineAtMs: row.answer_deadline_at === null ? null : new Date(row.answer_deadline_at).getTime(),
+        expiresAtMs: new Date(row.answer_expires_at).getTime(),
+      },
+    }
   } catch (err) {
     console.error('word-token-anchor: serve-marker insert failed', err)
-    return 'error'
+    return { outcome: 'error' }
+  }
+}
+
+export type ExpireElapsedWordAttemptResult =
+  | { outcome: 'expired' | 'replay' | 'pending' | 'invalid'; pointsDelta: number | null; netAfter: number | null }
+
+/** Atomically turn an elapsed timed attempt into its required wrong answer.
+ * The database, rather than the caller clock, decides whether the deadline
+ * has passed while holding the one-open marker row lock. */
+export async function expireElapsedWordAttempt(
+  sql: Sql,
+  params: { studentId: string; courseId: string; wrongPoints: number },
+): Promise<ExpireElapsedWordAttemptResult | null> {
+  try {
+    const rows = (await sql`
+      select outcome, points_delta, net_after
+      from expire_elapsed_word_attempt(
+        ${params.studentId}, ${params.courseId}::bigint, ${params.wrongPoints}
+      )
+    `) as Array<{ outcome: string; points_delta: number | null; net_after: number | null }>
+    const row = rows[0]
+    if (!row || !['expired', 'replay', 'pending', 'invalid'].includes(row.outcome)) return null
+    return {
+      outcome: row.outcome as ExpireElapsedWordAttemptResult['outcome'],
+      pointsDelta: row.points_delta,
+      netAfter: row.net_after,
+    }
+  } catch (err) {
+    console.error('word-token-anchor: elapsed-attempt finalization failed', err)
+    return null
+  }
+}
+
+export interface WordAnswerCommitParams {
+  nonce: string
+  actorKey: string
+  courseId: string
+  itemId: string
+  submittedText: string | null
+  mode: string | null
+  difficultyLevel: number | null
+  answerCorrect: boolean
+  correctPoints: number
+  wrongPoints: number
+}
+
+export interface WordAnswerCommitResult {
+  outcome: 'inserted' | 'replay' | 'invalid'
+  isCorrect: boolean | null
+  pointsDelta: number | null
+  netAfter: number | null
+}
+
+/** One call is one PostgreSQL transaction. db/047 locks the nonce-bound serve
+ * marker and decides deadline expiry inside the same transaction that writes
+ * the answer, so neither transport timing nor a client field can race it. */
+export async function commitWordAnswer(sql: Sql, params: WordAnswerCommitParams): Promise<WordAnswerCommitResult | null> {
+  try {
+    const rows = (await sql`
+      select outcome, is_correct, points_delta, net_after
+      from commit_word_answer(
+        ${params.nonce}, ${params.actorKey}, ${params.courseId}, ${params.itemId},
+        ${params.submittedText}, ${params.mode}, ${params.difficultyLevel},
+        ${params.answerCorrect}, ${params.correctPoints}, ${params.wrongPoints}
+      )
+    `) as Array<{
+      outcome: string
+      is_correct: boolean | null
+      points_delta: number | null
+      net_after: number | null
+    }>
+    const row = rows[0]
+    if (!row || (row.outcome !== 'inserted' && row.outcome !== 'replay' && row.outcome !== 'invalid')) return null
+    return {
+      outcome: row.outcome,
+      isCorrect: row.is_correct,
+      pointsDelta: row.points_delta,
+      netAfter: row.net_after,
+    }
+  } catch (err) {
+    console.error('word-token-anchor: atomic answer commit failed', err)
+    return null
   }
 }

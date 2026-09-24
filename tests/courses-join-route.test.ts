@@ -83,7 +83,8 @@ test('a claim that matched nothing is treated as a failure, not a success', () =
 })
 
 test('the arm is drawn server-side, never accepted from the client', () => {
-  assert.match(src, /const experimentalArm = assignExperimentalArm\(\)/)
+  assert.match(src, /assign_timer_arm_for_roster\(\$\{courseId\}, claim\.roll_number, \$\{tieBit\}\)/)
+  assert.match(src, /const tieBit = drawTimerTieBit\(\)/)
   assert.doesNotMatch(src, /body\.arm|body\.experimentalArm/)
 })
 

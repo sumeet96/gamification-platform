@@ -4,8 +4,7 @@ import { getSql } from '@/lib/db/client'
 import { hashPassword } from '@/lib/auth/password'
 import { generateStudentId, generateInstructorId, signSession, sessionCookieOptions, SESSION_COOKIE } from '@/lib/auth/session'
 import { verifyInviteSecret } from '@/lib/auth/invite-secret'
-import { assignExperimentalArm } from '@/lib/game/experimental-arm.server'
-import { assignComparisonArm } from '@/lib/game/comparison-arm.server'
+import { drawTimerTieBit } from '@/lib/game/experimental-arm.server'
 import { normaliseRollNumber, isPlausibleRollNumber } from '@/lib/identity/roll-number'
 import { profileErrorMessage, validateDob, validateGender } from '@/lib/identity/student-profile'
 
@@ -106,7 +105,9 @@ export async function POST(req: Request) {
     // instead -- the post-decision diagnostic block below still exists for
     // exactly that race.
     const rosterRes = await sql`
-      select claimed_by is not null as claimed from course_roster
+      select claimed_by is not null as claimed,
+        section is not null and trim(section) <> '' and full_name is not null and trim(full_name) <> '' as ready
+      from course_roster
       where course_id = ${courseId} and roll_number = ${rollNumber}
     `
     if (rosterRes.length === 0) {
@@ -128,6 +129,9 @@ export async function POST(req: Request) {
         { status: 409 }
       )
     }
+    if (!rosterRes[0].ready) {
+      return NextResponse.json({ ok: false, error: 'The class list needs a name and section for this roll number. Ask the instructor to complete it.' }, { status: 409 })
+    }
 
     const id = generateStudentId()
     const passwordHash = await hashPassword(password)
@@ -139,17 +143,10 @@ export async function POST(req: Request) {
     const education = typeof body.education === 'string' && body.education ? body.education : null
     const learningGoals = typeof body.learningGoals === 'string' && body.learningGoals ? body.learningGoals : null
 
-    // Server-authoritative randomisation: each student is drawn into exactly one
-    // of the two live arms here, once, and it is written straight to their
-    // enrollment row below -- never chosen by the student, never re-drawn. The
-    // CHECK constraint accepting 'time-tight'/'time-generous' is a parallel
-    // migration; this insert assumes it has landed.
-    const experimentalArm = assignExperimentalArm()
-    // Factor B of the 2x2 factorial (DECISIONS.md "The experimental design is
-    // a 2x2 factorial"), drawn independently of experimentalArm above -- see
-    // lib/game/comparison-arm.server.ts's header for why that independence is
-    // what keeps the two factors orthogonal rather than confounded.
-    const comparisonArm = assignComparisonArm()
+    // The DB balances timer arms within the roster section while holding a
+    // transaction-scoped course/section lock. This cryptographic bit breaks a
+    // tie only; the student never chooses or changes the enrolled arm.
+    const tieBit = drawTimerTieBit()
 
     let rows
     try {
@@ -163,6 +160,8 @@ export async function POST(req: Request) {
         with claim as (
           update course_roster set claimed_by = ${id}, claimed_at = now()
           where course_id = ${courseId} and roll_number = ${rollNumber} and claimed_by is null
+            and section is not null and trim(section) <> ''
+            and full_name is not null and trim(full_name) <> ''
           returning roll_number
         ),
         new_student as (
@@ -173,8 +172,8 @@ export async function POST(req: Request) {
           returning id
         )
         insert into course_enrollments (student_id, course_id, experimental_arm, comparison_arm)
-        select n.id, ${courseId}, ${experimentalArm}, ${comparisonArm}
-        from new_student n
+        select n.id, ${courseId}, assign_timer_arm_for_roster(${courseId}, c.roll_number, ${tieBit}), null
+        from new_student n cross join claim c
         returning student_id
       `
     } catch (err) {

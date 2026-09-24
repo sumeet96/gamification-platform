@@ -23,6 +23,59 @@ export interface RemoveRosterState {
   error?: string
 }
 
+export interface AssignSectionState {
+  success: boolean
+  assigned?: number
+  skipped?: number
+  skippedRolls?: string[]
+  error?: string
+}
+
+/** Fill a missing section on unclaimed rows and legacy-arm dummy claims.
+ * A live timer-arm enrollment cannot move strata after its one-shot draw. */
+export async function assignMissingRosterSections(
+  prevState: AssignSectionState | null,
+  formData: FormData
+): Promise<AssignSectionState> {
+  const instructor = await getCurrentInstructor()
+  if (!instructor) return { success: false, error: 'Unauthorized' }
+  const courseId = Number(formData.get('courseId'))
+  if (!Number.isSafeInteger(courseId) || courseId <= 0) return { success: false, error: 'Invalid course' }
+  const section = String(formData.get('section') ?? '').trim()
+  if (!section || section.length > 64) return { success: false, error: 'Enter a section name (up to 64 characters).' }
+  const pasted = String(formData.get('paste') ?? '')
+  const { entries, invalid, duplicatesInPaste } = parseRosterPaste(pasted)
+  if (entries.length === 0 || entries.length > 250 || invalid.length > 0 || duplicatesInPaste.length > 0
+    || entries.some((entry) => entry.name !== null)) {
+    return { success: false, error: 'Paste 1–250 distinct roll numbers, one per line, with no names or headers.' }
+  }
+  const sql = getSql()
+  if (!sql) return { success: false, error: 'DB not configured' }
+  const [course] = await sql`select id from courses where id = ${courseId} and instructor_id = ${instructor.id}`
+  if (!course) return { success: false, error: 'Forbidden' }
+  const rolls = entries.map((entry) => entry.roll)
+  try {
+    const updated = await sql`
+      update course_roster cr set section = ${section}
+      where cr.course_id = ${courseId} and cr.roll_number = any(${rolls}::text[])
+        and (cr.section is null or trim(cr.section) = '')
+        and (cr.claimed_by is null or exists (
+          select 1 from course_enrollments en
+          where en.course_id = cr.course_id and en.student_id = cr.claimed_by
+            and en.experimental_arm not in ('time-tight', 'time-off')
+        ))
+      returning cr.roll_number
+    `
+    revalidatePath(`/instructor/courses/${courseId}/roster`)
+    const assigned = new Set(updated.map((row) => String(row.roll_number)))
+    const skippedRolls = rolls.filter((roll) => !assigned.has(roll))
+    return { success: true, assigned: updated.length, skipped: skippedRolls.length, skippedRolls }
+  } catch (err) {
+    console.error(err)
+    return { success: false, error: 'Failed to assign sections.' }
+  }
+}
+
 /**
  * Paste a roster into `course_roster`. `on conflict ... do nothing` is load-bearing: a
  * re-paste after adding a few names must never overwrite `claimed_by`/`full_name` on a
@@ -50,8 +103,13 @@ export async function addRosterEntries(
 
   const text = String(formData.get('paste') ?? '')
   if (text.trim() === '') return { success: false, error: 'Paste is empty.' }
+  const section = String(formData.get('section') ?? '').trim()
+  if (!section || section.length > 64) return { success: false, error: 'Enter a section name (up to 64 characters).' }
 
   const { entries, invalid, duplicatesInPaste } = parseRosterPaste(text)
+  if (entries.some((entry) => !entry.name?.trim())) {
+    return { success: false, error: 'Every student needs a roster name before leaderboard use. Add a name on each line.' }
+  }
 
   // Nothing parsed to a plausible roll number -- report the receipt without hitting the DB.
   if (entries.length === 0) {
@@ -63,8 +121,8 @@ export async function addRosterEntries(
 
   try {
     const inserted = await sql`
-      insert into course_roster (course_id, roll_number, full_name, added_by)
-      select ${courseId}, r.roll, r.name, ${instructor.id}
+      insert into course_roster (course_id, roll_number, full_name, section, added_by)
+      select ${courseId}, r.roll, r.name, ${section}, ${instructor.id}
       from unnest(${rolls}::text[], ${names}::text[]) as r(roll, name)
       on conflict (course_id, roll_number) do nothing
       returning roll_number

@@ -177,3 +177,63 @@ Live harnesses, all gitignored in `spike-data/`: `all-tiles-recon.mjs`, `play-ro
   `wordle`/`fill-blanks` registry entries; do not add `comparison_arm` to `/api/auth/me`; do not filter
   the dashboard grid on `playable`; do not merge `EXPERIMENTAL_ARMS` with `LIVE_EXPERIMENTAL_ARMS`; no
   crossover, no section-level assignment, no stepped wedge, no leaderboard ranked on points.
+
+## Checkpoint � stale-board expiry repair remains blocked (20 Sep 2026)
+
+`5705cf9 feat: expire stale board attempts` is the last committed expiry implementation. Its follow-up repair is **uncommitted and not release-ready**. Do not push it, add a cron secret, or run live test-pupil/browser verification until the findings below are repaired and an adversarial reviewer approves the final diff.
+
+The current repair tree wires request-time expiry and the bounded cron route, immutable attempt snapshots, and per-attempt progress versioning. `npx tsc --noEmit` passed after the latest local edits. The previous full suite passed 824/824 before the newest reviewer-driven Match/Connections changes; rerun `npm test` after completing them. No current browser, cron, or real-data claim is valid.
+
+Open reviewer blockers, in priority order:
+
+1. **Serve-time treatment snapshots:** Match must persist `mode`, effective `lever`, and server-derived `timeLimit` on the attempt and return the persisted/remaining timer on replay. Crossword must resolve and persist its effective `time`/`none`/`unresolved` lever at serve, then both normal and expiry finalizers must use that immutable value. Never re-resolve an arm at terminal time.
+2. **Terminal replay:** Match, Connections, and Crossword reject closed attempts before their committed-result readback paths. A retry after a lost terminal response must return the attempt-owned completion facts; Crossword also needs its persisted completion grid/reveal. Non-terminal operations must continue rejecting closed attempts.
+3. **Connections concurrency:** Guess requests now carry `progress_version`, lock and increment the attempt, and stale requests reload. Finish source-level and real-DB verification that rejected claims cannot write either `guess_submitted` or `group_solved`; both events must source identity/course/round from the locked attempt, never request fields. The obsolete unlinked `insertGroupSolvedIfMissing` recovery path was removed locally.
+4. **DB deadline:** Match, Connections, and Crossword final claim predicates now distinguish expiry (`expires_at <= now()`) from ordinary/pagehide (`expires_at > now()`) using DB time. Preserve this condition in every future edit.
+5. **Replay state:** Match replay now returns its acknowledged placements and client reconstructs the remaining bank. It also returns a DB-derived `remainingTimeSeconds`; validate the new response contract and timer behavior. Connections replay returns solved groups, mistakes, and progress version.
+
+Current working tree includes unrelated UI/analytics/public-route work (`app/layout.tsx`, `app/login/page.tsx`, `app/components/`, `app/demo/`, `lib/analytics/`, `lib/site/public-routes.ts`, and their tests). It was not part of expiry work. Do not revert, stage, or include it in an expiry commit. Stage named expiry files only after the final review.
+
+Before deployment: run `git diff --check`, `npx tsc --noEmit`, `npm test`, the adversarial scoring/auth review, isolation check, then browser and cron verification with T808C8; clean it with the documented reset/purge scripts. Production still needs `CRON_SECRET` added and a deployment that reads it, but do that only after code approval.
+
+## Checkpoint — two-arm leaderboard and selected-deck releases (24 Sep 2026)
+
+This section supersedes the older 2×2 and upload-triggered-generation descriptions above. The user reported Prof. Singh's 22 Sep request for timer-on versus timer-off, with the same arm-specific leaderboard in both conditions, and for question releases generated from an explicit set of uploaded PDF decks. This is an implementation draft, not documented supervisor approval.
+
+The uncommitted tree now contains section-balanced two-arm assignment; reusable PDF deck registration; immutable selected-source manifests and release-owned candidates; six-game publication readiness with atomic active-release switching; candidate review controls; same-arm positive-score top-five standings with ties, 09:00/14:00/20:00 IST immutable snapshots, and one acknowledgement per student and snapshot. Published content is frozen by db/046. Quiz answers now require a single-use, student/course-bound serve anchor; the server sets a fixed timed-item deadline and the database scores late answers wrong. The former release's items/boards remain for history and issued attempts. The old comparison-arm column remains for historical analysis.
+
+`db/044`, `db/045`, and `db/046` were applied only to isolated Neon branch `two-arm-release-verify` (`br-falling-leaf-axroefoc`). 044 preflight and rollback probes passed for balance, weak-publication rejection, and arm-isolated exposures. 045 rollback probes passed for on-time scoring, late-answer rejection, replay idempotency, and zero retained probe rows. 046 rollback probes passed for candidate-review capability and published-item/board mutation rejection; facility statistics remain writable. **No pilot migration, Neon function deploy, app push, or production exposure occurred.** Final local checks: 843/843 tests, `npx tsc --noEmit`, `npm run build`, and `git diff --check` passed after the fixed quiz timer change.
+
+Remaining release gates: the leaderboard snapshot query still uses `events.created_at` rather than a verified committed-event-time cutoff and materializes lazily across separate statements. Do not expose standings until this is fixed and independently reviewed. The serial multi-deck generation request still needs a measured deployed non-production run or a resumable job flow; a Vercel/Neon timeout can strand a candidate. Run the 1/2/4 then 4/5/6/7 selected-deck sequence, all-six-games browser walkthrough, old-attempt/replay and stale-board-expiry checks on a non-production course. Obtain Prof. Singh's documented design/leaderboard approval, complete roster names and sections and consent, and perform isolation/database preflights before any pilot migration or deployment. Deploy the Neon function before the git-connected app.
+
+Pre-existing uncommitted stale-board expiry and unrelated Amplitude/demo changes remain in this shared tree. Preserve them and stage only named files if a later commit is authorized.
+
+## Checkpoint — timer treatment repair (24 Sep 2026)
+
+The user clarified that Digital Transformation content and the dummy roster are the pilot build environment. Real course material and roster are planned for 5 October; the user reports supervisor approval is documented and owns the exposure process. The about/consent page already describes the two timer arms and same-arm first-name leaderboard.
+
+Word, Match and Crossword timer-treatment gaps from independent review were repaired locally. Word and Match now have server-owned deadlines; Crossword has no clock or time bonus for timer-off. Migrations 047 and 048 are in db/schema.sql and were applied only to isolated Neon branch two-arm-release-verify. Postflight verified the new columns, function, indexes and validated Match constraint. No pilot database migration, function deployment, app push, commit or student exposure occurred.
+
+Current local checks: 857/857 tests, npx tsc --noEmit, npm run build and git diff --check pass. A fresh independent review of the final timer changes is pending. The leaderboard snapshot still lacks a verified committed-event-time cutoff. Selected-deck generation timing, the requested mixed-day deck sequence, all-six-game browser walkthrough, and old-attempt/expiry replay still require real-data verification.
+
+## Checkpoint — recovery work after usage interruption (24 Sep 2026)
+
+This checkpoint supersedes the older test counts and migration status above. The two-arm selected-deck release and leaderboard work is still uncommitted and not deployed. Digital Transformation content and the dummy roster remain the pilot build environment; the user reports supervisor approval is documented and owns the student exposure process.
+
+Quiz recovery now uses db/049 to retain one open item across release changes and to finalize an elapsed item as wrong. The migration was applied only to isolated branch two-arm-release-verify after a zero-duplicate preflight; rollback-only database probes passed and left no probe rows. Word recovery uses db/050 for one open attempt per student/course and request-time finalization after a timed deadline or 24-hour time-off lifecycle. The read-only preflight found no conflicting open markers, but automatic approval review rejected the isolated migration write when the reviewer hit a usage limit. The write did not execute. Do not bypass approval review by applying the same SQL through another path. Word serving fails closed until this index is present.
+
+Crossword's visible timer now resumes from server elapsed time. The about copy describes the two arms and first-name same-arm leaderboard. Amplitude public analytics waits for the auth check, disables automatic tracking, and avoids student pageviews after tab/account transitions. Latest local checks: 865/865 tests, TypeScript, production build, and git diff --check passed. No browser or real generated-data walkthrough, pilot migration, Neon function deployment, app push, or commit occurred.
+
+Remaining technical work: get db/050 through normal approval review and verify it on the isolated branch; resolve Match abandon ranking; enforce a committed-event-time snapshot cutoff (the current lazy route uses events.created_at); measure multi-deck generation; run the 1/2/4 then 4/5/6/7 sequence, six-game browser walkthrough, and old-attempt/stale-expiry replay; obtain independent final scoring/auth review. The user has been asked which Match quit scoring rule to use.
+
+### Dummy roster section inventory (24 Sep 2026)
+
+Read-only isolated-branch inspection found 111 named Digital Transformation roster rows, all missing section; three are claimed. The leaderboard completeness gate correctly hides standings for this course. The instructor roster now shows sections and supports bulk filling missing sections from explicit roll lists, including claimed rows, without overwriting a section or changing the timer assignment. Local TypeScript, seven existing signup/roster tests, and git diff --check pass for this addition. No roster row was written because automatic approval review for the isolated Neon branch is unavailable after its usage limit interruption.
+
+### Match quit standing rule (24 Sep 2026)
+
+The user chose a -20 leaderboard contribution for an abandoned Match board, equal to its timed-out board penalty even after partial placements. Version v2 of the leaderboard scorer applies this once on an abandoned board_complete row and ignores its pair rows; ordinary Match game score and event facts remain intact. Focused leaderboard tests, 866/866 full tests, TypeScript, production build, and git diff --check pass. An independent review is pending; no commit or deployment occurred. No further user decision is needed for current implementation work.
+
+### Match timeout and roster review repair (24 Sep 2026)
+
+Independent review found that timeout had replaced acknowledged Match placements with synthetic nulls, losing partial-solve facts. The finalizer now records real saved placements and correctness with zero pair payouts, false board success, and fixed -20 board score. Replay returns the same timed-out score, and the client excludes it from adaptivity success. Review also found that post-claim section fill could move a live timer-arm student between balance strata; the action now skips claimed time-tight/time-off enrollments while allowing the current three legacy time-generous dummy claims. Independent source re-review found no concrete defect in these repairs. Final local checks: 870/870 tests, TypeScript, production build, git diff --check. No live attempt/browser verification, database write, commit or deployment occurred.

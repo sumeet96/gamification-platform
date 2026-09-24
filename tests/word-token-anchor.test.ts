@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url'
 import {
   resolveWordTokenAnchor,
   insertServeMarker,
+  loadPendingWordServeAnchor,
+  expireElapsedWordAttempt,
   computeServeBucket,
   ITEM_TOKEN_TTL_SECONDS,
   SERVE_BUCKET_MS,
@@ -34,12 +36,18 @@ function fakeSql(rows: unknown[], onCall?: (values: unknown[]) => void) {
   }) as unknown as Parameters<typeof resolveWordTokenAnchor>[0]
 }
 
-const params = { studentId: 's_1', itemId: 'item_1', gameType: 'choose-word', ttlSeconds: 1800 }
+const params = { studentId: 's_1', itemId: 'item_1', gameType: 'choose-word' }
 
 test('resolveWordTokenAnchor: a matching row maps id/nonce/createdAtIat', async () => {
-  const sql = fakeSql([{ id: 42, nonce: 'nonce-a', created_at_iat: 1700000000.4 }])
+  const sql = fakeSql([{
+    id: 42, nonce: 'nonce-a', created_at_iat: 1700000000.4, lever: 'time', time_limit: 10,
+    answer_deadline_at: '2026-09-24T10:00:10Z', answer_expires_at: '2026-09-24T10:05:00Z',
+  }])
   const result = await resolveWordTokenAnchor(sql, params)
-  assert.deepEqual(result, { id: '42', nonce: 'nonce-a', createdAtIat: 1700000000 })
+  assert.deepEqual(result, {
+    id: '42', nonce: 'nonce-a', createdAtIat: 1700000000, lever: 'time', timeLimit: 10,
+    deadlineAtMs: Date.parse('2026-09-24T10:00:10Z'), expiresAtMs: Date.parse('2026-09-24T10:05:00Z'),
+  })
 })
 
 test('resolveWordTokenAnchor: no eligible marker -> null', async () => {
@@ -62,13 +70,16 @@ test('resolveWordTokenAnchor: a query error -> null, never throws', async () => 
   assert.equal(result, null)
 })
 
-test('resolveWordTokenAnchor: interpolates gameType, studentId, itemId, ttlSeconds -- in that order', async () => {
+test('resolveWordTokenAnchor: interpolates gameType, studentId and itemId only', async () => {
   let seenValues: unknown[] = []
-  const sql = fakeSql([{ id: 1, nonce: 'n', created_at_iat: 1700000000 }], (values) => {
+  const sql = fakeSql([{
+    id: 1, nonce: 'n', created_at_iat: 1700000000, lever: 'none', time_limit: null,
+    answer_deadline_at: null, answer_expires_at: '2026-09-25T10:00:00Z',
+  }], (values) => {
     seenValues = values
   })
   await resolveWordTokenAnchor(sql, params)
-  assert.deepEqual(seenValues, ['choose-word', 's_1', 'item_1', 1800])
+  assert.deepEqual(seenValues, ['choose-word', 's_1', 'item_1'])
 })
 
 // Revision 3 (Rule 1b): the bucket width must equal the item token TTL, in
@@ -117,12 +128,18 @@ const markerParams = {
   gameType: 'choose-word',
   nonce: 'nonce-a',
   serveBucket: '2026-08-22T10:05',
+  round: 2,
+  lever: 'time' as const,
+  timeLimit: 10,
 }
 
 test('insertServeMarker: a returned row means this call won the supply race -- "inserted"', async () => {
-  const sql = fakeSql([{ question_id: 'nonce-a' }])
+  const sql = fakeSql([{
+    id: 42, nonce: 'nonce-a', created_at_iat: 1700000000, lever: 'time', time_limit: 10,
+    answer_deadline_at: '2026-09-24T10:00:10Z', answer_expires_at: '2026-09-24T10:05:00Z',
+  }])
   const outcome = await insertServeMarker(sql, markerParams)
-  assert.equal(outcome, 'inserted')
+  assert.equal(outcome.outcome, 'inserted')
 })
 
 // THE zero-rows path: ON CONFLICT DO NOTHING returns no rows when a
@@ -132,7 +149,7 @@ test('insertServeMarker: a returned row means this call won the supply race -- "
 test('insertServeMarker: zero rows returned means a concurrent GET already won -- "conflict"', async () => {
   const sql = fakeSql([])
   const outcome = await insertServeMarker(sql, markerParams)
-  assert.equal(outcome, 'conflict')
+  assert.equal(outcome.outcome, 'conflict')
 })
 
 test('insertServeMarker: a query error is "error", never conflated with "conflict"', async () => {
@@ -140,7 +157,7 @@ test('insertServeMarker: a query error is "error", never conflated with "conflic
     throw new Error('connection reset')
   }) as unknown as Parameters<typeof insertServeMarker>[0]
   const outcome = await insertServeMarker(sql, markerParams)
-  assert.equal(outcome, 'error')
+  assert.equal(outcome.outcome, 'error')
 })
 
 test('insertServeMarker: interpolates session/student/course/type/nonce/item/bucket in the insert order', async () => {
@@ -158,7 +175,47 @@ test('insertServeMarker: interpolates session/student/course/type/nonce/item/buc
     markerParams.nonce,
     markerParams.itemId,
     markerParams.serveBucket,
+    markerParams.round,
+    markerParams.lever,
+    markerParams.timeLimit,
+    markerParams.timeLimit,
+    markerParams.timeLimit,
+    markerParams.timeLimit,
   ])
+})
+
+test('loadPendingWordServeAnchor resumes a formerly active published-release item without returning its term', async () => {
+  const sql = fakeSql([{
+    id: 7, nonce: 'old-nonce', content_item_id: 'old-item', created_at_iat: 1700000000,
+    lever: 'time', time_limit: 10, answer_deadline_at: '2026-09-24T10:00:10Z',
+    answer_expires_at: '2026-09-24T10:05:00Z', expired: false, remaining_time_seconds: 4,
+    clue: 'A definition from the formerly active release', term: 'answer',
+    distractors: ['one', 'two', 'three'],
+  }])
+  const result = await loadPendingWordServeAnchor(sql, 's_1', '8')
+  assert.equal(result.outcome, 'found')
+  if (result.outcome !== 'found') return
+  assert.equal(result.anchor.itemId, 'old-item')
+  assert.equal(result.anchor.nonce, 'old-nonce')
+  assert.equal(result.anchor.remainingTimeSeconds, 4)
+  assert.deepEqual(new Set(result.anchor.question.options), new Set(['answer', 'one', 'two', 'three']))
+  assert.equal(JSON.stringify(result).includes('"term"'), false)
+})
+
+test('pending recovery query binds only the authenticated enrollment', async () => {
+  let seenValues: unknown[] = []
+  const sql = fakeSql([], (values) => { seenValues = values })
+  await loadPendingWordServeAnchor(sql, 's_1', '8')
+  assert.deepEqual(seenValues, ['s_1', '8'])
+})
+
+test('expireElapsedWordAttempt delegates the timeout transition to one database function', async () => {
+  let seenValues: unknown[] = []
+  const sql = fakeSql([{ outcome: 'expired', points_delta: -5, net_after: 10 }], (values) => { seenValues = values })
+  assert.deepEqual(await expireElapsedWordAttempt(sql, { studentId: 's_1', courseId: '8', wrongPoints: -5 }), {
+    outcome: 'expired', pointsDelta: -5, netAfter: 10,
+  })
+  assert.deepEqual(seenValues, ['s_1', '8', -5])
 })
 
 // insertServeMarker's ON CONFLICT target must name db/035's
@@ -168,21 +225,11 @@ test('insertServeMarker: interpolates session/student/course/type/nonce/item/buc
 // reordered column, a missing NOT NULL clause) is exactly the class of bug
 // that makes an app deploy 500 outright against a migration it doesn't
 // actually match.
-test("insertServeMarker: ON CONFLICT target matches db/035's events_serve_bucket_uidx predicate character-for-character", () => {
+test('insertServeMarker: conflict handling covers both the bucket and one-open supply indexes', () => {
   const moduleSrc = read('lib/games/word-token-anchor.ts')
-  const migrationSrc = read('db/035_add_answer_nonce.sql')
-
-  const conflictMatch = moduleSrc.match(
-    /on conflict \(student_id, content_item_id, game_type, serve_bucket\)\s*\n\s*where event_type = 'board_token_issued' and serve_bucket is not null/
-  )
-  assert.ok(conflictMatch, "insertServeMarker's ON CONFLICT clause must be present verbatim")
-
-  const indexMatch = migrationSrc.match(
-    /on events \(student_id, content_item_id, game_type, serve_bucket\)\s*\n\s*where event_type = 'board_token_issued' and serve_bucket is not null/
-  )
-  assert.ok(indexMatch, 'db/035 must define events_serve_bucket_uidx with this exact predicate')
-
-  const conflictPredicate = conflictMatch[0].replace(/\s+/g, ' ').replace(/^on conflict/, '').trim()
-  const indexPredicate = indexMatch[0].replace(/\s+/g, ' ').replace(/^on events/, '').trim()
-  assert.equal(conflictPredicate, indexPredicate, 'the ON CONFLICT target and the index definition must be the same predicate')
+  const foundation = read('db/035_add_answer_nonce.sql')
+  const deadline = read('db/047_word_timer_deadline.sql')
+  assert.match(moduleSrc, /on conflict do nothing/)
+  assert.match(foundation, /create unique index[\s\S]*?events_serve_bucket_uidx/i)
+  assert.match(deadline, /create unique index[\s\S]*?events_word_one_open_marker_uidx/i)
 })

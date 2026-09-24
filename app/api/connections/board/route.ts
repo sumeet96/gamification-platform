@@ -134,12 +134,14 @@ export async function GET(req: Request) {
       from connection_boards b
       where retired_at is null
         and course_id = ${courseId}
+        and b.content_release_id = (select active_content_release_id from courses where id = ${courseId})
         and not exists (
           select 1 from connection_board_groups cbg
           join connection_group_members gm on gm.group_id = cbg.group_id
           join content_items ci on ci.id = gm.content_item_id
           where cbg.board_id = b.id
-            and (ci.retired_at is not null or ci.reviewed_at is null)
+            and (ci.retired_at is not null or ci.reviewed_at is null
+              or ci.content_release_id is distinct from b.content_release_id)
         )
     `) as EligibleConnectionsBoard[]
   } catch (err) {
@@ -201,10 +203,13 @@ export async function GET(req: Request) {
         ci.id as content_item_id,
         ci.term as tile_text
       from connection_board_groups cbg
+      join connection_boards b on b.id = cbg.board_id
       join connection_groups cg on cg.id = cbg.group_id
       join connection_group_members gm on gm.group_id = cg.id
       join content_items ci on ci.id = gm.content_item_id
       where cbg.board_id = ${selection.boardId}
+        and b.course_id = ${courseId}
+        and ci.content_release_id = b.content_release_id
         and ci.retired_at is null
         and ci.reviewed_at is not null
       order by cbg.ordinal, gm.ordinal

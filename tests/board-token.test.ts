@@ -337,3 +337,24 @@ test('a malformed attemptId is rejected before any route can use it as an attemp
   })
   assert.equal(readBoardToken(token), null)
 })
+
+test('an explicit signed expiry can extend a Word token beyond the legacy board TTL', () => {
+  const now = Math.floor(Date.now() / 1000)
+  const token = issueBoardToken(
+    ['item-1'], 's_student1', false, undefined, 'choose-word',
+    now - BOARD_TOKEN_TTL_SECONDS - 60, undefined, undefined, 'marker-nonce', now + 3600
+  )
+  const payload = readBoardToken(token)
+  assert.ok(payload)
+  assert.equal(payload.nonce, 'marker-nonce')
+  assert.equal(payload.exp, now + 3600)
+})
+
+test('an elapsed explicit expiry rejects a token even inside the legacy board TTL', () => {
+  const now = Math.floor(Date.now() / 1000)
+  const token = issueBoardToken(
+    ['item-1'], 's_student1', false, undefined, 'choose-word',
+    now, undefined, undefined, 'marker-nonce', now - 1
+  )
+  assert.equal(readBoardToken(token), null)
+})

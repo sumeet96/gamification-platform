@@ -5,7 +5,7 @@ import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/cur
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
 import { readBoardToken } from '@/lib/auth/board-token'
 import { acknowledgeBoardProgress, loadBoundBoardAttempt, readBoardAttemptProgressSnapshot, type BoardAttempt, type BoardAttemptBinding, type MatchAttemptProgressSnapshot } from '@/lib/games/board-attempt'
-import { boardCompleteIsCorrect, scoreBoard, type MatchTerminalReason, type ScoredBoard } from '@/lib/games/match'
+import { boardCompleteIsCorrect, scoreBoard, scoreTimedOutBoard, type MatchTerminalReason, type ScoredBoard } from '@/lib/games/match'
 
 type Sql = NeonQueryFunction<false, false>
 type MatchAction = 'progress' | 'submit' | 'abandon'
@@ -42,12 +42,15 @@ async function latestMatchProgress(sql: Sql, attempt: BoardAttempt): Promise<Mat
 
 /** One CTE finalizer. Every write depends on `claimed`, whose open/version
  * predicate makes normal submit, abandon and expiry a single-winner race. */
-export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBinding, attempt: BoardAttempt, terminalReason: MatchTerminalReason, terminalSource: 'client' | 'pagehide' | 'expiry', expectedProgressVersion: number): Promise<ScoredBoard | null> {
+export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBinding, attempt: BoardAttempt, terminalReason: MatchTerminalReason, terminalSource: 'client' | 'pagehide' | 'expiry', expectedProgressVersion: number, forceTimedOut = false): Promise<ScoredBoard | null> {
+  if (forceTimedOut && (terminalReason !== 'submitted' || terminalSource !== 'expiry')) return null
   const progress = await latestMatchProgress(sql, attempt)
   if (!progress || attempt.scoringSnapshot.gameType !== 'match') return null
   const snapshot = attempt.scoringSnapshot
-  const scored = scoreBoard(snapshot.pairs, progress.placements, snapshot.points, terminalReason)
-  const pairRows = scored.pairs.map((pair) => ({ item_id: pair.itemId, submitted_text: pair.submitted, is_correct: pair.correct, points_delta: terminalReason === 'submitted' && pair.correct ? snapshot.points.perPair : 0 }))
+  const scored = forceTimedOut
+    ? scoreTimedOutBoard(snapshot.pairs, progress.placements, snapshot.points)
+    : scoreBoard(snapshot.pairs, progress.placements, snapshot.points, terminalReason)
+  const pairRows = scored.pairs.map((pair) => ({ item_id: pair.itemId, submitted_text: pair.submitted, is_correct: pair.correct, points_delta: !forceTimedOut && terminalReason === 'submitted' && pair.correct ? snapshot.points.perPair : 0 }))
   const rows = await sql.query(`
     with event_ids as (
       select nextval(pg_get_serial_sequence('events', 'id')) as completion_id,
@@ -55,13 +58,16 @@ export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBindin
     ), claimed as (
       update board_attempts set state='closed', finalization_id=$14,
         terminal_reason=$12, terminal_source=$13,
-        terminal_at=case when $6 then expires_at else now() end,
+        terminal_at=case when $6 then coalesce(deadline_at, expires_at) else now() end,
         completion_event_id=(select completion_id from event_ids),
         round_stop_event_id=case when $10 then (select stop_id from event_ids) else null end,
         last_activity_at=now()
       where id=$1 and student_id=$2 and course_id=$3 and game_type='match' and current_token_nonce=$4
         and state='open' and current_progress_version=$5
-        and (($13='expiry' and expires_at <= now()) or ($13 <> 'expiry' and expires_at > now()))
+        and (
+          ($13='expiry' and (expires_at <= now() or deadline_at <= now()))
+          or ($13 <> 'expiry' and expires_at > now() and (deadline_at is null or deadline_at > now()))
+        )
       returning *
     ), completion as (
       insert into events (id,session_id,student_id,course_id,event_type,game_type,mode,lever,round,question_id,adapt_granularity,boards_completed,difficulty_level,time_limit,time_taken_ms,is_correct,points_delta,negative_applied,net_after,terminal_reason,board_attempt_id,occurred_at)
@@ -76,7 +82,7 @@ export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBindin
       select c.round_stop_event_id,c.session_id,c.student_id,c.course_id,'round_stop','match',c.mode,c.lever,c.client_round,'abandoned',c.id,c.terminal_at from claimed c cross join pair_count where $10
       returning id,board_attempt_id
     ) select c.id from claimed c join completion on completion.board_attempt_id=c.id left join round_stop on round_stop.board_attempt_id=c.id cross join pair_count
-  `, [binding.attemptId,binding.studentId,binding.courseId,binding.nonce,expectedProgressVersion,terminalSource === 'expiry',boardCompleteIsCorrect(terminalReason,scored.correctCount,scored.total),scored.bonus + scored.floor,scored.floor !== 0,terminalReason === 'abandoned',JSON.stringify(pairRows),terminalReason,terminalSource,randomUUID()]) as Array<{ id: string }>
+  `, [binding.attemptId,binding.studentId,binding.courseId,binding.nonce,expectedProgressVersion,terminalSource === 'expiry',!forceTimedOut && boardCompleteIsCorrect(terminalReason,scored.correctCount,scored.total),scored.bonus + scored.floor,scored.floor !== 0,terminalReason === 'abandoned',JSON.stringify(pairRows),terminalReason,terminalSource,randomUUID()]) as Array<{ id: string }>
   return rows[0] ? scored : null
 }
 
@@ -98,6 +104,9 @@ async function replayMatchAttempt(sql: Sql, attempt: BoardAttempt): Promise<Scor
     placements[row.content_item_id] = row.submitted_text
   }
   const terminalReason: MatchTerminalReason = attempt.terminalReason === 'submitted' ? 'submitted' : 'abandoned'
+  if (attempt.terminalSource === 'expiry' && attempt.deadlineAt !== null) {
+    return scoreTimedOutBoard(attempt.scoringSnapshot.pairs, placements, attempt.scoringSnapshot.points)
+  }
   return scoreBoard(attempt.scoringSnapshot.pairs, placements, attempt.scoringSnapshot.points, terminalReason)
 }
 
@@ -126,7 +135,9 @@ export async function POST(req: Request) {
   if (attempt.state !== 'open') {
     const replay = await replayMatchAttempt(sql, attempt)
     return replay
-      ? Response.json({ ok: true, duplicate: true, ...terminalMatchResponse(replay, attempt.terminalReason === 'submitted' ? 'submitted' : 'abandoned') })
+      ? Response.json({ ok: true, duplicate: true,
+          ...(attempt.terminalSource === 'expiry' && attempt.deadlineAt !== null ? { timedOut: true } : {}),
+          ...terminalMatchResponse(replay, attempt.terminalReason === 'submitted' ? 'submitted' : 'abandoned') })
       : Response.json({ ok: false, error: 'board already finalized', duplicate: true }, { status: 409 })
   }
   const version = readVersion(body.progress_version)
@@ -139,7 +150,29 @@ export async function POST(req: Request) {
     return Response.json({ ok: true, progressVersion: acknowledged.version })
   }
   const terminalReason: MatchTerminalReason = action === 'submit' ? 'submitted' : 'abandoned'
-  const scored = await finalizeMatchAttempt(sql, binding, attempt, terminalReason, 'client', version - 1)
-  if (!scored) return Response.json({ ok: false, error: 'board changed before finalization', duplicate: true }, { status: 409 })
-  return Response.json({ ok: true, ...terminalMatchResponse(scored, terminalReason) })
+  let scored = await finalizeMatchAttempt(sql, binding, attempt, terminalReason, 'client', version - 1)
+  let timedOut = false
+
+  // The ordinary claim refuses a deadline-past board in the same SQL statement
+  // that closes it. If that refusal was caused by the fixed server deadline,
+  // a second expiry claim preserves acknowledged pair facts but awards only
+  // the fixed floor penalty.
+  if (!scored && attempt.deadlineAt !== null) {
+    scored = await finalizeMatchAttempt(sql, binding, attempt, 'submitted', 'expiry', version - 1, true)
+    timedOut = scored !== null
+  }
+  if (!scored) {
+    // A concurrent finalizer may have committed after the open-attempt read.
+    // Preserve the existing lost-response replay contract instead of turning
+    // the winner's terminal facts into a spurious conflict.
+    const refreshed = await loadBoundBoardAttempt(sql, binding)
+    if (refreshed && refreshed.state !== 'open') {
+      const replay = await replayMatchAttempt(sql, refreshed)
+      if (replay) return Response.json({ ok: true, duplicate: true,
+        ...(refreshed.terminalSource === 'expiry' && refreshed.deadlineAt !== null ? { timedOut: true } : {}),
+        ...terminalMatchResponse(replay, refreshed.terminalReason === 'submitted' ? 'submitted' : 'abandoned') })
+    }
+    return Response.json({ ok: false, error: 'board changed before finalization', duplicate: true }, { status: 409 })
+  }
+  return Response.json({ ok: true, ...(timedOut ? { timedOut: true } : {}), ...terminalMatchResponse(scored, timedOut ? 'submitted' : terminalReason) })
 }

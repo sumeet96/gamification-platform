@@ -11,6 +11,9 @@ export default function ReviewQueue({
   items,
   approvedItems,
   courseId,
+  releaseId,
+  emptyTitle,
+  emptyHint,
 }: {
   items: any[]
   // Task 2: the approved view (reviewed_at is not null, retired_at is null),
@@ -20,6 +23,12 @@ export default function ReviewQueue({
   // approved.
   approvedItems: any[]
   courseId: number
+  releaseId: string
+  // Candidate-release views need accurate empty copy while generation or
+  // validation is still running; the historic all-course queue keeps its
+  // upload-oriented guidance.
+  emptyTitle?: string
+  emptyHint?: string
 }) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -109,7 +118,7 @@ export default function ReviewQueue({
     if (currentTabSelectedIds.size === 0) return
 
     setIsSubmitting(true)
-    const result = await submitReviews(Array.from(currentTabSelectedIds), [], courseId)
+    const result = await submitReviews(Array.from(currentTabSelectedIds), [], courseId, releaseId)
     setIsSubmitting(false)
 
     if (!result.success) {
@@ -133,7 +142,7 @@ export default function ReviewQueue({
     if (unselectedIds.length === 0) return
 
     setIsSubmitting(true)
-    const result = await submitReviews([], unselectedIds, courseId, rejectReason)
+    const result = await submitReviews([], unselectedIds, courseId, releaseId, rejectReason)
     setIsSubmitting(false)
 
     if (!result.success) {
@@ -150,7 +159,7 @@ export default function ReviewQueue({
     if (currentTabSelectedIds.size === 0) return
 
     setIsSubmitting(true)
-    const result = await unapproveItems(Array.from(currentTabSelectedIds), courseId)
+    const result = await unapproveItems(Array.from(currentTabSelectedIds), courseId, releaseId)
     setIsSubmitting(false)
 
     if (!result.success) {
@@ -167,8 +176,8 @@ export default function ReviewQueue({
   if (items.length === 0 && approvedItems.length === 0) {
     return (
       <GlassPanel className="p-12 text-center">
-        <p className="text-slate-400 mb-2">No pending questions to review.</p>
-        <p className="text-sm text-slate-500">Upload some course materials to generate more!</p>
+        <p className="text-slate-400 mb-2">{emptyTitle ?? 'No pending questions to review.'}</p>
+        <p className="text-sm text-slate-500">{emptyHint ?? 'Upload some course materials to generate more!'}</p>
       </GlassPanel>
     )
   }
@@ -309,6 +318,7 @@ export default function ReviewQueue({
               onToggle={() => handleToggle(liveId)}
               disabled={isSubmitting}
               courseId={courseId}
+              releaseId={releaseId}
               onIdChange={(newId) => handleIdChange(item.id, newId)}
               hideEdit={view === 'approved'}
             />

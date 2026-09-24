@@ -31,7 +31,19 @@ type Candidate = {
 // instructor isn't told "select exactly 4" only after clicking. Same client-island pattern as
 // RebuildGamesButton: server actions already revalidatePath(), router.refresh() is what makes this
 // render pick the revalidated data up.
-export default function GroupPicker({ courseId, groups, candidates }: { courseId: number; groups: DraftGroup[]; candidates: Candidate[] }) {
+export default function GroupPicker({
+  courseId,
+  releaseId,
+  groups,
+  candidates,
+}: {
+  courseId: number
+  // Null only for the pre-release legacy course view. Candidate authoring
+  // receives the server-resolved release id from page.tsx.
+  releaseId: string | null
+  groups: DraftGroup[]
+  candidates: Candidate[]
+}) {
   const router = useRouter()
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -41,6 +53,7 @@ export default function GroupPicker({ courseId, groups, candidates }: { courseId
   // owned here, not inside the per-group editor, because the edited group's own row disappears
   // from `groups` on the next router.refresh() and would take a locally-held message with it.
   const [notice, setNotice] = useState<string | null>(null)
+  const authorable = releaseId !== null
 
   const toggle = (id: string) => {
     setSelectedIds((prev) => {
@@ -76,14 +89,14 @@ export default function GroupPicker({ courseId, groups, candidates }: { courseId
     return found
   }, [selectedIds, groups])
 
-  const canSubmit = selectedIds.size === 4 && collisions.length === 0 && !isSubmitting
+  const canSubmit = authorable && selectedIds.size === 4 && collisions.length === 0 && !isSubmitting
 
   const handleSubmit = async () => {
-    if (!canSubmit) return
+    if (!canSubmit || !releaseId) return
     setIsSubmitting(true)
     setError(null)
     try {
-      const result = await formConnectionsBoard(courseId, Array.from(selectedIds))
+      const result = await formConnectionsBoard(courseId, releaseId, Array.from(selectedIds))
       if (!result.success) {
         setError(result.error ?? 'Failed to form board')
       } else {
@@ -96,10 +109,11 @@ export default function GroupPicker({ courseId, groups, candidates }: { courseId
   }
 
   const handleDismiss = async (groupId: string) => {
+    if (!releaseId) return
     setRetiringId(groupId)
     setError(null)
     try {
-      const result = await retireDraftGroup(groupId, courseId)
+      const result = await retireDraftGroup(groupId, courseId, releaseId)
       if (!result.success) {
         setError(result.error ?? 'Failed to dismiss group')
       } else {
@@ -133,6 +147,34 @@ export default function GroupPicker({ courseId, groups, candidates }: { courseId
     }
     setNotice(result.mergedInto ? 'That edit matched an existing group -- merged into it instead of creating a duplicate.' : null)
     router.refresh()
+  }
+
+  // Historical groups remain inspectable for a course that predates releases,
+  // but cannot be mutated or combined into new boards. Candidate releases are
+  // the sole authoring surface, so every new board has immutable provenance.
+  if (!releaseId) {
+    return (
+      <div>
+        <p className="mb-4 rounded-lg border border-slate-700 bg-slate-900/50 px-4 py-3 text-sm text-slate-400">
+          These are historical draft groups. Create a selected-deck release to author new Connections boards.
+        </p>
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {groups.map((group) => (
+            <div key={group.id} className="rounded-xl border border-slate-800 bg-slate-900/30 p-4">
+              <h3 className="font-semibold text-white">{group.label}</h3>
+              <ul className="mt-3 space-y-1.5">
+                {group.members.map((member) => (
+                  <li key={member.contentItemId} className="flex items-center justify-between gap-2 text-sm">
+                    <span className="min-w-0 truncate text-slate-300">{member.term}</span>
+                    <span className="shrink-0 text-xs text-slate-500">{member.sourceTitle}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </div>
+    )
   }
 
   return (
@@ -186,6 +228,7 @@ export default function GroupPicker({ courseId, groups, candidates }: { courseId
           <GroupCard
             key={g.id}
             courseId={courseId}
+            releaseId={releaseId}
             group={g}
             candidates={candidates}
             isSelected={selectedIds.has(g.id)}
@@ -207,6 +250,7 @@ export default function GroupPicker({ courseId, groups, candidates }: { courseId
 // swapping the rendered content on success).
 function GroupCard({
   courseId,
+  releaseId,
   group,
   candidates,
   isSelected,
@@ -217,6 +261,7 @@ function GroupCard({
   onSaved,
 }: {
   courseId: number
+  releaseId: string
   group: DraftGroup
   candidates: Candidate[]
   isSelected: boolean
@@ -263,7 +308,7 @@ function GroupCard({
     setError(null)
     try {
       const label = draftLabel.trim()
-      const result = await editDraftGroup(courseId, group.id, { label, memberIds: draftMemberIds })
+      const result = await editDraftGroup(courseId, releaseId, group.id, { label, memberIds: draftMemberIds })
       if (!result.success) {
         setError(result.error ?? 'Failed to save')
         return

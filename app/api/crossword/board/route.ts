@@ -11,6 +11,20 @@ import { serviceUnavailable } from '@/lib/http/service-unavailable'
 import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt, loadLatestBoardAttemptProgress, type CrosswordAttemptScoringSnapshot } from '@/lib/games/board-attempt'
 import { expireBoardAttempt } from '@/lib/games/expire-board-attempt'
 
+async function loadServerElapsedMs(sql: NonNullable<ReturnType<typeof getSql>>, attemptId: string): Promise<number | null> {
+  try {
+    const [row] = await sql`
+      select greatest(0, floor(extract(epoch from (clock_timestamp() - opened_at)) * 1000))::bigint as elapsed_ms
+      from board_attempts where id = ${attemptId}
+    ` as Array<{ elapsed_ms: string | number }>
+    const elapsed = Number(row?.elapsed_ms)
+    return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null
+  } catch (error) {
+    console.error('crossword/board: elapsed-time lookup failed', error)
+    return null
+  }
+}
+
 // GET /api/crossword/board -- serves one crossword board (package A6).
 // Mirrors app/api/connections/board/route.ts's structure closely: least-
 // recently-served selection, a signed per-serve board token, a
@@ -118,6 +132,8 @@ export async function GET(req: Request) {
     if (openAttempt && isAttemptExpired(openAttempt)) return serviceUnavailable()
   }
   if (openAttempt && !isAttemptExpired(openAttempt) && openAttempt.scoringSnapshot.gameType === 'crossword') {
+    const serverElapsedMs = await loadServerElapsedMs(sql, openAttempt.id)
+    if (serverElapsedMs === null) return serviceUnavailable()
     const snapshot = openAttempt.scoringSnapshot
     const progress = await loadLatestBoardAttemptProgress(sql, openAttempt)
     const saved = progress?.gameType === 'crossword' ? progress : null
@@ -126,7 +142,7 @@ export async function GET(req: Request) {
     return Response.json({
       ok: true, boardId: snapshot.boardId, width: snapshot.width, height: snapshot.height,
       entries: snapshot.entries.map((entry) => ({ contentItemId: entry.contentItemId, clue: entry.clue, x: entry.x, y: entry.y, direction: entry.direction, length: entry.answer.length, ordinal: entry.ordinal })),
-      boardToken, timeLimitSeconds: snapshot.timeWindowSeconds,
+      boardToken, timeLimitSeconds: snapshot.timeWindowSeconds, serverElapsedMs,
       checksRemaining: Math.max(0, checkBudgetTotal - (saved?.checksUsed ?? 0)),
       grid: saved?.cells ?? {}, progressVersion: openAttempt.currentProgressVersion,
     })
@@ -138,11 +154,13 @@ export async function GET(req: Request) {
       from crossword_boards b
       where retired_at is null
         and course_id = ${courseId}
+        and b.content_release_id = (select active_content_release_id from courses where id = ${courseId})
         and not exists (
           select 1 from crossword_entries ce
           join content_items ci on ci.id = ce.content_item_id
           where ce.board_id = b.id
-            and (ci.retired_at is not null or ci.reviewed_at is null)
+            and (ci.retired_at is not null or ci.reviewed_at is null
+              or ci.content_release_id is distinct from b.content_release_id)
         )
     `) as typeof allBoardRows
   } catch (err) {
@@ -213,8 +231,11 @@ export async function GET(req: Request) {
     rows = (await sql`
       select ce.content_item_id, ce.clue, ce.x, ce.y, ce.direction, ce.fragment, ce.ordinal
       from crossword_entries ce
+      join crossword_boards b on b.id = ce.board_id
       join content_items ci on ci.id = ce.content_item_id
       where ce.board_id = ${selection.boardId}
+        and b.course_id = ${courseId}
+        and ci.content_release_id = b.content_release_id
         and ci.retired_at is null
         and ci.reviewed_at is not null
       order by ce.ordinal
@@ -294,7 +315,9 @@ export async function GET(req: Request) {
   if (!armResult.ok) return serviceUnavailable()
   const timeDose = resolveArmTimeDose(armResult.arm)
   const effectiveLever = resolveArmLever(armResult.arm)
-  const timeLimitSeconds = await resolveCrosswordTimeWindowSeconds(sql, student.id, 'crossword/board', timeDose)
+  const timeLimitSeconds = effectiveLever === 'time'
+    ? await resolveCrosswordTimeWindowSeconds(sql, student.id, 'crossword/board', timeDose)
+    : null
 
   const clueNumbers = computeClueNumbers(rows.map((r) => ({ contentItemId: r.content_item_id, x: r.x, y: r.y })))
   const crosswordGame = getGame('crossword')
@@ -322,6 +345,8 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'failed to create board attempt' }, { status: 409 })
   }
   const boardToken = issueBoardToken(attempt.servedItemIds, student.id, difficultyHonored, selection.boardId, 'crossword', Math.floor(attempt.openedAt.getTime() / 1000), courseId, attempt.id, attempt.currentTokenNonce)
+  const serverElapsedMs = await loadServerElapsedMs(sql, attempt.id)
+  if (serverElapsedMs === null) return serviceUnavailable()
 
   // HIGH 1 FIX: the authoritative check-budget state for the serve just
   // issued -- see this file's header. Called AFTER the marker rows above are
@@ -385,6 +410,7 @@ export async function GET(req: Request) {
     }),
     boardToken,
     timeLimitSeconds,
+    serverElapsedMs,
     checksRemaining,
   })
 }

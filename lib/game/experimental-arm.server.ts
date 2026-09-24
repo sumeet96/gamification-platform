@@ -22,3 +22,10 @@ import { LIVE_EXPERIMENTAL_ARMS, type ExperimentalArm } from './experimental-arm
 export function assignExperimentalArm(): ExperimentalArm {
   return LIVE_EXPERIMENTAL_ARMS[randomInt(LIVE_EXPERIMENTAL_ARMS.length)]
 }
+
+/** Cryptographic tie breaker for the section-balanced database assignment.
+ * The DB counts both arms under a course/section lock; randomness applies only
+ * when their counts match. Never use this bit as the assigned arm itself. */
+export function drawTimerTieBit(): 0 | 1 {
+  return randomInt(2) as 0 | 1
+}

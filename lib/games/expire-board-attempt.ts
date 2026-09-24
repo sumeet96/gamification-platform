@@ -13,10 +13,11 @@ type Sql = NeonQueryFunction<false, false>
  * to call from both the bounded cron worker and a returning student's GET. */
 export async function expireBoardAttempt(sql: Sql, attempt: BoardAttempt): Promise<boolean> {
   if (attempt.gameType === 'match') {
+    const timedOut = attempt.deadlineAt !== null
     return Boolean(await finalizeMatchAttempt(sql, {
       attemptId: attempt.id, studentId: attempt.studentId, courseId: attempt.courseId,
       gameType: 'match', nonce: attempt.currentTokenNonce, boardId: null, itemIds: attempt.servedItemIds,
-    }, attempt, 'abandoned', 'expiry', attempt.currentProgressVersion))
+    }, attempt, timedOut ? 'submitted' : 'abandoned', 'expiry', attempt.currentProgressVersion, timedOut))
   }
 
   if (attempt.gameType === 'connections' && attempt.scoringSnapshot.gameType === 'connections') {
@@ -47,7 +48,7 @@ export async function expireBoardAttempt(sql: Sql, attempt: BoardAttempt): Promi
       checksUsed,
       board.entries.length,
       snapshot.points,
-      timeBonusFor(elapsed, snapshot.timeWindowSeconds * 1000, snapshot.points.maxTimeBonus),
+      timeBonusFor(elapsed, (snapshot.timeWindowSeconds ?? 0) * 1000, snapshot.points.maxTimeBonus),
     )
     const rows = await finalizeCrosswordAttempt(sql, {
       attemptId: attempt.id, studentId: attempt.studentId, courseId: attempt.courseId,

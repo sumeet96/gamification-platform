@@ -9,187 +9,17 @@ import { revalidatePath } from 'next/cache'
 import { createHash } from 'node:crypto'
 import { validateBoardFromGroups } from '@/scripts/lib/connections-plan.mjs'
 import { computeDraftGroupId } from '@/scripts/lib/connections-propose.mjs'
+import { getInstructorAuthoringRelease } from '@/lib/content/releases'
 
-// "Rebuild games" (increment 6 of the six-tiles plan) -- retries the
-// board-building stage (crossword + Connections drafts) for one source. The
-// deployed function's POST /boards is the only retry mechanism that exists:
-// there is no queue, no cron, no waitUntil, so a dropped self-trigger fetch,
-// a cold start, or the function scaling to zero mid-run otherwise leaves a
-// source stuck until the 15-minute lease staleness window expires with
-// nothing prompting a retry.
-export async function rebuildGames(sourceId: string, courseId: number) {
-  const instructor = await getCurrentInstructor()
-  if (!instructor) return { success: false, error: 'Unauthorized' }
-
-  const sql = getSql()
-  if (!sql) return { success: false, error: 'DB not configured' }
-
-  // SEC: ownership check FIRST. Two conditions, both required, same shape as
-  // the filterSource lookup in page.tsx:71-76 -- s.uploaded_by alone would
-  // let an instructor trigger a rebuild for a source parked under a course_id
-  // they don't own by guessing/reusing a source id, and c.instructor_id alone
-  // (the status-actions.ts:25 pattern) doesn't prove THIS source belongs to
-  // THIS course. An instructor must not be able to trigger builds for a
-  // course -- or a source -- they do not own.
-  const [source] = await sql`
-    select s.id
-    from sources s
-    join courses c on c.id = s.course_id
-    where s.id = ${sourceId}
-      and c.id = ${courseId}
-      and c.instructor_id = ${instructor.id}
-      and s.uploaded_by = ${instructor.id}
-  `
-  if (!source) return { success: false, error: 'Forbidden' }
-
-  // Mark queued, but never stomp a build already in progress. Same guard as
-  // the self-trigger in neon-functions/content-processor.ts:470-471 --
-  // `is distinct from 'building'`. The real lock lives in POST /boards' own
-  // claim UPDATE (games_lease_id); this write only gives the instructor
-  // something to see immediately even if the fetch below never lands.
-  await sql`
-    update sources
-    set games_status = 'pending', games_built_at = now()
-    where id = ${sourceId}
-      and games_status is distinct from 'building'
-  `
-
-  return triggerBoardsBuild(sourceId, courseId)
+// Legacy source-wide board rebuilds are retired by selected content releases.
+// Keep these exports for older client bundles, but reject them server-side.
+export async function rebuildGames(_sourceId: string, _courseId: number) {
+  return { success: false, error: 'Use a selected content release to build boards.' }
 }
 
-/**
- * Fires POST /boards for one source and reconciles `sources.games_status` with the outcome.
- *
- * Split out of rebuildGames (20 Aug 2026) so recomposeBoards below can reuse it verbatim instead of
- * carrying a second copy of the trigger / 409 / failure-write logic.
- *
- * **This function performs NO authorisation and must never be called before the caller has proved
- * ownership.** It is handed a bare source id and cannot tell whose it is; both call sites do their
- * own ownership check first (rebuildGames on the source, recomposeBoards on the course). Keeping the
- * checks at the call sites rather than folding them in here is deliberate -- they check different
- * things, and a single merged check would have to weaken one of them.
- */
-async function triggerBoardsBuild(sourceId: string, courseId: number) {
-  const sql = getSql()
-  if (!sql) return { success: false, error: 'DB not configured' }
-
-  // CONTENTPROCESSOR_URL points at /process (upload-actions.ts:82); /boards
-  // is its sibling route (increment 5), derived rather than hardcoded so this
-  // never needs a second env var or a duplicated host.
-  const processUrl = process.env.CONTENTPROCESSOR_URL || 'http://localhost:4000/process'
-  const boardsUrl = processUrl.replace(/\/process$/, '/boards')
-
-  try {
-    const res = await fetch(boardsUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${process.env.CONTENTPROCESSOR_TOKEN || ''}`
-      },
-      body: JSON.stringify({ sourceId })
-    })
-
-    // A 409 means a build is already running for this source -- the claim
-    // UPDATE above already deferred to it (or lost a race to it), and that is
-    // not a failure to surface as one.
-    if (res.status === 409) {
-      revalidatePath(`/instructor/courses/${courseId}`)
-      return { success: true, alreadyRunning: true }
-    }
-
-    if (!res.ok) {
-      console.error(`POST /boards returned ${res.status} for source:`, sourceId)
-      await sql`
-        update sources
-        set games_status = 'failed', games_built_at = now(),
-            games_report = jsonb_build_object('error', ${`POST /boards responded ${res.status}`}::text)
-        where id = ${sourceId}
-      `
-      revalidatePath(`/instructor/courses/${courseId}`)
-      return { success: false, error: 'Failed to start board building' }
-    }
-  } catch (err) {
-    console.error('Failed to trigger board rebuild', err)
-    await sql`
-      update sources
-      set games_status = 'failed', games_built_at = now(),
-          games_report = jsonb_build_object('error', ${String((err as Error)?.message ?? err)}::text)
-      where id = ${sourceId}
-    `
-    revalidatePath(`/instructor/courses/${courseId}`)
-    return { success: false, error: 'Failed to reach board-building service' }
-  }
-
-  revalidatePath(`/instructor/courses/${courseId}`)
-  return { success: true }
+export async function recomposeBoards(_courseId: number) {
+  return { success: false, error: 'Use a selected content release to build boards.' }
 }
-
-/**
- * "Recompose boards" -- a COURSE-level trigger for the same subject-wide board build.
- *
- * Why this exists alongside rebuildGames (20 Aug 2026). POST /boards is per-source in its argument
- * but subject-wide in its WORK: buildCrosswordStage resolves the triggering source's subject and
- * draws candidates from every approved, page-bearing term in it, and the Connections stage proposes
- * from the whole subject too. So triggering it for ANY one source recomposes the entire course.
- * Exposed per-source, that reads as three separate rebuilds for three decks when it is in fact the
- * same global job run three times.
- *
- * The gap this closes: recomposition is triggered by an UPLOAD, never by an approval. Pooled
- * crossword authors from approved items only, and `canRebuild` (page.tsx) hides the per-source
- * button once a source reaches 'games_ready'. Approve a batch after a source has finished building
- * and there was previously no way to pull those items into a board short of uploading another deck.
- *
- * Non-destructive: classifyLiveBoards RETAINS every live board whose entries are all still in the
- * candidate pool, untouched and with the same id, and only composes ADDITIONAL boards from what is
- * left over (scripts/lib/crossword-pool.mjs, FIX B). It does not remix existing boards -- a better
- * partition never displaces a valid worse one.
- *
- * `sources.subject` is the sanitised course join code (upload-actions.ts:32), so every source in a
- * course shares one subject and any of them is an equivalent trigger.
- */
-export async function recomposeBoards(courseId: number) {
-  const instructor = await getCurrentInstructor()
-  if (!instructor) return { success: false, error: 'Unauthorized' }
-
-  const sql = getSql()
-  if (!sql) return { success: false, error: 'DB not configured' }
-
-  // SEC: ownership is checked on the COURSE, not on a source -- this action takes no source id from
-  // the caller, so there is no id to forge. The source is chosen below by the server, scoped to the
-  // course we just proved the instructor owns.
-  const [course] = await sql`
-    select id from courses where id = ${courseId} and instructor_id = ${instructor.id}
-  `
-  if (!course) return { success: false, error: 'Forbidden' }
-
-  // Any non-building source in the course is an equivalent trigger (same subject). Newest first,
-  // purely for determinism. `is distinct from 'building'` mirrors rebuildGames: never stomp a build
-  // already in flight -- POST /boards' own claim UPDATE is the real lock, this just avoids picking a
-  // source that would be refused.
-  const [source] = await sql`
-    select id from sources
-    where course_id = ${courseId} and games_status is distinct from 'building'
-    order by created_at desc
-    limit 1
-  `
-
-  if (!source) {
-    // Two different causes, one message on purpose: a course with no sources at all and a course
-    // whose every source is mid-build both mean "nothing to trigger right now", and distinguishing
-    // them would need a second query to say something the instructor cannot act on differently.
-    return { success: false, error: 'No source is available to trigger a rebuild. If a build is already running, wait for it to finish.' }
-  }
-
-  await sql`
-    update sources
-    set games_status = 'pending', games_built_at = now()
-    where id = ${source.id}
-      and games_status is distinct from 'building'
-  `
-
-  return triggerBoardsBuild(source.id as string, courseId)
-}
-
 // --- Connections board formation (increment 7) --------------------------------------------------
 // Turns 4 instructor-picked DRAFT connection_groups (proposed automatically by /boards, increment
 // 5) into a playable connection_boards row. See docs/plan "Connections -- propose from
@@ -220,7 +50,7 @@ type ResolvedGroup = {
   members: Array<{ contentItemId: string; term: string; retiredAt: string | null; sourceCourseId: string | null }>
 }
 
-export async function formConnectionsBoard(courseId: number, groupIds: string[]) {
+export async function formConnectionsBoard(courseId: number, releaseId: string, groupIds: string[]) {
   const instructor = await getCurrentInstructor()
   if (!instructor) return { success: false, error: 'Unauthorized' }
 
@@ -233,6 +63,9 @@ export async function formConnectionsBoard(courseId: number, groupIds: string[])
     where id = ${courseId} and instructor_id = ${instructor.id}
   `
   if (!course) return { success: false, error: 'Forbidden' }
+  if (!await getInstructorAuthoringRelease(courseId, instructor.id, releaseId)) {
+    return { success: false, error: 'Select a current candidate release.' }
+  }
 
   // connection_groups carries no course_id (db/011's known limitation) -- course scoping rides on
   // `subject`, which is written from this exact sanitisation of the join code
@@ -253,7 +86,7 @@ export async function formConnectionsBoard(courseId: number, groupIds: string[])
     select cg.id, cg.subject, cg.label, cg.retired_at as "retiredAt",
       exists(select 1 from connection_board_groups bg where bg.group_id = cg.id) as "linkedToBoard"
     from connection_groups cg
-    where cg.id = any(${ids})
+    where cg.id = any(${ids}) and cg.content_release_id = ${releaseId}
   `
   if (groupRows.length !== ids.length) {
     return { success: false, error: 'One or more selected groups no longer exist.' }
@@ -275,7 +108,7 @@ export async function formConnectionsBoard(courseId: number, groupIds: string[])
     from connection_group_members gm
     join content_items ci on ci.id = gm.content_item_id
     join sources s on s.id = ci.source_id
-    where gm.group_id = any(${ids})
+    where gm.group_id = any(${ids}) and ci.content_release_id = ${releaseId}
     order by gm.group_id, gm.ordinal
   `
   const membersByGroup = new Map<string, Array<{ contentItemId: string; term: string; retiredAt: string | null; sourceCourseId: string | null }>>()
@@ -304,7 +137,7 @@ export async function formConnectionsBoard(courseId: number, groupIds: string[])
   // (legacy CLI-authored content, db/027) falls back to the subject match, the same fallback the
   // candidate queries elsewhere in this file (editDraftGroup, below) already use.
   const courseIdStr = String(courseId)
-  if (resolvedGroups.some((g) => g.members.some((m) => !(m.sourceCourseId === courseIdStr || (m.sourceCourseId == null && g.subject === subject))))) {
+  if (resolvedGroups.some((g) => g.members.some((m) => m.sourceCourseId !== courseIdStr))) {
     problems.push(`selected groups do not belong to this course (course id ${courseId})`)
   }
   if (problems.length > 0) {
@@ -338,7 +171,7 @@ export async function formConnectionsBoard(courseId: number, groupIds: string[])
       // of the SET means an existing board's course is fixed at first insert and structurally cannot
       // be rebound by a later call, whatever course_id that call carries.
       sql`
-        insert into connection_boards (id, subject, course_id) values (${boardId}, ${subject}, ${courseId})
+        insert into connection_boards (id, subject, course_id, content_release_id) values (${boardId}, ${subject}, ${courseId}, ${releaseId})
         on conflict (id) do update set subject = excluded.subject
       `,
       ...orderedGroups.map((g, ordinal) => sql`
@@ -361,7 +194,7 @@ export async function formConnectionsBoard(courseId: number, groupIds: string[])
 // whole course, so the draft list only grows unless the instructor can prune it. Only ever acts on
 // a LIVE, UNLINKED group -- retiring a group already used on a board is a materially different
 // action (board retirement) that this function deliberately does not fold in.
-export async function retireDraftGroup(groupId: string, courseId: number) {
+export async function retireDraftGroup(groupId: string, courseId: number, releaseId: string) {
   const instructor = await getCurrentInstructor()
   if (!instructor) return { success: false, error: 'Unauthorized' }
 
@@ -373,6 +206,9 @@ export async function retireDraftGroup(groupId: string, courseId: number) {
     where id = ${courseId} and instructor_id = ${instructor.id}
   `
   if (!course) return { success: false, error: 'Forbidden' }
+  if (!await getInstructorAuthoringRelease(courseId, instructor.id, releaseId)) {
+    return { success: false, error: 'Select a current candidate release.' }
+  }
 
   const subject = (course.join_code as string).replace(/[^a-zA-Z0-9_-]/g, '')
 
@@ -384,6 +220,7 @@ export async function retireDraftGroup(groupId: string, courseId: number) {
     set retired_at = now(), retired_reason = 'ambiguous'
     where id = ${groupId}
       and subject = ${subject}
+      and content_release_id = ${releaseId}
       and retired_at is null
       and not exists (select 1 from connection_board_groups bg where bg.group_id = connection_groups.id)
     returning id
@@ -413,6 +250,7 @@ export async function retireDraftGroup(groupId: string, courseId: number) {
 //     members would just get re-proposed as a duplicate on the next upload.
 export async function editDraftGroup(
   courseId: number,
+  releaseId: string,
   groupId: string,
   fields: { label?: string; memberIds?: string[] }
 ): Promise<{ success: boolean; groupId?: string; mergedInto?: string; error?: string }> {
@@ -428,6 +266,9 @@ export async function editDraftGroup(
     where id = ${courseId} and instructor_id = ${instructor.id}
   `
   if (!course) return { success: false, error: 'Forbidden' }
+  if (!await getInstructorAuthoringRelease(courseId, instructor.id, releaseId)) {
+    return { success: false, error: 'Select a current candidate release.' }
+  }
 
   const subject = (course.join_code as string).replace(/[^a-zA-Z0-9_-]/g, '')
 
@@ -442,6 +283,7 @@ export async function editDraftGroup(
     from connection_groups cg
     where cg.id = ${groupId}
       and cg.subject = ${subject}
+      and cg.content_release_id = ${releaseId}
       and cg.retired_at is null
       and not exists (select 1 from connection_board_groups bg where bg.group_id = cg.id)
   `
@@ -478,7 +320,7 @@ export async function editDraftGroup(
     where ci.id = any(${memberIds})
       and ci.kind = 'term_definition'
       and ci.retired_at is null
-      and (s.course_id = ${courseId} or (s.course_id is null and ci.subject = ${subject}))
+      and s.course_id = ${courseId} and ci.content_release_id = ${releaseId}
   `
   if (memberRows.length !== 4) {
     return { success: false, error: 'One or more selected members are not live terms in this course.' }
@@ -494,6 +336,10 @@ export async function editDraftGroup(
 
   const sortedIds = [...memberIds].sort()
   const newId = computeDraftGroupId(subject, sortedIds)
+  const [existingAny] = await sql`select content_release_id from connection_groups where id = ${newId}`
+  if (existingAny && existingAny.content_release_id !== releaseId) {
+    return { success: false, error: 'That group ID belongs to a different content release.' }
+  }
 
   // Members unchanged (a relabel that happened to resubmit the same 4 ids, or a reorder of the
   // same set) -- id can't have moved, so this is still just a label update.
@@ -510,7 +356,7 @@ export async function editDraftGroup(
   // second row for the same member set -- retire the one being edited and report the merge so the
   // UI can say so, rather than silently duplicating.
   const [existingLive] = await sql`
-    select id from connection_groups where id = ${newId} and retired_at is null
+    select id from connection_groups where id = ${newId} and content_release_id = ${releaseId} and retired_at is null
   `
   if (existingLive) {
     await sql`
@@ -534,7 +380,7 @@ export async function editDraftGroup(
         where id = ${group.id}
       `,
       sql`
-        insert into connection_groups (id, subject, label) values (${newId}, ${subject}, ${label})
+        insert into connection_groups (id, subject, label, content_release_id) values (${newId}, ${subject}, ${label}, ${releaseId})
         on conflict (id) do update set subject = excluded.subject, label = excluded.label,
           retired_at = null, retired_reason = null
       `,

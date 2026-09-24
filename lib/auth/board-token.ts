@@ -86,6 +86,10 @@ export interface BoardTokenPayload {
   // tokens so submit and the terminal-event route can bind a browser request
   // to one server-created attempt without trusting a client-supplied round.
   attemptId?: string
+  // Optional server-owned absolute expiry for attempt types whose lifetime
+  // differs from the legacy 30-minute board default. Choose Word binds this
+  // to its persisted marker (5 minutes timed, 24 hours time-off).
+  exp?: number
 }
 
 /** Issue a signed token binding a board to the item ids actually served, the
@@ -116,7 +120,8 @@ export function issueBoardToken(
   iatOverride?: number,
   courseId?: string,
   attemptId?: string,
-  nonceOverride?: string
+  nonceOverride?: string,
+  expiresAtOverride?: number
 ): string {
   const payload: BoardTokenPayload = {
     itemIds: [...itemIds].sort(),
@@ -132,6 +137,7 @@ export function issueBoardToken(
     gameType,
     courseId,
     attemptId,
+    exp: expiresAtOverride,
   }
   return signPayload(payload)
 }
@@ -153,10 +159,12 @@ export function readBoardToken(token: string | undefined | null): BoardTokenPayl
     (payload?.gameType !== undefined && typeof payload.gameType !== 'string') ||
     (payload?.courseId !== undefined && typeof payload.courseId !== 'string')
     || (payload?.attemptId !== undefined && typeof payload.attemptId !== 'string')
+    || (payload?.exp !== undefined && (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)))
   ) {
     return null
   }
-  if (payload.iat + BOARD_TOKEN_TTL_SECONDS < Math.floor(Date.now() / 1000)) return null
+  const expiresAt = payload.exp ?? payload.iat + BOARD_TOKEN_TTL_SECONDS
+  if (expiresAt < Math.floor(Date.now() / 1000)) return null
   return payload
 }
 

@@ -2,13 +2,9 @@ import { getSql } from '@/lib/db/client'
 import { getGame } from '@/lib/games/registry'
 import { matchesTerm } from '@/lib/games/match'
 import { isOfferedOption } from '@/lib/games/word'
-import { attributeStudent, insertAnswerAtomic, findCommittedAnswer } from '@/lib/game/answer-commit'
-import { getCurrentStudent, getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { readBoardToken } from '@/lib/auth/board-token'
-import { resolveWordTokenAnchor, ITEM_TOKEN_TTL_SECONDS } from '@/lib/games/word-token-anchor'
-import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
-import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
-import type { EventLever } from '@/lib/game/engine'
+import { commitWordAnswer } from '@/lib/games/word-token-anchor'
 
 const WORD_GAME_TYPE = 'choose-word'
 
@@ -122,6 +118,14 @@ export async function POST(req: Request) {
   const student = await getCurrentStudent()
   if (!student) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
 
+  // This hint exists only to detect a stale tab after another student logs
+  // in. A mismatch must never downgrade a scored row to anonymous: doing so
+  // lets a caller hide negative outcomes from student-scoped aggregates.
+  const clientStudentId = typeof body.client_student_id === 'string' ? body.client_student_id : null
+  if (clientStudentId && clientStudentId !== student.id) {
+    return Response.json({ ok: false, error: 'student session changed' }, { status: 401 })
+  }
+
   // Verify the token BEFORE trusting anything else in the body -- same
   // ordering discipline as app/api/match/submit/route.ts's FIX 1. This is
   // now the ENTIRE role the presented token plays: signature, TTL,
@@ -178,51 +182,8 @@ export async function POST(req: Request) {
   if (!sessionId) return Response.json({ ok: false, error: 'missing session_id' }, { status: 400 })
   const round = typeof body.round === 'number' ? body.round : null
 
-  // RULE 1 -- the commit resolves its own nonce (design doc). Independently
-  // re-derives which `board_token_issued` marker this commit actually
-  // belongs to, from (student, item, game type) alone -- NOT from
-  // `tokenPayload.nonce`, which a client can rotate at will by re-hitting GET
-  // /api/word/question before ever submitting. `resolveWordTokenAnchor`
-  // (lib/games/word-token-anchor.ts) picks the OLDEST still-live, un-redeemed
-  // marker, so any number of concurrently-minted tokens for this same item
-  // resolve to the SAME anchor and therefore the SAME `answer_nonce` below --
-  // that collapse is the entire security property this package exists to
-  // provide.
-  //
-  // FAIL CLOSED: a null anchor is a 409, never a fallback to
-  // `tokenPayload.nonce`. See the file header's client contract -- this is
-  // the `retry: 'refetch'` shape, no `duplicate` field, because nothing was
-  // scored on this call.
-  // ttlSeconds is ITEM_TOKEN_TTL_SECONDS (5 min), not BOARD_TOKEN_TTL_SECONDS
-  // (30 min) -- revision 3 (Rule 1b, docs/architecture/answer-scoring-anchor-
-  // design.md): the item-scoped TTL that also sizes db/035's serve_bucket
-  // width, so this route's anchor window always matches the bucket the
-  // marker was actually written against. See lib/games/word-token-anchor.ts.
-  const anchor = await resolveWordTokenAnchor(sql, {
-    studentId: student.id,
-    itemId,
-    gameType: WORD_GAME_TYPE,
-    ttlSeconds: ITEM_TOKEN_TTL_SECONDS,
-  })
-  if (!anchor) {
-    return Response.json({ ok: false, error: 'token superseded', retry: 'refetch' }, { status: 409 })
-  }
-
-  const clientStudentId = typeof body.client_student_id === 'string' ? body.client_student_id : null
-  const attribution = await attributeStudent(clientStudentId, 'word/answer', {
-    session_id: sessionId,
-    item_id: itemId,
-  })
-  let studentIdForInsert = attribution.studentIdForInsert
-
-  // actor_key (db/035): the AUTHENTICATED student id off the signed session
-  // cookie, written on EVERY question_answered row this route commits --
-  // deliberately independent of studentIdForInsert, which the mismatch guard
-  // above and the course-resolution downgrade further below can both null
-  // out. A student whose enrollment lookup fails persistently must still get
-  // a row that can be looked up idempotently on a 'conflict' outcome (see
-  // findCommittedAnswer, lib/game/answer-commit.ts) -- do not null actor_key
-  // alongside student_id.
+  // The authenticated student is both actor_key and student_id for every
+  // scored Word answer. db/047 validates the marker against this identity.
   const actorKey = student.id
 
   // events.course_id: same resolution + preserve-anonymously posture as
@@ -230,30 +191,15 @@ export async function POST(req: Request) {
   // reasoning. 'error'/'no-enrollment' downgrade this commit to
   // student_id = null, course_id = null rather than rejecting the request;
   // 'no-session' is unchanged (genuine auth, not an attribution failure).
-  let courseId: string | null = null
-  if (studentIdForInsert) {
-    const courseResult = await resolveCurrentStudentCourseId()
-    if (!courseResult.ok) {
-      if (courseResult.reason === 'no-session') {
-        console.error('word/answer: could not resolve a course for this student, refusing to score an unattributable event', {
-          student_id: studentIdForInsert,
-          reason: courseResult.reason,
-          session_id: sessionId,
-          item_id: itemId,
-        })
-        return Response.json({ ok: false, error: 'cannot attribute event to a course', reason: courseResult.reason }, { status: 401 })
-      }
-      console.warn('word/answer: could not resolve a course for this student, preserving the event anonymously', {
-        student_id: studentIdForInsert,
-        reason: courseResult.reason,
-        session_id: sessionId,
-        item_id: itemId,
-      })
-      studentIdForInsert = null
-    } else {
-      courseId = courseResult.courseId
-    }
+  const courseResult = await resolveCurrentStudentCourseId()
+  if (!courseResult.ok) {
+    const status = courseResult.reason === 'no-session' ? 401 : 503
+    return Response.json(
+      { ok: false, error: 'cannot attribute event to a course', reason: courseResult.reason },
+      { status }
+    )
   }
+  const courseId = courseResult.courseId
 
   // The answer key, looked up server-side only -- never trusted from the
   // client, and by the TOKEN's item id (already resolved above), not
@@ -287,14 +233,6 @@ export async function POST(req: Request) {
   }
 
   const correct = selectedText !== null && matchesTerm(selectedText, { itemId, clue: '', term: item.term, variants: item.variants })
-  const pointsDelta = correct ? game.points.correct : game.points.wrong
-
-  // `round_net_before` is client-supplied context, not a scoring input -- see
-  // app/api/answer/route.ts's identical comment. `is_correct` and
-  // `points_delta` are always computed above, from the server-side answer key
-  // and the registry.
-  const netBefore = typeof body.round_net_before === 'number' ? body.round_net_before : 0
-  const netAfter = netBefore + pointsDelta
 
   // Never assert a difficulty_level the item didn't actually carry. Unlike
   // the pre-token version, this is now decided from `tokenPayload.difficultyHonored`
@@ -308,78 +246,26 @@ export async function POST(req: Request) {
   const difficultyLevel = difficultyHonored ? requestedDifficultyLevel : null
 
   const mode = typeof body.mode === 'string' ? body.mode : null
-  const timeTakenMs = typeof body.time_taken_ms === 'number' ? body.time_taken_ms : null
+  const commit = await commitWordAnswer(sql, {
+    nonce: tokenPayload.nonce,
+    actorKey,
+    courseId,
+    itemId,
+    submittedText: selectedText,
+    mode,
+    difficultyLevel,
+    answerCorrect: correct,
+    correctPoints: game.points.correct,
+    wrongPoints: game.points.wrong,
+  })
 
-  // Server-authoritative lever/time_limit, matching app/api/answer/route.ts.
-  // body.lever and body.time_limit are NEVER read: GameConfig is rehydrated
-  // from sessionStorage (lib/game/game-context.tsx) and configBelongsTo only
-  // checks ownerGameId, so a devtools-edited config could set lever='time'
-  // with an inflated timeDose and have both logged as the student's arm.
-  // Membership is exactly the class of field this project never takes from a
-  // client. See lib/game/round-lever.ts for how the round's streak is
-  // reconstructed server-side.
-  // P4 fix (1 Sep 2026, DECISIONS.md "events.lever is a three-value
-  // vocabulary"): getCurrentStudentArm's collapsed null made a transient
-  // Neon lookup ERROR indistinguishable from "never assigned" -- both wrote
-  // lever:'none'. getCurrentStudentArmResult keeps a genuine lookup failure
-  // (already retried once inside resolveActiveEnrollment) apart from a real
-  // null arm; `resolvedArm` is null ONLY on that failure, and `lever` falls
-  // back to the literal 'unresolved' instead of 'none' in that case. The
-  // answer is still scored and saved either way; only the lever label (and
-  // `timeLimit` below) written to this row changes.
-  const armResult = await getCurrentStudentArmResult()
-  const resolvedArm = armResult.ok
-    ? { lever: resolveArmLever(armResult.arm), timeDose: resolveArmTimeDose(armResult.arm) }
-    : null
-  const lever: EventLever = resolvedArm?.lever ?? 'unresolved'
-  // `null` whenever the arm lookup itself failed (`resolvedArm === null`):
-  // resolveRoundLeverTimeLimit needs a real Lever, and an unresolved arm has
-  // none to give it, so this skips straight to null rather than guess a time
-  // window for a condition we could not confirm.
-  const timeLimit = resolvedArm
-    ? await resolveRoundLeverTimeLimit(
-        resolvedArm.lever,
-        resolvedArm.timeDose,
-        'item',
-        studentIdForInsert
-          ? { sql, studentId: studentIdForInsert, sessionId, round, gameType: 'choose-word', eventType: 'question_answered' }
-          : null,
-        'word/answer'
-      )
-    : null
-
-  // `submitted_text` (db/007) carries the student's actual answer -- the
-  // misconception signal ("which wrong option did they choose"). `selected_option`
-  // stays null: it is an int column for MCQ indices, not a term string.
-  //
-  // THE WRITE-SIDE REKEY (Rule 1, see the file header): `answer_nonce` below
-  // is `anchor.nonce`, resolved fresh from the DB just above -- NEVER
-  // `tokenPayload.nonce`. db/035's events_answer_nonce_uidx is what makes a
-  // nonce single-use; the anchor resolution above is what guarantees every
-  // concurrently-minted token for this item redeems against the SAME nonce,
-  // so the index actually has something to collapse onto. There is no
-  // separate sliding-window guard here (unlike an earlier, abandoned design)
-  // because the anchor is resolved fresh on every call, off durable DB state,
-  // not off anything the client presented.
-  const insertAnswerEvent = (studentId: string | null) =>
-    sql`
-      insert into events
-        (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
-         content_item_id, selected_option, submitted_text, adapt_granularity,
-         difficulty_level, time_limit, time_taken_ms,
-         is_correct, points_delta, negative_applied, net_after, actor_key, answer_nonce)
-      values
-        (${sessionId}, ${studentId}, ${studentId === null ? null : courseId}, 'question_answered', 'choose-word', ${mode}, ${lever}, ${round},
-         ${itemId}, ${null}, ${selectedText}, 'item',
-         ${difficultyLevel}, ${timeLimit}, ${timeTakenMs},
-         ${correct}, ${pointsDelta}, ${!correct}, ${netAfter}, ${actorKey}, ${anchor.nonce})
-      on conflict (answer_nonce) where event_type = 'question_answered' and answer_nonce is not null
-        do nothing
-      returning id
-    ` as unknown as Promise<Array<{ id: unknown }>>
-  const commit = await insertAnswerAtomic(insertAnswerEvent, studentIdForInsert, 'word/answer')
-
-  if (commit.outcome === 'conflict') {
+  if (!commit) {
+    return Response.json({ ok: false, error: 'failed to record answer' }, { status: 500 })
+  }
+  if (commit.outcome === 'invalid') {
+    return Response.json({ ok: false, error: 'token superseded', retry: 'refetch' }, { status: 409 })
+  }
+  if (commit.outcome === 'replay') {
     // A GENUINE duplicate -- insertAnswerAtomic's own unique-index conflict
     // fired, meaning some other commit (concurrent, or an earlier retry)
     // already redeemed this anchor's nonce. Idempotent response: look up
@@ -389,32 +275,25 @@ export async function POST(req: Request) {
     // false` / 409 so the existing client (app/games/word/page.tsx, which
     // already special-cases `data.duplicate` on the failure path into a
     // terminal 'duplicateAnswer' phase) keeps its current behaviour.
-    const recorded = await findCommittedAnswer(sql, anchor.nonce, actorKey, 'word/answer')
-    if (recorded) {
-      return Response.json(
-        {
-          ok: false,
-          error: 'already answered',
-          duplicate: true,
-          correct: recorded.isCorrect,
-          correctText: item.term,
-          pointsDelta: recorded.pointsDelta,
-          netAfter: recorded.netAfter,
-        },
-        { status: 409 }
-      )
-    }
-    return Response.json({ ok: false, error: 'already answered', duplicate: true }, { status: 409 })
-  }
-  // REVERSED, mirrors app/api/answer/route.ts's identical fix: 'error' used
-  // to fall through to a success response (a lost log row traded for not
-  // failing an already-decided answer). That trade-off stops being safe once
-  // a pre-migration deploy makes every insert fail the same non-retryable
-  // way -- 'error' is now a hard failure, never folded into the 'conflict'
-  // (duplicate) path or a success response.
-  if (commit.outcome === 'error') {
-    return Response.json({ ok: false, error: 'failed to record answer' }, { status: 500 })
+    return Response.json(
+      {
+        ok: false,
+        error: 'already answered',
+        duplicate: true,
+        correct: commit.isCorrect,
+        correctText: item.term,
+        pointsDelta: commit.pointsDelta,
+        netAfter: commit.netAfter,
+      },
+      { status: 409 }
+    )
   }
 
-  return Response.json({ ok: true, correct, correctText: item.term, pointsDelta, netAfter })
+  return Response.json({
+    ok: true,
+    correct: commit.isCorrect,
+    correctText: item.term,
+    pointsDelta: commit.pointsDelta,
+    netAfter: commit.netAfter,
+  })
 }

@@ -41,71 +41,16 @@ const signupSrc = readFileSync(SIGNUP_ROUTE, 'utf8')
 const joinSrc = readFileSync(JOIN_ROUTE, 'utf8')
 const resolverSrc = readFileSync(RESOLVER, 'utf8')
 
-test('signup draws comparison_arm server-side and writes it in the SAME insert as experimental_arm', () => {
-  assert.match(
-    signupSrc,
-    /import \{ assignComparisonArm \} from '@\/lib\/game\/comparison-arm\.server'/,
-    `${SIGNUP_ROUTE} must import assignComparisonArm`
-  )
-  assert.match(
-    signupSrc,
-    /const comparisonArm = assignComparisonArm\(\)/,
-    `${SIGNUP_ROUTE} must draw comparisonArm server-side, never accept one from the client`
-  )
-  // Extends the EXISTING three-CTE insert -- no second insert, no second
-  // round-trip. The claim->student->enrollment dependency chain closes the
-  // plus-addressing hole and must not be restructured for this change.
-  assert.match(
-    signupSrc,
-    /insert into course_enrollments \(student_id, course_id, experimental_arm, comparison_arm\)\s*\n\s*select n\.id, \$\{courseId\}, \$\{experimentalArm\}, \$\{comparisonArm\}\s*\n\s*from new_student n/,
-    `${SIGNUP_ROUTE} must write comparison_arm in the same insert/select as experimental_arm, from new_student`
-  )
-  // Only one insert into course_enrollments in the whole file.
-  const inserts = signupSrc.match(/insert into course_enrollments/g) ?? []
-  assert.equal(inserts.length, 1, `${SIGNUP_ROUTE} must have exactly one insert into course_enrollments`)
-})
-
-test('join draws comparison_arm server-side and writes it in the SAME insert as experimental_arm', () => {
-  assert.match(
-    joinSrc,
-    /import \{ assignComparisonArm \} from '@\/lib\/game\/comparison-arm\.server'/,
-    `${JOIN_ROUTE} must import assignComparisonArm`
-  )
-  assert.match(
-    joinSrc,
-    /const comparisonArm = assignComparisonArm\(\)/,
-    `${JOIN_ROUTE} must draw comparisonArm server-side, never accept one from the client -- this is the ` +
-      `site that gets missed: assignExperimentalArm was already called here, but comparison_arm was never ` +
-      `written, so every join-created enrollment would have been permanently unassigned`
-  )
-  assert.match(
-    joinSrc,
-    /insert into course_enrollments \(student_id, course_id, experimental_arm, comparison_arm\)\s*\n\s*select \$\{student\.id\}, \$\{courseId\}, \$\{experimentalArm\}, \$\{comparisonArm\}\s*\n\s*from claim/,
-    `${JOIN_ROUTE} must write comparison_arm in the same insert/select as experimental_arm, from claim`
-  )
-  const inserts = joinSrc.match(/insert into course_enrollments/g) ?? []
-  assert.equal(inserts.length, 1, `${JOIN_ROUTE} must have exactly one insert into course_enrollments`)
-})
-
-test('both enrollment sites draw a FRESH comparisonArm -- never copy a value from another enrollment or from the request body', () => {
-  for (const [route, src] of [
-    [SIGNUP_ROUTE, signupSrc],
-    [JOIN_ROUTE, joinSrc],
-  ] as const) {
-    assert.doesNotMatch(
-      src,
-      /body\.comparisonArm|body\.comparison_arm/,
-      `${route} must never read comparison_arm from the request body`
-    )
-    // Exactly one call to assignComparisonArm() -- a copied/reused value would
-    // show up as the variable being assigned from something other than a
-    // fresh call, which the insert-match test above already pins for the
-    // write side; this pins the draw call count itself.
-    const calls = src.match(/assignComparisonArm\(\)/g) ?? []
-    assert.equal(calls.length, 1, `${route} must call assignComparisonArm() exactly once, for a fresh independent draw`)
+test('new enrollments assign only timer arm from claimed roster section', () => {
+  for (const [route, src] of [[SIGNUP_ROUTE, signupSrc], [JOIN_ROUTE, joinSrc]] as const) {
+    assert.match(src, /assign_timer_arm_for_roster\(\$\{courseId\}, (?:c|claim)\.roll_number, \$\{tieBit\}\)/,
+      `${route} must balance timer assignment using the claimed roster row`)
+    assert.match(src, /insert into course_enrollments \(student_id, course_id, experimental_arm, comparison_arm\)/)
+    assert.doesNotMatch(src, /assignComparisonArm\(\)|body\.comparisonArm|body\.comparison_arm/)
   }
+  assert.match(signupSrc, /, null\s+from new_student n cross join claim c/)
+  assert.match(joinSrc, /, null\s+from claim/)
 })
-
 test('resolveActiveEnrollment reads comparison_arm off the SAME row as course_id and experimental_arm', () => {
   assert.match(
     resolverSrc,

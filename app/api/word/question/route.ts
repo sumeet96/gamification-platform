@@ -1,13 +1,16 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { selectItems, shuffle } from '@/lib/games/item-select'
 import { itemOptions } from '@/lib/games/word'
+import { getGame } from '@/lib/games/registry'
 import { issueBoardToken, readBoardToken } from '@/lib/auth/board-token'
 import {
-  resolveWordTokenAnchor,
   insertServeMarker,
   computeServeBucket,
-  ITEM_TOKEN_TTL_SECONDS,
+  resolveWordServeTiming,
+  loadPendingWordServeAnchor,
+  expireElapsedWordAttempt,
+  type WordTokenAnchor,
 } from '@/lib/games/word-token-anchor'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
 
@@ -77,9 +80,14 @@ async function serveBucketIndexExists(sql: NonNullable<ReturnType<typeof getSql>
     // would be wide open while the preflight reported the guard as present.
     const rows = (await sql`
       select 1 from pg_index i join pg_class c on c.oid = i.indexrelid
-      where c.relname = 'events_serve_bucket_uidx' and i.indisvalid and i.indisready
+      where c.relname in (
+        'events_serve_bucket_uidx',
+        'events_word_one_open_marker_uidx',
+        'events_word_one_open_attempt_uidx'
+      )
+        and i.indisvalid and i.indisready
     `) as Array<unknown>
-    if (rows.length > 0) {
+    if (rows.length === 3) {
       serveBucketIndexConfirmed = true
       return true
     }
@@ -205,16 +213,6 @@ async function serveBucketIndexExists(sql: NonNullable<ReturnType<typeof getSql>
 // single row happened to get calibrated first.
 const MIN_CALIBRATED_FOR_DIFFICULTY = 20
 
-// Revision 3 (Rule 1b, "Near-dead anchors"): an anchor with less than this
-// much life left is never re-issued -- the item is treated as unavailable
-// for this cycle and a different one is selected instead (see the
-// selection/marker loop below). Without this, Rule 2's own ranking (nulls
-// first -- a never-yet-answered item always sorts to the FRONT) would make
-// an about-to-expire, still-unredeemed item the MOST likely thing to be
-// re-picked on the very next GET, repeatedly handing out a token that is
-// functionally already dead on arrival.
-const NEAR_DEAD_THRESHOLD_SECONDS = 60
-
 export async function GET(req: Request) {
   const student = await getCurrentStudent()
   if (!student) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
@@ -261,7 +259,7 @@ export async function GET(req: Request) {
     return serviceUnavailable()
   }
   if (!(await serveBucketIndexExists(sql))) {
-    console.error('word/question: events_serve_bucket_uidx is not live yet, refusing to issue a token')
+    console.error('word/question: Word marker supply indexes are not live yet, refusing to issue a token')
     return serviceUnavailable()
   }
 
@@ -282,6 +280,72 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
   }
   const courseId = course.courseId
+  const db = sql
+  const currentStudent = student
+
+  const wordGame = getGame(WORD_GAME_TYPE)
+  if (wordGame.points.kind !== 'flat') return serviceUnavailable()
+  const wrongPoints = wordGame.points.wrong
+
+  // An existing marker takes precedence over the active-release pool. Its
+  // content is joined to the marker's own published release in the helper, so
+  // a release switch cannot selectively omit a question already issued.
+  async function resumeOrClosePending(): Promise<Response | null> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const pending = await loadPendingWordServeAnchor(db, currentStudent.id, courseId)
+      if (pending.outcome !== 'found') {
+        return pending.outcome === 'error' ? serviceUnavailable() : null
+      }
+      const anchor = pending.anchor
+
+      if (anchor.expired || (anchor.lever === 'time' && anchor.remainingTimeSeconds === 0)) {
+        // The function locks the marker and compares the database clock before
+        // inserting the forced wrong answer. For time-off, expiration is only
+        // the 24-hour authorization lifecycle: it never creates a countdown.
+        const closed = await expireElapsedWordAttempt(db, {
+          studentId: currentStudent.id,
+          courseId,
+          wrongPoints,
+        })
+        if (!closed) return serviceUnavailable()
+        if (closed.outcome === 'expired' || closed.outcome === 'replay' || closed.outcome === 'invalid') continue
+        // The deadline was still in the future when the DB acquired the row
+        // lock; preserve the exact pending item rather than guessing from the
+        // app server clock.
+      }
+
+      const token = issueBoardToken(
+        [anchor.itemId], currentStudent.id, false, undefined, WORD_GAME_TYPE,
+        anchor.createdAtIat, undefined, undefined, anchor.nonce,
+        Math.floor(anchor.expiresAtMs / 1000)
+      )
+      return Response.json({
+        ok: true,
+        itemId: anchor.itemId,
+        clue: anchor.question.clue,
+        options: anchor.question.options,
+        difficultyHonored: false,
+        token,
+        timeLimit: anchor.timeLimit,
+        remainingTimeSeconds: anchor.remainingTimeSeconds,
+        resumed: true,
+      })
+    }
+    return serviceUnavailable()
+  }
+
+  const recovery = await resumeOrClosePending()
+  if (recovery) return recovery
+
+  // The treatment window is fixed at serve time from the enrolled arm. A
+  // lookup failure cannot silently turn a time-tight serve into an untimed
+  // one, so refuse to issue a marker until the arm can be resolved.
+  const armResult = await getCurrentStudentArmResult()
+  if (!armResult.ok) {
+    console.error('word/question: experimental-arm lookup failed, refusing to issue an unclassified deadline')
+    return serviceUnavailable()
+  }
+  const serveTiming = resolveWordServeTiming(armResult.arm)
 
   let allRows: Array<{ id: string; clue: string; term: string; distractors: string[]; difficulty: number | null }>
   try {
@@ -289,8 +353,10 @@ export async function GET(req: Request) {
       select ci.id, ci.clue, ci.term, ci.distractors, ci.difficulty
       from content_items ci
       join sources s on s.id = ci.source_id
+      join courses c on c.id = s.course_id
       where ci.kind = 'term_definition'
         and s.course_id = ${courseId}
+        and ci.content_release_id = c.active_content_release_id
         and ci.term is not null and trim(ci.term) <> ''
         and ci.clue is not null and trim(ci.clue) <> ''
         and jsonb_array_length(ci.distractors) >= 3
@@ -430,107 +496,17 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'round exhausted' }, { status: 409 })
   }
 
-  // Revision 3 (Rule 1b, "constrain the SUPPLY of markers with an index" --
-  // docs/architecture/answer-scoring-anchor-design.md): revision 2's plain
-  // "look for a live anchor, else insert a fresh marker" was two separate
-  // autocommit HTTP statements (lib/db/client.ts wraps nothing in a
-  // transaction), so N concurrent GETs could all see no committed anchor and
-  // all insert their OWN marker for the same deterministically-selected item
-  // -- "marker banking". Sequential submits then redeemed the banked markers
-  // one at a time, N-for-N. The loop below closes that: every candidate item
-  // is tried against db/035's `events_serve_bucket_uidx` (student_id,
-  // content_item_id, game_type, serve_bucket), the one thing that actually
-  // serialises concurrent statements under the Neon HTTP driver -- see
-  // lib/games/word-token-anchor.ts's `insertServeMarker`. A candidate is
-  // skipped (excluded from THIS cycle, a different item tried next) rather
-  // than refused outright in exactly two cases, both "same path, no new
-  // branch" per the design doc:
-  //   1. a live anchor for it exists but has under NEAR_DEAD_THRESHOLD_SECONDS
-  //      of life left ("near-dead anchors") -- re-issuing it would hand out a
-  //      token that is functionally already expired;
-  //   2. its supply for this bucket is already spent by a REDEEMED marker
-  //      (insertServeMarker conflicts, and the re-read anchor comes back
-  //      null because resolveWordTokenAnchor's own query excludes redeemed
-  //      rows) -- the item was already scored this bucket ("the lockout
-  //      case"), so it is silently swapped for a different one; no error, no
-  //      refusal. Item selection therefore never gets a SECOND chance to
-  //      re-pick a just-excluded candidate: `pool` only ever shrinks within
-  //      one request.
-  //
-  // Every request still serves something as long as the (shrinking) pool
-  // isn't empty -- yield is untouched. Only when the pool genuinely empties
-  // (every eligible item redeemed or near-dead this bucket) does this fall
-  // through to the SAME 'round exhausted' 409 the this-round exclusion above
-  // already uses -- the design doc's own accepted fallback, and the next
-  // bucket restores the whole pool.
+  // A new marker is only attempted after enrollment-level recovery found no
+  // open item. db/050 serializes this remaining read/insert race across every
+  // candidate item; db/035's bucket key continues to limit re-serving an item
+  // after its prior attempt has been consumed.
   const serveBucket = computeServeBucket()
-  const nowSeconds = () => Math.floor(Date.now() / 1000)
-
-  // Batched marker-state read (query-amplification fix, 22 Aug 2026): the
-  // per-candidate loop below used to call resolveWordTokenAnchor for EVERY
-  // ranked candidate it tried (1 read), and on a fresh item additionally
-  // insertServeMarker (1 write) then, only on a concurrent-conflict, a second
-  // resolveWordTokenAnchor (1 more read) -- up to 3 sequential Neon round
-  // trips per skipped candidate. Once every item in the pool already has a
-  // redeemed marker in the current bucket (the ordinary end state of an
-  // active bucket, not an edge case), a single GET walked the ENTIRE pool
-  // that way -- ~50 items * 3 round trips -- before returning the
-  // 'round exhausted' 409, and the client's "keep going" loop repeated that
-  // for the rest of the bucket. Fetching this bucket's marker rows for the
-  // WHOLE candidate pool in one query and filtering in memory turns the
-  // fully-exhausted-bucket case into exactly one round trip.
-  //
-  // `serve_bucket = ${serveBucket}` rather than `resolveWordTokenAnchor`'s own
-  // `created_at >= now() - ttlSeconds` window: the two are equivalent here
-  // because `ITEM_TOKEN_TTL_SECONDS === SERVE_BUCKET_MS / 1000` by
-  // construction (word-token-anchor.ts's own invariant) and
-  // `events_serve_bucket_uidx` already guarantees at most ONE
-  // 'board_token_issued' marker per (student, item, game type, serve_bucket)
-  // -- so there is no "oldest of several" tie to resolve the way the
-  // single-item anchor query's `order by s.id asc limit 1` handles across a
-  // TTL window; a bucket has at most one row per item to begin with.
-  //
-  // Fail-OPEN on a lookup error, matching resolveWordTokenAnchor's own
-  // posture (this is a yield optimisation, never a security boundary, per
-  // the design doc's Rule 1 closing paragraphs): an empty map here just means
-  // every candidate falls through to the resolve-or-insert path below exactly
-  // as it did before this fix, so a transient failure costs yield, not
-  // correctness or an outright refusal.
-  let markerState = new Map<string, { nonce: string; createdAtIat: number; redeemed: boolean }>()
-  try {
-    const markerRows = (await sql`
-      select s.content_item_id as content_item_id, s.question_id as nonce,
-        extract(epoch from s.created_at) as created_at_iat,
-        exists (
-          select 1 from events r
-          where r.event_type = 'question_answered' and r.answer_nonce = s.question_id
-        ) as redeemed
-      from events s
-      where s.event_type = 'board_token_issued' and s.game_type = ${WORD_GAME_TYPE}
-        and s.student_id = ${student.id} and s.serve_bucket = ${serveBucket}
-        and s.content_item_id = any(${poolForRound.map((r) => r.id)})
-    `) as Array<{
-      content_item_id: string
-      nonce: string | null
-      created_at_iat: string | number
-      redeemed: boolean
-    }>
-    markerState = new Map(
-      markerRows
-        .filter((r) => r.nonce !== null)
-        .map((r) => [
-          r.content_item_id,
-          { nonce: r.nonce as string, createdAtIat: Math.floor(Number(r.created_at_iat)), redeemed: r.redeemed },
-        ])
-    )
-  } catch (err) {
-    console.error('word/question: batched marker-state lookup failed, falling back to per-candidate resolution', err)
-  }
 
   let pool = poolForRound
   let chosen: (typeof poolForRound)[number] | null = null
   let difficultyHonored = false
   let token: string | null = null
+  let chosenAnchor: WordTokenAnchor | null = null
 
   for (;;) {
     const selection = selectItems(pool, lastSeen, targetDifficulty, 1, Math.random, MIN_CALIBRATED_FOR_DIFFICULTY)
@@ -559,58 +535,9 @@ export async function GET(req: Request) {
     // identical. Sending it explicitly is what makes the badge meaningful
     // once calibration lands.
 
-    // SERVE-SIDE RE-ISSUE (design doc, "Rule 1" closing paragraphs): a yield
-    // optimisation, NOT a security property -- app/api/word/answer/route.ts's
-    // own anchor resolution is what's actually safe regardless of what this
-    // does. Rule 2's ranking above can legitimately pick the SAME never-yet-
-    // answered item on back-to-back GETs (its rank doesn't change until it is
-    // actually answered), and without this check every such GET would write a
-    // brand new `board_token_issued` marker row for an item that already has
-    // one sitting live and un-redeemed -- pure write noise. Sourced from the
-    // batched `markerState` read above instead of a per-candidate DB call --
-    // zero extra round trips for every candidate this bucket already marked.
-    const existingMarker = markerState.get(candidate.id)
-
-    if (existingMarker) {
-      if (existingMarker.redeemed) {
-        // "The lockout case" (design doc, Rule 1b): this item was already
-        // scored this bucket, so its supply is spent. No refusal, just
-        // exclude in memory and try the next-ranked candidate -- entirely
-        // free now that redeemed status came from the batch read.
-        pool = pool.filter((r) => r.id !== candidate.id)
-        continue
-      }
-      const remainingLifeSeconds = existingMarker.createdAtIat + ITEM_TOKEN_TTL_SECONDS - nowSeconds()
-      if (remainingLifeSeconds < NEAR_DEAD_THRESHOLD_SECONDS) {
-        // Near-dead anchor (design doc, "Near-dead anchors"): unavailable for
-        // this cycle, not re-issued. Exclude and try the next-ranked
-        // candidate -- same 'round exhausted' fallback if that empties the
-        // pool, no new response shape.
-        pool = pool.filter((r) => r.id !== candidate.id)
-        continue
-      }
-      // Live, not near-dead -- re-issue against it. Critically, stamp the
-      // re-issued token with the ANCHOR's own original `iat` (`iatOverride`),
-      // not "now". A fresh iat here would let the token look valid to
-      // readBoardToken for a whole new TTL even after the anchor itself has
-      // aged out of resolveWordTokenAnchor's own TTL window at submit time --
-      // two stacked TTLs of exposure instead of one (see issueBoardToken's
-      // own comment). No marker insert: one already exists and is live.
-      chosen = candidate
-      difficultyHonored = selection.difficultyHonored
-      token = issueBoardToken([candidate.id], student.id, difficultyHonored, undefined, WORD_GAME_TYPE, existingMarker.createdAtIat)
-      break
-    }
-
-    // No marker for this item in this bucket, per the batch read -- the
-    // first survivor. This is the ONLY per-candidate DB round trip left in
-    // the ordinary path: mint a candidate token/nonce and try to claim the
-    // supply for (student, item, game type, bucket) with it. iat is "now"
-    // (no override): this candidate nonce has no anchor row yet to derive one
-    // from. The resolve-or-insert race handling from here down is UNCHANGED
-    // from before this fix -- it is the security-relevant half (Rule 1b's
-    // supply constraint), the batching above only removed the probing that
-    // used to precede it.
+    // The global one-open attempt check ran before active-release selection.
+    // This insert is the concurrency authority for the small race between
+    // that read and this write; a losing request recovers the winner below.
     const candidateToken = issueBoardToken([candidate.id], student.id, selection.difficultyHonored, undefined, WORD_GAME_TYPE)
     const candidateNonce = readBoardToken(candidateToken)?.nonce
     if (!candidateNonce) {
@@ -626,9 +553,12 @@ export async function GET(req: Request) {
       gameType: WORD_GAME_TYPE,
       nonce: candidateNonce,
       serveBucket,
+      round,
+      lever: serveTiming.lever,
+      timeLimit: serveTiming.timeLimit,
     })
 
-    if (outcome === 'error') {
+    if (outcome.outcome === 'error') {
       // A genuine driver failure, not a supply conflict -- fail the request
       // outright rather than silently degrade into an exclude-and-retry loop
       // over the whole item pool. insertServeMarker has already logged the
@@ -636,46 +566,33 @@ export async function GET(req: Request) {
       return serviceUnavailable()
     }
 
-    if (outcome === 'inserted') {
+    if (outcome.outcome === 'inserted') {
       // This request's own candidate nonce won the supply race -- the
       // candidate token minted above is already correct as-is, no re-issue
       // needed.
       chosen = candidate
+      chosenAnchor = outcome.anchor
       difficultyHonored = selection.difficultyHonored
-      token = candidateToken
+      token = issueBoardToken(
+        [candidate.id], student.id, difficultyHonored, undefined, WORD_GAME_TYPE,
+        outcome.anchor.createdAtIat, undefined, undefined, outcome.anchor.nonce,
+        Math.floor(outcome.anchor.expiresAtMs / 1000)
+      )
       break
     }
 
-    // outcome === 'conflict': a concurrent GET already holds the supply for
-    // this exact (student, item, game type, bucket) key -- this call's own
-    // candidate token/nonce is discarded (it was never written anywhere).
-    // Re-read the anchor to find out which nonce actually won. Not sourced
-    // from `markerState`: that read ran before this race resolved, so it
-    // cannot know the winner.
-    const winningAnchor = await resolveWordTokenAnchor(sql, {
-      studentId: student.id,
-      itemId: candidate.id,
-      gameType: WORD_GAME_TYPE,
-      ttlSeconds: ITEM_TOKEN_TTL_SECONDS,
-    })
-    if (winningAnchor) {
-      // A marker that just won an insert race cannot plausibly already be
-      // near-dead (ITEM_TOKEN_TTL_SECONDS is minutes, the threshold is
-      // seconds), so no near-dead check is needed on this path.
-      chosen = candidate
-      difficultyHonored = selection.difficultyHonored
-      token = issueBoardToken([candidate.id], student.id, difficultyHonored, undefined, WORD_GAME_TYPE, winningAnchor.createdAtIat)
-      break
-    }
+    // A conflicting marker may name a DIFFERENT item under the new global
+    // index. Resolve the enrollment attempt, never just this candidate, so a
+    // racing refresh cannot omit the winner and fall through to another item.
+    const racedRecovery = await resumeOrClosePending()
+    if (racedRecovery) return racedRecovery
 
-    // The conflicting marker's own anchor came back null -- it is already
-    // REDEEMED (resolveWordTokenAnchor's own query excludes redeemed rows),
-    // i.e. this item was already scored this bucket. "The lockout case": no
-    // refusal, just try a different item.
+    // The winning marker was consumed between the conflict and its recovery
+    // read. This candidate is no longer available in its current bucket.
     pool = pool.filter((r) => r.id !== candidate.id)
   }
 
-  if (!chosen || !token) {
+  if (!chosen || !token || !chosenAnchor) {
     // Unreachable -- the loop above only exits via `break` (both `chosen` and
     // `token` set together) or an early `return`. Kept as a defensive
     // fallback rather than a non-null assertion.
@@ -692,5 +609,6 @@ export async function GET(req: Request) {
     options,
     difficultyHonored,
     token,
+    timeLimit: chosenAnchor.timeLimit,
   })
 }

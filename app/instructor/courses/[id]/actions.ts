@@ -6,12 +6,13 @@ import { revalidatePath } from 'next/cache'
 import { randomBytes } from 'crypto'
 import { isValidRejectionReason, DEFAULT_REJECTION_REASON, type RejectionReason } from '@/lib/instructor/rejection-reason'
 
-export async function retireItem(itemId: string, reason: string, courseId: number) {
+export async function retireItem(itemId: string, reason: string, courseId: number, releaseId: string) {
   const instructor = await getCurrentInstructor()
   if (!instructor) return { success: false, error: 'Unauthorized' }
 
   const sql = getSql()
   if (!sql) return { success: false, error: 'DB not configured' }
+  if (!releaseId) return { success: false, error: 'A candidate release is required' }
 
   // Must use a reason that exists in the DB constraint for retired_reason.
   // e.g. 'superseded', 'under-determined', 'chart-title-term', 'trivia'
@@ -23,11 +24,18 @@ export async function retireItem(itemId: string, reason: string, courseId: numbe
     await sql`
       update content_items ci
       set retired_at = now(), retired_reason = ${reason}
-      from sources s
+      from sources s, content_releases r, courses c
       where ci.source_id = s.id
         and ci.id = ${itemId}
+        and ci.content_release_id = ${releaseId}
+        and r.id = ci.content_release_id
         and s.uploaded_by = ${instructor.id}
         and s.course_id = ${courseId}
+        and r.course_id = ${courseId}
+        and c.id = r.course_id
+        and r.status in ('candidate', 'generating', 'review', 'ready')
+        and c.instructor_id = ${instructor.id}
+        and c.active_content_release_id is distinct from r.id
     `
     // We don't revalidatePath here because it would reset the whole list state,
     // we handle the UI state in the client component.
@@ -42,6 +50,7 @@ export async function submitReviews(
   approvedIds: string[],
   rejectedIds: string[],
   courseId: number,
+  releaseId: string,
   rejectionReason?: string
 ) {
   const instructor = await getCurrentInstructor()
@@ -49,6 +58,7 @@ export async function submitReviews(
 
   const sql = getSql()
   if (!sql) return { success: false, error: 'DB not configured' }
+  if (!releaseId) return { success: false, error: 'A candidate release is required' }
 
   // Bulk rejection used to hardcode retired_reason = 'superseded' for every
   // item, regardless of why it was actually rejected -- db/009 added that
@@ -83,11 +93,18 @@ export async function submitReviews(
       await sql`
         update content_items ci
         set reviewed_at = now()
-        from sources s
+        from sources s, content_releases r, courses c
         where ci.source_id = s.id
           and ci.id = any(${approvedIds})
+          and ci.content_release_id = ${releaseId}
+          and r.id = ci.content_release_id
           and s.uploaded_by = ${instructor.id}
           and s.course_id = ${courseId}
+          and r.course_id = ${courseId}
+          and c.id = r.course_id
+          and r.status in ('candidate', 'generating', 'review', 'ready')
+          and c.instructor_id = ${instructor.id}
+          and c.active_content_release_id is distinct from r.id
       `
     }
 
@@ -96,11 +113,18 @@ export async function submitReviews(
       await sql`
         update content_items ci
         set reviewed_at = now(), retired_at = now(), retired_reason = ${reason}
-        from sources s
+        from sources s, content_releases r, courses c
         where ci.source_id = s.id
           and ci.id = any(${rejectedIds})
+          and ci.content_release_id = ${releaseId}
+          and r.id = ci.content_release_id
           and s.uploaded_by = ${instructor.id}
           and s.course_id = ${courseId}
+          and r.course_id = ${courseId}
+          and c.id = r.course_id
+          and r.status in ('candidate', 'generating', 'review', 'ready')
+          and c.instructor_id = ${instructor.id}
+          and c.active_content_release_id is distinct from r.id
       `
     }
 
@@ -125,12 +149,13 @@ export async function submitReviews(
 // item -- a retired item must stay retired regardless of its reviewed_at.
 // Scoped by sources.uploaded_by AND sources.course_id (db/027), same join as
 // every other write in this file.
-export async function unapproveItems(itemIds: string[], courseId: number) {
+export async function unapproveItems(itemIds: string[], courseId: number, releaseId: string) {
   const instructor = await getCurrentInstructor()
   if (!instructor) return { success: false, error: 'Unauthorized' }
 
   const sql = getSql()
   if (!sql) return { success: false, error: 'DB not configured' }
+  if (!releaseId) return { success: false, error: 'A candidate release is required' }
 
   if (itemIds.length === 0) return { success: true }
 
@@ -138,12 +163,19 @@ export async function unapproveItems(itemIds: string[], courseId: number) {
     await sql`
       update content_items ci
       set reviewed_at = null
-      from sources s
+      from sources s, content_releases r, courses c
       where ci.source_id = s.id
         and ci.id = any(${itemIds})
+        and ci.content_release_id = ${releaseId}
+        and r.id = ci.content_release_id
         and ci.retired_at is null
         and s.uploaded_by = ${instructor.id}
         and s.course_id = ${courseId}
+        and r.course_id = ${courseId}
+        and c.id = r.course_id
+        and r.status in ('candidate', 'generating', 'review', 'ready')
+        and c.instructor_id = ${instructor.id}
+        and c.active_content_release_id is distinct from r.id
     `
 
     revalidatePath(`/instructor/courses/${courseId}`)
@@ -197,6 +229,7 @@ export type ContentItemEditResult =
 export async function updateContentItem(
   itemId: string,
   courseId: number,
+  releaseId: string,
   fields: ContentItemEditFields
 ): Promise<ContentItemEditResult> {
   const instructor = await getCurrentInstructor()
@@ -204,6 +237,7 @@ export async function updateContentItem(
 
   const sql = getSql()
   if (!sql) return { success: false, error: 'DB not configured' }
+  if (!releaseId) return { success: false, error: 'A candidate release is required' }
 
   // Ownership check, same pattern as upload-actions.ts:19-20 -- never trust a
   // client-supplied item id alone.
@@ -227,7 +261,16 @@ export async function updateContentItem(
     select ci.id, ci.kind
     from content_items ci
     join sources s on s.id = ci.source_id
-    where ci.id = ${itemId} and s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
+    join content_releases r on r.id = ci.content_release_id
+    join courses c on c.id = r.course_id
+    where ci.id = ${itemId}
+      and ci.content_release_id = ${releaseId}
+      and s.uploaded_by = ${instructor.id}
+      and s.course_id = ${courseId}
+      and r.course_id = ${courseId}
+      and r.status in ('candidate', 'generating', 'review', 'ready')
+      and c.instructor_id = ${instructor.id}
+      and c.active_content_release_id is distinct from r.id
   `
   if (!existing) {
     // scripts/generate-questions.mjs and generate-terms.mjs insert `sources`
@@ -299,11 +342,22 @@ export async function updateContentItem(
     // place, no matter how the timing lands.
     if (existing.kind === 'mcq') {
       const updated = await sql`
-        update content_items
+        update content_items ci
         set stem = ${stem}, options = ${JSON.stringify(options)}::jsonb, answer = ${answer}
-        where id = ${itemId}
+        from sources s, content_releases r, courses c
+        where ci.source_id = s.id
+          and ci.id = ${itemId}
+          and ci.content_release_id = ${releaseId}
+          and r.id = ci.content_release_id
+          and s.uploaded_by = ${instructor.id}
+          and s.course_id = ${courseId}
+          and r.course_id = ${courseId}
+          and c.id = r.course_id
+          and r.status in ('candidate', 'generating', 'review', 'ready')
+          and c.instructor_id = ${instructor.id}
+          and c.active_content_release_id is distinct from r.id
           and not exists (select 1 from events where content_item_id = ${itemId})
-        returning id
+        returning ci.id
       `
       if (updated.length === 1) {
         revalidatePath(`/instructor/courses/${courseId}`)
@@ -311,11 +365,22 @@ export async function updateContentItem(
       }
     } else {
       const updated = await sql`
-        update content_items
+        update content_items ci
         set term = ${term}, clue = ${clue}
-        where id = ${itemId}
+        from sources s, content_releases r, courses c
+        where ci.source_id = s.id
+          and ci.id = ${itemId}
+          and ci.content_release_id = ${releaseId}
+          and r.id = ci.content_release_id
+          and s.uploaded_by = ${instructor.id}
+          and s.course_id = ${courseId}
+          and r.course_id = ${courseId}
+          and c.id = r.course_id
+          and r.status in ('candidate', 'generating', 'review', 'ready')
+          and c.instructor_id = ${instructor.id}
+          and c.active_content_release_id is distinct from r.id
           and not exists (select 1 from events where content_item_id = ${itemId})
-        returning id
+        returning ci.id
       `
       if (updated.length === 1) {
         revalidatePath(`/instructor/courses/${courseId}`)
@@ -354,18 +419,29 @@ export async function updateContentItem(
       existing.kind === 'mcq'
         ? await sql`
             with retired as (
-              update content_items
+              update content_items ci
               set retired_at = now(), retired_reason = 'corrected'
-              where id = ${itemId}
-              returning source_id, subject, topic, page, cognitive_level, recipe,
-                        generator_model, source_excerpt, difficulty, simulated_p, simulated_n,
-                        simulator_model, simulator_method
+              from sources s, content_releases r, courses c
+              where ci.source_id = s.id
+                and ci.id = ${itemId}
+                and ci.content_release_id = ${releaseId}
+                and r.id = ci.content_release_id
+                and s.uploaded_by = ${instructor.id}
+                and s.course_id = ${courseId}
+                and r.course_id = ${courseId}
+                and c.id = r.course_id
+                and r.status in ('candidate', 'generating', 'review', 'ready')
+                and c.instructor_id = ${instructor.id}
+                and c.active_content_release_id is distinct from r.id
+              returning ci.source_id, ci.content_release_id, ci.subject, ci.topic, ci.page, ci.cognitive_level, ci.recipe,
+                        ci.generator_model, ci.source_excerpt, ci.difficulty, ci.simulated_p, ci.simulated_n,
+                        ci.simulator_model, ci.simulator_method
             )
             insert into content_items
-              (id, source_id, subject, topic, page, kind, cognitive_level, recipe,
+              (id, source_id, content_release_id, subject, topic, page, kind, cognitive_level, recipe,
                generator_model, source_excerpt, difficulty, simulated_p, simulated_n, simulator_model, simulator_method,
                stem, options, answer)
-            select ${newId}, source_id, subject, topic, page, 'mcq', cognitive_level, recipe,
+            select ${newId}, source_id, content_release_id, subject, topic, page, 'mcq', cognitive_level, recipe,
                    generator_model, source_excerpt, difficulty, simulated_p, simulated_n, simulator_model, simulator_method,
                    ${stem}, ${JSON.stringify(options)}::jsonb, ${answer}
             from retired
@@ -373,18 +449,29 @@ export async function updateContentItem(
           `
         : await sql`
             with retired as (
-              update content_items
+              update content_items ci
               set retired_at = now(), retired_reason = 'corrected'
-              where id = ${itemId}
-              returning source_id, subject, topic, page, cognitive_level, recipe,
-                        generator_model, source_excerpt, difficulty, simulated_p, simulated_n,
-                        simulator_model, simulator_method, example_sentence, variants, distractors
+              from sources s, content_releases r, courses c
+              where ci.source_id = s.id
+                and ci.id = ${itemId}
+                and ci.content_release_id = ${releaseId}
+                and r.id = ci.content_release_id
+                and s.uploaded_by = ${instructor.id}
+                and s.course_id = ${courseId}
+                and r.course_id = ${courseId}
+                and c.id = r.course_id
+                and r.status in ('candidate', 'generating', 'review', 'ready')
+                and c.instructor_id = ${instructor.id}
+                and c.active_content_release_id is distinct from r.id
+              returning ci.source_id, ci.content_release_id, ci.subject, ci.topic, ci.page, ci.cognitive_level, ci.recipe,
+                        ci.generator_model, ci.source_excerpt, ci.difficulty, ci.simulated_p, ci.simulated_n,
+                        ci.simulator_model, ci.simulator_method, ci.example_sentence, ci.variants, ci.distractors
             )
             insert into content_items
-              (id, source_id, subject, topic, page, kind, cognitive_level, recipe,
+              (id, source_id, content_release_id, subject, topic, page, kind, cognitive_level, recipe,
                generator_model, source_excerpt, difficulty, simulated_p, simulated_n, simulator_model, simulator_method,
                term, clue, example_sentence, variants, distractors)
-            select ${newId}, source_id, subject, topic, page, 'term_definition', cognitive_level, recipe,
+            select ${newId}, source_id, content_release_id, subject, topic, page, 'term_definition', cognitive_level, recipe,
                    generator_model, source_excerpt, difficulty, simulated_p, simulated_n, simulator_model, simulator_method,
                    ${term}, ${clue}, example_sentence, variants, distractors
             from retired

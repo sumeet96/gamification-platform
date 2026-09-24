@@ -4,7 +4,7 @@ import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 import GlassPanel from '@/components/GlassPanel'
 import { ChevronLeft, Users } from 'lucide-react'
 import Link from 'next/link'
-import RosterForm, { RemoveRosterButton } from './roster-form'
+import RosterForm, { AssignMissingSectionsForm, RemoveRosterButton } from './roster-form'
 
 export const dynamic = 'force-dynamic'
 
@@ -39,7 +39,7 @@ export default async function RosterPage({ params }: { params: Promise<{ id: str
   }
 
   const roster = await sql`
-    select roll_number, full_name, claimed_by, claimed_at
+    select roll_number, full_name, section, claimed_by, claimed_at
     from course_roster
     where course_id = ${courseId}
     order by roll_number
@@ -66,6 +66,7 @@ export default async function RosterPage({ params }: { params: Promise<{ id: str
           {/* Add Students (Left Col) */}
           <div className="lg:col-span-1">
             <RosterForm courseId={courseId} />
+            <AssignMissingSectionsForm courseId={courseId} />
           </div>
 
           {/* Roster Table (Right Col) */}
@@ -83,6 +84,7 @@ export default async function RosterPage({ params }: { params: Promise<{ id: str
                   <tr className="border-b border-slate-800 text-left text-xs font-semibold text-slate-400 uppercase tracking-wider">
                     <th className="px-4 py-3">Roll Number</th>
                     <th className="px-4 py-3">Name</th>
+                    <th className="px-4 py-3">Section</th>
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3">Claimed At</th>
                     <th className="px-4 py-3"></th>
@@ -95,6 +97,7 @@ export default async function RosterPage({ params }: { params: Promise<{ id: str
                       <tr key={row.roll_number} className="border-b border-slate-800/50 last:border-0">
                         <td className="px-4 py-3 font-mono text-slate-200">{row.roll_number}</td>
                         <td className="px-4 py-3 text-slate-300">{row.full_name ?? '—'}</td>
+                        <td className="px-4 py-3 text-slate-300">{row.section ?? '—'}</td>
                         <td className="px-4 py-3">
                           <span
                             className={
@@ -119,7 +122,7 @@ export default async function RosterPage({ params }: { params: Promise<{ id: str
                   })}
                   {roster.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
                         No students on the roster yet. Paste a list to add some.
                       </td>
                     </tr>

@@ -1,0 +1,277 @@
+import { randomUUID } from 'node:crypto'
+import { getCurrentInstructor } from '@/lib/auth/current-instructor'
+import { getSql } from '@/lib/db/client'
+import { BOARD_SIZE as MATCH_BOARD_SIZE } from '@/lib/games/match'
+
+export const RELEASE_GAMES = ['quiz-normal', 'quiz-rapid', 'match', 'choose-word', 'connections', 'crossword'] as const
+
+function iso(value: string | Date | null): string | null {
+  return value ? new Date(value).toISOString() : null
+}
+
+async function assertCourseOwner(courseId: number, instructorId?: string) {
+  if (!Number.isSafeInteger(courseId) || courseId <= 0) throw new Error('Invalid course')
+  const instructor = await getCurrentInstructor()
+  if (!instructor || (instructorId && instructor.id !== instructorId)) throw new Error('Unauthorized')
+  const sql = getSql()
+  if (!sql) throw new Error('Database unavailable')
+  const [course] = await sql`select id from courses where id = ${courseId} and instructor_id = ${instructor.id}`
+  if (!course) throw new Error('Forbidden')
+  return sql
+}
+
+/** Candidate source IDs are validated inside the same statement that creates
+ * the release and queued run; a caller cannot smuggle another course's deck. */
+export async function startContentRelease(courseId: number, selectedSourceIds: string[]) {
+  const sql = await assertCourseOwner(courseId)
+  const ids = [...new Set(selectedSourceIds)]
+  if (ids.length < 2 || ids.length !== selectedSourceIds.length
+    || ids.some((id) => typeof id !== 'string' || !id.trim() || id.length > 128)) {
+    throw new Error('Select at least two distinct uploaded decks')
+  }
+  const releaseId = `rel_${randomUUID()}`
+  const runId = `run_${randomUUID()}`
+  // A worker that died after taking the lease must not block this course
+  // indefinitely. The worker checks its run status and token before writes.
+  await sql`
+    with expired as (
+      update content_generation_runs r set status = 'failed', finished_at = now(),
+        error_message = 'Generation lease expired before completion'
+      where r.course_id = ${courseId} and (
+        (r.status = 'queued' and r.queued_at < now() - interval '10 minutes')
+        or (r.status = 'running' and r.lease_expires_at < now()
+          and not exists (
+            select 1 from course_generation_leases l
+            where l.course_id = r.course_id and l.generation_run_id = r.id
+              and l.lease_token = r.lease_token and l.released_at is null and l.expires_at >= now()
+          ))
+      )
+      returning r.id, r.release_id, r.course_id
+    ), released as (
+      update course_generation_leases l set released_at = now()
+      from expired e where l.course_id = e.course_id and l.generation_run_id = e.id
+        and l.released_at is null
+      returning l.course_id
+    )
+    update content_releases c set status = 'failed'
+    from expired e where c.id = e.release_id and c.course_id = e.course_id
+      and c.status in ('candidate', 'generating')
+  `
+  const rows = await sql`
+    with eligible as (
+      select count(*)::int as n
+      from sources
+      where course_id = ${courseId} and id = any(${ids}::text[]) and status = 'ready'
+    ), created as (
+      insert into content_releases (id, course_id, status, selected_source_ids)
+      select ${releaseId}, ${courseId}, 'candidate', ${ids}::text[]
+      from eligible where n = ${ids.length}
+        and not exists (
+          select 1 from content_generation_runs
+          where course_id = ${courseId} and status in ('queued', 'running')
+        )
+      returning id, course_id
+    )
+    insert into content_generation_runs (id, release_id, course_id, status)
+    select ${runId}, id, course_id, 'queued' from created
+    returning id
+  `
+  if (rows.length !== 1) throw new Error('Selected decks are unavailable or generation is in progress')
+
+  const processUrl = process.env.CONTENTPROCESSOR_URL
+  const token = process.env.CONTENTPROCESSOR_TOKEN
+  if (!processUrl || !token) {
+    await sql`
+      with failed as (
+        update content_generation_runs set status = 'failed', finished_at = now(),
+          error_message = 'Generation service is not configured'
+        where id = ${runId} and status = 'queued' returning release_id
+      )
+      update content_releases set status = 'failed'
+      where id in (select release_id from failed) and status = 'candidate'
+    `
+    throw new Error(`Release ${releaseId} could not start; generation service is not configured`)
+  }
+  const generateUrl = new URL('releases/generate', processUrl.replace(/\/process\/?$/, '/'))
+  let response: Response
+  try {
+    response = await fetch(generateUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ courseId, releaseId, runId }),
+    })
+  } catch {
+    throw new Error(`Release ${releaseId} queued; check its status before starting another release`)
+  }
+  if (!response.ok) {
+    // A definitive HTTP refusal leaves a queued job with no worker. If the
+    // worker already acquired it, the status predicate preserves that run.
+    await sql`
+      with failed as (
+        update content_generation_runs set status = 'failed', finished_at = now(),
+          error_message = ${`Generation trigger returned ${response.status}`}
+        where id = ${runId} and status = 'queued' returning release_id
+      )
+      update content_releases set status = 'failed'
+      where id in (select release_id from failed) and status = 'candidate'
+    `
+    throw new Error(`Release ${releaseId} generation trigger returned ${response.status}`)
+  }
+  return { releaseId, runId }
+}
+
+/** Only the explicitly chosen, owned candidate can be used for Connections
+ * authoring. No subject/join-code fallback exists for release content. */
+export async function getInstructorAuthoringRelease(courseId: number, instructorId: string, releaseId: string): Promise<string | null> {
+  const sql = await assertCourseOwner(courseId, instructorId)
+  const [row] = await sql`
+    select r.id from content_releases r join courses c on c.id = r.course_id
+    where r.id = ${releaseId} and r.course_id = ${courseId}
+      and r.status in ('review', 'ready')
+      and c.active_content_release_id is distinct from r.id
+  `
+  return row ? String(row.id) : null
+}
+
+type Readiness = { mcq: number; matchTerms: number; wordTerms: number; connections: number; crossword: number }
+
+/** Recomputes readiness from reviewed rows and viable release-owned boards.
+ * Pipeline status is useful for the UI, but is never publication authority. */
+async function readReadiness(sql: NonNullable<ReturnType<typeof getSql>>, releaseId: string): Promise<Readiness> {
+  const [counts] = await sql`
+    select count(*) filter (where kind = 'mcq')::int as mcq,
+      count(*) filter (where kind = 'term_definition'
+        and recipe is distinct from 'connections-tile-v1'
+        and term is not null and trim(term) <> '' and clue is not null and trim(clue) <> '')::int as "matchTerms",
+      count(*) filter (where kind = 'term_definition'
+        and recipe is distinct from 'connections-tile-v1'
+        and term is not null and trim(term) <> '' and clue is not null and trim(clue) <> ''
+        and jsonb_array_length(distractors) >= 3)::int as "wordTerms"
+    from content_items
+    where content_release_id = ${releaseId} and reviewed_at is not null and retired_at is null
+  `
+  const [boards] = await sql`
+    select
+      (select count(*)::int from connection_boards b
+       where b.content_release_id = ${releaseId} and b.retired_at is null
+         and (select count(distinct gm.content_item_id) from connection_board_groups bg
+              join connection_group_members gm on gm.group_id = bg.group_id
+              join content_items ci on ci.id = gm.content_item_id
+              where bg.board_id = b.id and ci.content_release_id = ${releaseId}
+                and ci.reviewed_at is not null and ci.retired_at is null) = 16
+         and (select count(*) from connection_board_groups where board_id = b.id) = 4
+         and not exists (
+           select 1 from connection_board_groups bg
+           where bg.board_id = b.id and
+             (select count(*) from connection_group_members gm where gm.group_id = bg.group_id) <> 4
+         )
+         and not exists (
+           select 1 from connection_board_groups bg
+           join connection_groups cg on cg.id = bg.group_id
+           join connection_group_members gm on gm.group_id = bg.group_id
+           join content_items ci on ci.id = gm.content_item_id
+           where bg.board_id = b.id and (cg.content_release_id is distinct from ${releaseId}
+             or cg.retired_at is not null or cg.label is null or trim(cg.label) = ''
+             or ci.content_release_id is distinct from ${releaseId}
+             or ci.reviewed_at is null or ci.retired_at is not null)
+         )
+      ) as connections,
+      (select count(*)::int from crossword_boards b
+       join content_releases r on r.id = b.content_release_id
+       where b.content_release_id = ${releaseId} and b.retired_at is null
+         and (select count(*) from crossword_entries ce
+              join content_items ci on ci.id = ce.content_item_id
+              where ce.board_id = b.id and ci.content_release_id = ${releaseId}
+                and ci.reviewed_at is not null and ci.retired_at is null) >= 6
+         and (select count(distinct ci.source_id) from crossword_entries ce
+              join content_items ci on ci.id = ce.content_item_id
+              where ce.board_id = b.id) >= 2
+         and not exists (
+           select 1 from crossword_entries ce
+           join content_items ci on ci.id = ce.content_item_id
+           where ce.board_id = b.id and (ci.content_release_id is distinct from ${releaseId}
+             or ci.reviewed_at is null or ci.retired_at is not null)
+         )
+         and not exists (
+           select 1 from crossword_entries ce
+           join content_items ci on ci.id = ce.content_item_id
+           where ce.board_id = b.id group by ci.source_id
+           having count(*) > case cardinality(r.selected_source_ids)
+             when 2 then 10 when 3 then 7 else 6 end
+         )
+      ) as crossword
+  `
+  return { mcq: Number(counts?.mcq ?? 0), matchTerms: Number(counts?.matchTerms ?? 0),
+    wordTerms: Number(counts?.wordTerms ?? 0),
+    connections: Number(boards?.connections ?? 0), crossword: Number(boards?.crossword ?? 0) }
+}
+
+function playableGames(readiness: Readiness): string[] {
+  return [
+    ...(readiness.mcq >= 1 ? ['quiz-normal', 'quiz-rapid'] : []),
+    ...(readiness.matchTerms >= MATCH_BOARD_SIZE ? ['match'] : []),
+    ...(readiness.wordTerms >= 1 ? ['choose-word'] : []),
+    ...(readiness.connections >= 1 ? ['connections'] : []),
+    ...(readiness.crossword >= 1 ? ['crossword'] : []),
+  ]
+}
+
+export async function getCourseReleaseOverview(courseId: number, instructorId: string) {
+  const sql = await assertCourseOwner(courseId, instructorId)
+  const [course] = await sql`select active_content_release_id from courses where id = ${courseId}`
+  const sourceRows = await sql`
+    select s.id, s.title, s.status, s.created_at as "createdAt",
+      count(ci.id)::int as "itemCount",
+      count(ci.id) filter (where ci.reviewed_at is not null and ci.retired_at is null)::int as "approvedItemCount"
+    from sources s left join content_items ci on ci.source_id = s.id
+    where s.course_id = ${courseId}
+    group by s.id order by s.created_at desc
+  `
+  const releaseRows = await sql`
+    select r.id, r.status, r.created_at as "createdAt", r.selected_source_ids as "selectedSourceIds",
+      count(ci.id)::int as "generatedCount",
+      count(ci.id) filter (where ci.reviewed_at is not null and ci.retired_at is null)::int as "reviewedCount"
+    from content_releases r left join content_items ci on ci.content_release_id = r.id
+    where r.course_id = ${courseId}
+    group by r.id order by r.created_at desc
+  `
+  const releases = await Promise.all(releaseRows.map(async (row) => {
+    const releaseId = String(row.id)
+    const ready = await readReadiness(sql, releaseId)
+    const playable = playableGames(ready)
+    const gameRows = await sql`
+      select game_type, generated_count, reviewed_count, playable_count
+      from content_release_game_status where release_id = ${releaseId}
+    `
+    const gameMap = new Map(gameRows.map((game) => [String(game.game_type), game]))
+    return {
+      id: releaseId, status: String(row.status), createdAt: iso(row.createdAt as Date | string | null),
+      selectedSourceIds: row.selectedSourceIds as string[],
+      yieldByGame: RELEASE_GAMES.map((game) => ({ game,
+        generated: Number(gameMap.get(game)?.generated_count ?? 0),
+        reviewed: Number(gameMap.get(game)?.reviewed_count ?? 0), playable: playable.includes(game) })),
+      reviewSummary: `${row.reviewedCount} of ${row.generatedCount} items approved`,
+      playableGames: playable,
+      canPublish: ['review', 'ready'].includes(String(row.status)) && playable.length === RELEASE_GAMES.length
+        && releaseId !== course.active_content_release_id,
+    }
+  }))
+  return {
+    sources: sourceRows.map((row) => ({ id: String(row.id), title: String(row.title), status: String(row.status),
+      createdAt: iso(row.createdAt as Date | string | null), itemCount: Number(row.itemCount),
+      approvedItemCount: Number(row.approvedItemCount) })),
+    releases,
+    activeReleaseId: course.active_content_release_id ? String(course.active_content_release_id) : null,
+  }
+}
+
+/** Publication is one database transaction owned by the migration function.
+ * It rechecks live content and board readiness, then switches the pointer. */
+export async function publishContentRelease(courseId: number, releaseId: string) {
+  const sql = await assertCourseOwner(courseId)
+  const [row] = await sql`
+    select publish_content_release(${courseId}, ${releaseId}) as id
+  `
+  if (!row || row.id !== releaseId) throw new Error('Publication conditions changed; refresh and retry')
+  return { releaseId }
+}

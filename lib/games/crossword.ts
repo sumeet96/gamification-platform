@@ -159,6 +159,11 @@ export interface BoardGrading {
   statuses: ReadonlyMap<string, EntryStatus> // keyed by contentItemId
 }
 
+/** Only a fully correct board can be marked solved or receive the answer reveal. */
+export function isFullySolved(correct: number, wrong: number, notAttempted: number, total: number): boolean {
+  return total > 0 && correct === total && wrong === 0 && notAttempted === 0
+}
+
 /** Per-cell detail for ONE entry, comparing the student's current grid fill
  *  against the answer letter-for-letter. `correctLetter` is present ONLY on a
  *  wrong cell AND only when the caller asked to reveal letters (the HARD

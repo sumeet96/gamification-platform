@@ -47,6 +47,39 @@ export const MIN_DISTINCT_SOURCES = Math.ceil(BOARD_SIZE / MAX_PER_SOURCE) // 4
 // before a real construction attempt would fail for the same reason anyway.
 export const MIN_UNIQUE_PER_BOARD = BOARD_SIZE - MAX_REPEATS_PER_BOARD // 16
 
+/**
+ * The selected-deck release policy deliberately has a different source cap from
+ * the historical course-wide pool.  The cap is based on the immutable manifest
+ * size, rather than on however many sources happened to yield a candidate term:
+ * a weak selected deck must not silently loosen the concentration rule.
+ *
+ * `undefined` preserves the legacy pooled-board policy for existing callers.
+ * A release caller must pass its manifest count and must select at least two
+ * decks before any crossword composition can start.
+ */
+export function selectedDeckSourceCap(selectedSourceCount) {
+  if (!Number.isInteger(selectedSourceCount) || selectedSourceCount < 2) return null
+  if (selectedSourceCount === 2) return 10
+  if (selectedSourceCount === 3) return 7
+  return 6
+}
+
+function constraintsFor(selectedSourceCount) {
+  if (selectedSourceCount === undefined) {
+    return { maxPerSource: MAX_PER_SOURCE, minDistinctSources: MIN_DISTINCT_SOURCES, selected: false }
+  }
+  const maxPerSource = selectedDeckSourceCap(selectedSourceCount)
+  if (maxPerSource == null) return null
+  return {
+    maxPerSource,
+    // This is derived from the final-board cap. It gives 2/3/4 sources for
+    // manifests of 2/3/4+ decks respectively, and remains true after clue
+    // loss because entries are only removed from an already capped board.
+    minDistinctSources: Math.ceil(BOARD_SIZE / maxPerSource),
+    selected: true,
+  }
+}
+
 /** Small seeded LCG -- same shape as scripts/lib/crossword-plan.mjs's seededRng, duplicated rather
  *  than imported so this module carries no dependency on the crossword placer, per the spec's
  *  "implement inline, do not add a dependency" instruction. Returns a function producing floats in
@@ -87,7 +120,8 @@ function shuffle(arr, rng) {
  *
  * @returns {{ok:boolean, boards?:object[][], usageCount?:Map<string,number>}}
  */
-function allocateBoards(n, baseOffset, candidates, sourceIds, bySourceShuffled, baseUsageCount, baseOriginBoardIndex, baseAllBoards) {
+function allocateBoards(n, baseOffset, candidates, sourceIds, bySourceShuffled, baseUsageCount, baseOriginBoardIndex, baseAllBoards, constraints) {
+  const { maxPerSource, minDistinctSources } = constraints
   const usageCount = new Map(baseUsageCount)
   const originBoardIndex = new Map(baseOriginBoardIndex)
   const allBoards = baseAllBoards.slice()
@@ -147,7 +181,7 @@ function allocateBoards(n, baseOffset, candidates, sourceIds, bySourceShuffled, 
       for (const sid of sourceIds) {
         if (newBoards[b].length >= BOARD_SIZE) break
         if (freshPlaced[b] >= freshQuota[b]) break
-        if ((perSourceCountPerBoard[b].get(sid) ?? 0) >= MAX_PER_SOURCE) continue
+        if ((perSourceCountPerBoard[b].get(sid) ?? 0) >= maxPerSource) continue
         const pick = bySourceShuffled.get(sid).find(
           (c) => !addedPerBoard[b].has(c.contentItemId) && usageCount.get(c.contentItemId) === 0
         )
@@ -169,7 +203,7 @@ function allocateBoards(n, baseOffset, candidates, sourceIds, bySourceShuffled, 
       if (newBoards[b].length >= BOARD_SIZE) continue
       for (const sid of sourceIds) {
         if (newBoards[b].length >= BOARD_SIZE) break
-        if ((perSourceCountPerBoard[b].get(sid) ?? 0) >= MAX_PER_SOURCE) continue
+        if ((perSourceCountPerBoard[b].get(sid) ?? 0) >= maxPerSource) continue
         const pick = bySourceShuffled.get(sid).find(
           (c) => !addedPerBoard[b].has(c.contentItemId) && usageCount.get(c.contentItemId) === 0
         )
@@ -190,7 +224,7 @@ function allocateBoards(n, baseOffset, candidates, sourceIds, bySourceShuffled, 
       if (newBoards[b].length >= BOARD_SIZE) continue
       for (const sid of sourceIds) {
         if (newBoards[b].length >= BOARD_SIZE) break
-        if ((perSourceCountPerBoard[b].get(sid) ?? 0) >= MAX_PER_SOURCE) continue
+        if ((perSourceCountPerBoard[b].get(sid) ?? 0) >= maxPerSource) continue
         // SYMMETRIC repeat count, not `repeatsInBoard[b]`. The rule is "at most 20% of a board's
         // entries also appear on another board" -- pick an entry at random, <=0.2 chance it is
         // shared. `repeatsInBoard[b]` only counts terms THIS board borrowed; it misses the mirror
@@ -218,7 +252,7 @@ function allocateBoards(n, baseOffset, candidates, sourceIds, bySourceShuffled, 
 
   for (let b = 0; b < n; b++) {
     const sourcesUsed = new Set(newBoards[b].map((c) => c.sourceId))
-    if (newBoards[b].length < BOARD_SIZE || sourcesUsed.size < MIN_DISTINCT_SOURCES) return { ok: false }
+    if (newBoards[b].length < BOARD_SIZE || sourcesUsed.size < minDistinctSources) return { ok: false }
   }
 
   return { ok: true, boards: newBoards, usageCount }
@@ -249,7 +283,7 @@ function allocateBoards(n, baseOffset, candidates, sourceIds, bySourceShuffled, 
  * themselves are never recomposed or returned.
  *
  * @param {{contentItemId:string, term:string, sourceId:string}[]} candidates
- * @param {{seed?:number, log?:(msg:string)=>void, preplacedBoards?:{contentItemId:string, term:string, sourceId:string}[][]}} [options]
+ * @param {{seed?:number, log?:(msg:string)=>void, preplacedBoards?:{contentItemId:string, term:string, sourceId:string}[][], selectedSourceCount?:number}} [options]
  * @returns {{
  *   boards: {contentItemId:string, term:string, sourceId:string}[][],
  *   refusals: {reason:string, boardIndex:number, message:string}[],
@@ -259,8 +293,16 @@ function allocateBoards(n, baseOffset, candidates, sourceIds, bySourceShuffled, 
  *   for "board 3 -- the first new one -- could not be built"). `refusals` has at most one entry, and
  *   is never empty when fewer than the arithmetic ceiling's worth of new boards come back.
  */
-export function partitionIntoBoards(candidates, { seed = 42, log = () => {}, preplacedBoards = [] } = {}) {
+export function partitionIntoBoards(candidates, { seed = 42, log = () => {}, preplacedBoards = [], selectedSourceCount } = {}) {
   const refusals = []
+  const constraints = constraintsFor(selectedSourceCount)
+  if (constraints == null) {
+    const msg = 'A selected-deck crossword release requires at least two source IDs in its immutable manifest.'
+    log(msg)
+    refusals.push({ reason: 'insufficient-selected-sources', boardIndex: preplacedBoards.length, message: msg })
+    return { boards: [], refusals }
+  }
+  const { maxPerSource, minDistinctSources } = constraints
 
   const bySource = new Map()
   for (const c of candidates) {
@@ -269,10 +311,12 @@ export function partitionIntoBoards(candidates, { seed = 42, log = () => {}, pre
   }
   const distinctSourceCount = bySource.size
 
-  if (distinctSourceCount < MIN_DISTINCT_SOURCES) {
-    const msg = `A board needs entries from at least ${MIN_DISTINCT_SOURCES} distinct sources (every ` +
-      `source is capped at ${MAX_PER_SOURCE}/${BOARD_SIZE} = ${Math.round(MAX_SOURCE_SHARE * 100)}% of ` +
-      `a board, so ${MIN_DISTINCT_SOURCES} is the floor). The pool has ${distinctSourceCount}.`
+  if (distinctSourceCount < minDistinctSources) {
+    const capDescription = constraints.selected
+      ? `${maxPerSource}/${BOARD_SIZE} entries under the selected-deck manifest policy`
+      : `${MAX_PER_SOURCE}/${BOARD_SIZE} = ${Math.round(MAX_SOURCE_SHARE * 100)}% of a board`
+    const msg = `A board needs entries from at least ${minDistinctSources} distinct sources (every ` +
+      `source is capped at ${capDescription}, so ${minDistinctSources} is the floor). The pool has ${distinctSourceCount}.`
     log(msg)
     refusals.push({ reason: 'insufficient-distinct-sources', boardIndex: preplacedBoards.length, message: msg })
     return { boards: [], refusals }
@@ -326,7 +370,7 @@ export function partitionIntoBoards(candidates, { seed = 42, log = () => {}, pre
   let successfulN = 0
   let successful = null
   for (let n = targetN; n >= 1; n--) {
-    const attempt = allocateBoards(n, allBoards.length, candidates, sourceIds, bySourceShuffled, usageCount, originBoardIndex, allBoards)
+    const attempt = allocateBoards(n, allBoards.length, candidates, sourceIds, bySourceShuffled, usageCount, originBoardIndex, allBoards, constraints)
     if (attempt.ok) {
       successfulN = n
       successful = attempt
@@ -337,7 +381,7 @@ export function partitionIntoBoards(candidates, { seed = 42, log = () => {}, pre
   if (!successful) {
     const msg = `No combination of boards could be built even at the minimum of 1, despite ${freshSupply} ` +
       `unused term(s) meeting the raw unique-supply floor -- the per-source distribution does not allow ` +
-      `${MIN_DISTINCT_SOURCES} distinct sources or the ${MAX_PER_SOURCE}-per-source cap to be satisfied.`
+      `${minDistinctSources} distinct sources or the ${maxPerSource}-per-source cap to be satisfied.`
     log(msg)
     refusals.push({ reason: 'insufficient-distinct-sources', boardIndex: preplacedBoards.length, message: msg })
     return { boards: [], refusals }
@@ -369,7 +413,7 @@ export function partitionIntoBoards(candidates, { seed = 42, log = () => {}, pre
     const msg = `Board ${nextBoardIndex + 1} could not be built from the terms left after board ` +
       `${nextBoardIndex}: ${freshRemaining} unused term(s) remain (enough by the raw unique-supply ` +
       `floor), but no combination satisfied the ${MAX_PER_SOURCE}-per-source and ` +
-      `${MIN_DISTINCT_SOURCES}-distinct-source caps.`
+      `${minDistinctSources}-distinct-source caps.`
     log(msg)
     refusals.push({ reason: 'insufficient-distinct-sources', boardIndex: nextBoardIndex, message: msg })
   }

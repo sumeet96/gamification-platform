@@ -141,52 +141,34 @@ test('resolveActiveEnrollment returns { ok: false, reason: "error" } only after 
 // therefore next/headers) via the '@/*' alias.
 // ---------------------------------------------------------------------------
 
-const ROUND_BASED_ROUTES: Array<{ path: string; leverVar: string; timeLimitVar: string }> = [
-  { path: 'app/api/answer/route.ts', leverVar: 'serverLever', timeLimitVar: 'serverTimeLimit' },
-  { path: 'app/api/word/answer/route.ts', leverVar: 'lever', timeLimitVar: 'timeLimit' },
-]
-
 test('Match finalization uses the immutable serve-time lever and time-limit snapshot', () => {
   const src = readFileSync('app/api/match/submit/route.ts', 'utf8')
   assert.match(src, /select completion_event_id,session_id,student_id,course_id,'board_complete','match',mode,lever/)
   assert.match(src, /difficulty_level,time_limit/)
 })
 
-for (const { path, leverVar, timeLimitVar } of ROUND_BASED_ROUTES) {
-  const src = readFileSync(path, 'utf8')
+test('quiz snapshots the server-resolved lever at serve and commits that immutable marker value', () => {
+  const route = readFileSync('app/api/answer/route.ts', 'utf8')
+  const serve = readFileSync('app/api/questions/serve/route.ts', 'utf8')
+  const migration = readFileSync('db/045_quiz_serve_anchor.sql', 'utf8')
+  assert.match(serve, /getCurrentStudentArmResult/)
+  assert.match(serve, /resolveArmLever\(armResult\.arm\)/)
+  assert.doesNotMatch(route, /\bgetCurrentStudentArm\(\)/)
+  assert.match(serve, /resolveRoundTimeLimit\(lever, timeDose, \[\], 'item'\)/)
+  assert.match(migration, /v_lever := v_anchor\.lever/)
+  assert.doesNotMatch(migration, /p_lever/)
+})
 
-  test(`${path}: imports getCurrentStudentArmResult, never CALLS the plain getCurrentStudentArm`, () => {
-    assert.match(src, /getCurrentStudentArmResult/, `${path} must import getCurrentStudentArmResult`)
-    // Word-boundary on the call itself, not on prose (this file's own P4-fix
-    // comments mention "getCurrentStudentArm's collapsed null" by name).
-    assert.doesNotMatch(
-      src,
-      /\bgetCurrentStudentArm\(\)/,
-      `${path} must not call the plain getCurrentStudentArm() -- it collapses a lookup error into the same value as "never assigned"`
-    )
-  })
-
-  test(`${path}: on a lookup error, ${leverVar} falls back to the literal 'unresolved'`, () => {
-    assert.match(
-      src,
-      /const armResult = await getCurrentStudentArmResult\(\)/,
-      `${path} must call getCurrentStudentArmResult()`
-    )
-    assert.match(
-      src,
-      new RegExp(`const resolvedArm = armResult\\.ok\\s*\\n\\s*\\? \\{ lever: resolveArmLever\\(armResult\\.arm\\), timeDose: resolveArmTimeDose\\(armResult\\.arm\\) \\}\\s*\\n\\s*: null\\s*\\n\\s*const ${leverVar}(?:: EventLever)? = resolvedArm\\?\\.lever \\?\\? 'unresolved'`),
-      `${path} must derive ${leverVar} from resolvedArm?.lever ?? 'unresolved', so a failed lookup (resolvedArm === null) writes 'unresolved' rather than defaulting to resolveArmLever's own 'none'`
-    )
-  })
-
-  test(`${path}: ${timeLimitVar} becomes null (never a guessed window) when the arm lookup failed`, () => {
-    assert.match(
-      src,
-      new RegExp(`const ${timeLimitVar} = resolvedArm\\s*\\n\\s*\\? await resolveRoundLeverTimeLimit\\(`),
-      `${path} must only call resolveRoundLeverTimeLimit when resolvedArm is non-null, else fall straight to null`
-    )
-  })
-}
+test('Choose Word snapshots the resolved arm at serve and scores from that marker', () => {
+  const serve = readFileSync('app/api/word/question/route.ts', 'utf8')
+  const answer = readFileSync('app/api/word/answer/route.ts', 'utf8')
+  const migration = readFileSync('db/047_word_timer_deadline.sql', 'utf8')
+  assert.match(serve, /getCurrentStudentArmResult/)
+  assert.doesNotMatch(answer, /\bgetCurrentStudentArm\(\)/)
+  assert.match(serve, /lever: serveTiming\.lever/)
+  assert.match(migration, /v_marker\.lever/)
+  assert.match(migration, /v_marker\.time_limit/)
+})
 
 test("app/api/crossword/submit/route.ts: board_complete reuses the immutable serve-time lever", () => {
   const src = readFileSync('app/api/crossword/submit/route.ts', 'utf8')

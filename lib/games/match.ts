@@ -133,6 +133,19 @@ export function scoreBoard(
   }
 }
 
+/** At a server deadline, retain acknowledged placements and pair correctness
+ * for the research record while awarding no pair credit. A timed-out board
+ * pays the same fixed floor even if some placements were correct. */
+export function scoreTimedOutBoard(
+  pairs: readonly BoardPair[],
+  submission: Readonly<Record<string, string | null>>,
+  points: BoardPoints,
+): ScoredBoard {
+  const factual = scoreBoard(pairs, submission, points, 'abandoned')
+  return { ...factual, floor: points.floorPenalty,
+    net: points.floorPenalty, potential: 0, perfect: false }
+}
+
 /** Did this board count as a success for the adaptivity lever? STRICTLY more than half
  *  the pairs. This is the board-grained analogue of one correct answer in the quiz, and
  *  it sits on the same side of the board as the points floor: with the shipped numbers a

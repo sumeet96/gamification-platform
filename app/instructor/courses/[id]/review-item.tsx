@@ -13,6 +13,7 @@ export default function ReviewItem({
   onToggle,
   disabled,
   courseId,
+  releaseId,
   onIdChange,
   hideEdit,
 }: {
@@ -21,6 +22,7 @@ export default function ReviewItem({
   onToggle: () => void,
   disabled?: boolean,
   courseId: number,
+  releaseId: string,
   onIdChange: (newId: string) => void,
   // The approved view (Task 2, send-back-to-pending) reuses this component
   // read-only -- editing is out of scope for that pass. `isEditing` never
@@ -72,7 +74,7 @@ export default function ReviewItem({
         : { term: draftTerm, clue: draftClue }
 
     try {
-      const result = await updateContentItem(current.id, courseId, fields)
+      const result = await updateContentItem(current.id, courseId, releaseId, fields)
 
       if (!result.success) {
         setError(result.error)

@@ -20,17 +20,18 @@
 // unreachable by construction rather than patched around: an item can only
 // ever be re-served under a NEW token/nonce, and re-submitting an OLD one
 // collides on the nonce regardless of what student_id ends up on the row.
-// app/api/answer/route.ts (quiz) is UNCHANGED by this package (package 2,
-// dispatched separately) and still carries the original NOT EXISTS guard --
-// that half of this file's coverage stays as it was.
+// UPDATED 24 Sep 2026 (quiz serve anchor): app/api/answer/route.ts has now
+// moved too. Its commit is keyed by the DB marker row, locked FOR UPDATE and
+// linked to one event by commit_quiz_answer; session_id/round are telemetry,
+// not dedupe authority.
 //
 // Same testing constraint as tests/connections-tile-exclusion.test.ts and
 // tests/item-retirement.test.ts: these route files transitively import
 // next/headers (via lib/auth/current-student.ts) and cannot be imported under
 // node's native test runner. What this file CAN and does prove without a
 // live DB: the exclusion query text no longer keys on student_id, quiz's
-// answer-commit insert still carries its application-level NOT EXISTS guard,
-// word's answer-commit insert targets db/035's nonce index with a
+// answer route delegates to the atomic marker redemption function, word's
+// answer-commit insert targets db/035's nonce index with a
 // character-for-character-matching ON CONFLICT clause and reads its item id
 // only from the verified token payload, and
 // lib/game/answer-commit.ts's findCommittedAnswer (which IS importable, and
@@ -67,46 +68,21 @@ test('word/question: the per-round "already answered" exclusion no longer filter
   assert.ok(block.includes("game_type = 'choose-word'"), 'must still scope to this game')
 })
 
-// Quiz only (app/api/answer/route.ts) -- UNCHANGED by package 1: its insert
-// must still carry a `where not exists` guard, scoped to (session_id, round,
-// content_item_id) with no student_id component, so a prior commit under ANY
-// student_id (including null) blocks a second commit for the same item in
-// the same round -- defence in depth alongside (not a replacement for)
-// db/034's draft index widening. app/api/word/answer/route.ts is covered
-// separately below -- it no longer has a NOT EXISTS guard at all.
-const ANSWER_COMMIT_ROUTES = [
-  { rel: 'app/api/answer/route.ts', gameTypeLiteral: '${gameId}' },
-]
+test('quiz answer commit is anchored to a locked DB marker, never session/round/item dedupe', () => {
+  const route = read('app/api/answer/route.ts')
+  const migration = read('db/045_quiz_serve_anchor.sql')
 
-for (const { rel, gameTypeLiteral } of ANSWER_COMMIT_ROUTES) {
-  test(`${rel}: the answer-commit insert carries a session+round+item NOT EXISTS guard with no student_id component`, () => {
-    const src = read(rel)
-    const start = src.indexOf('insert into events')
-    assert.ok(start !== -1, 'the answer-commit insert must still exist')
-    const end = src.indexOf('returning id', start)
-    assert.ok(end !== -1)
-    const block = src.slice(start, end)
-
-    assert.ok(block.includes('where not exists'), 'must add a NOT EXISTS guard ahead of the on conflict arbiter')
-    const guardStart = block.indexOf('where not exists')
-    const guard = block.slice(guardStart)
-
-    assert.ok(guard.includes("e2.event_type = 'question_answered'"), 'guard must scope to question_answered rows')
-    assert.ok(guard.includes(`e2.game_type = ${gameTypeLiteral}`), 'guard must scope to this game type')
-    assert.ok(guard.includes('e2.session_id = ${sessionId}'), 'guard must scope to this session')
-    assert.ok(guard.includes('e2.round is not distinct from ${round}'), 'guard must scope to this round, null-safe')
-    assert.ok(guard.includes('e2.content_item_id = ${itemId}'), 'guard must scope to this item')
-    assert.equal(guard.includes('e2.student_id'), false, 'the guard must not filter on student_id -- that is exactly the hole it closes')
-
-    // The existing atomic on-conflict arbiter (against the live
-    // events_answer_commit_uidx) must remain untouched -- this guard is
-    // additive, not a replacement, until db/034 is applied.
-    assert.ok(
-      block.includes('on conflict (session_id, round, content_item_id, student_id, boards_completed)'),
-      'must keep targeting the LIVE index -- rewriting this before db/034 is applied would break every insert'
-    )
-  })
-}
+  assert.ok(route.includes('serve_nonce'), 'DB quiz answers must require the served nonce')
+  assert.ok(route.includes('resolveQuizServeAnchor'), 'item/game/course/release must resolve from the marker')
+  assert.ok(route.includes('commitQuizAnswer'), 'the route must use the atomic marker redemption')
+  assert.equal(
+    route.includes('on conflict (session_id, round, content_item_id'),
+    false,
+    'client session/round must no longer arbitrate quiz commits'
+  )
+  assert.ok(migration.includes('for update'), 'the database function must lock the marker row')
+  assert.ok(migration.includes('consumed_event_id = v_event_id'), 'the committed event must be linked to the marker')
+})
 
 // Package 1 of the rotating-session_id/round fix (db/035): word/answer's ON
 // CONFLICT clause must target db/035's index by the EXACT SAME predicate --
@@ -115,27 +91,17 @@ for (const { rel, gameTypeLiteral } of ANSWER_COMMIT_ROUTES) {
 // migrations fail outright the moment the app referenced an index it didn't
 // actually build the same way. Compared character-for-character (whitespace-
 // normalized only), not just "both mention answer_nonce".
-test("word/answer: ON CONFLICT target matches db/035's events_answer_nonce_uidx predicate character-for-character", () => {
+test("word/answer: atomic commit writes answer_nonce under db/035's unique index", () => {
   const routeSrc = read('app/api/word/answer/route.ts')
   const migrationSrc = read('db/035_add_answer_nonce.sql')
-
-  const conflictMatch = routeSrc.match(
-    /on conflict \(answer_nonce\) where event_type = 'question_answered' and answer_nonce is not null/
-  )
-  assert.ok(conflictMatch, "the insert's ON CONFLICT clause must be present verbatim")
-
-  const indexMatch = migrationSrc.match(
-    /on events \(answer_nonce\)\s*\n\s*where event_type = 'question_answered' and answer_nonce is not null/
-  )
-  assert.ok(indexMatch, "db/035 must define events_answer_nonce_uidx with this exact predicate")
-
-  const conflictPredicate = conflictMatch[0].replace(/\s+/g, ' ').replace(/^on conflict/, '').trim()
-  const indexPredicate = indexMatch[0].replace(/\s+/g, ' ').replace(/^on events/, '').trim()
-  assert.equal(conflictPredicate, indexPredicate, 'the ON CONFLICT target and the index definition must be the same predicate')
+  const deadlineSrc = read('db/047_word_timer_deadline.sql')
+  assert.match(routeSrc, /commitWordAnswer\(sql/)
+  assert.match(deadlineSrc, /p_actor_key, p_nonce/)
+  assert.match(migrationSrc, /on events \(answer_nonce\)[\s\S]*where event_type = 'question_answered' and answer_nonce is not null/)
 })
 
 test('word/answer: no NOT EXISTS sliding-window guard -- the nonce alone is the dedupe key', () => {
-  const src = read('app/api/word/answer/route.ts')
+  const src = read('db/047_word_timer_deadline.sql')
   const start = src.indexOf('insert into events')
   assert.ok(start !== -1)
   const end = src.indexOf('returning id', start)

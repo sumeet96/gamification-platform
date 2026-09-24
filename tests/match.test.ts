@@ -12,6 +12,7 @@ import {
   matchesTerm,
   normaliseTerm,
   scoreBoard,
+  scoreTimedOutBoard,
   type BoardPair,
 } from '../lib/games/match.ts'
 import { getGame, type BoardPoints } from '../lib/games/registry.ts'
@@ -61,6 +62,17 @@ test('the agreed points table, exactly', () => {
     assert.equal(s.correctCount, correct, `expected ${correct} correct pairs`)
     assert.equal(s.net, net, `net for ${correct}/6`)
   }
+})
+
+test('timeout keeps four acknowledged correct pairs but awards only the fixed floor', () => {
+  const timedOut = scoreTimedOutBoard(board, submitWith(4), POINTS)
+  assert.equal(timedOut.correctCount, 4)
+  assert.equal(timedOut.pairs.filter((pair) => pair.correct).length, 4)
+  assert.equal(timedOut.accrual, 0)
+  assert.equal(timedOut.bonus, 0)
+  assert.equal(timedOut.net, -20)
+  assert.equal(timedOut.potential, 0)
+  assert.equal(timedOut.perfect, false)
 })
 
 test('a clean board is the only one that pays the bonus', () => {

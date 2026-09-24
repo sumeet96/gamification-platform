@@ -4,11 +4,11 @@ import { serviceUnavailable } from '@/lib/http/service-unavailable'
 import { issueBoardToken } from '@/lib/auth/board-token'
 import { BOARD_SIZE } from '@/lib/games/match'
 import { selectBoard, shuffle, type EligibleRow } from '@/lib/games/match-board-select'
-import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt, loadLatestBoardAttemptProgress, type MatchAttemptScoringSnapshot } from '@/lib/games/board-attempt'
+import { createBoardAttempt, isAttemptTerminalExpired, isBoardOrdinal, loadCurrentBoardAttempt, loadLatestBoardAttemptProgress, type MatchAttemptScoringSnapshot } from '@/lib/games/board-attempt'
 import { expireBoardAttempt } from '@/lib/games/expire-board-attempt'
 import { getGame, type BoardPoints } from '@/lib/games/registry'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
-import { resolveRoundLeverTimeLimit } from '@/lib/game/round-lever'
+import { resolveRoundTimeLimit } from '@/lib/game/round-lever'
 
 // GET /api/match/board -- serves one match-the-following board (package A1).
 //
@@ -141,19 +141,18 @@ export async function GET(req: Request) {
   const armResult = await getCurrentStudentArmResult()
   if (!armResult.ok) return serviceUnavailable()
   const effectiveLever = resolveArmLever(armResult.arm)
-  const timeLimit = await resolveRoundLeverTimeLimit(
-    effectiveLever,
-    resolveArmTimeDose(armResult.arm),
-    'board',
-    { sql, studentId: student.id, sessionId, round, gameType: 'match', eventType: 'board_complete' },
-    'match/board',
-  )
+  // A Match board has one server-owned attempt. Its timer is fixed at serve
+  // time from the enrollment arm, never reconstructed from client-controlled
+  // session/round telemetry. A new session id must not buy a fresh clock.
+  const timeLimit = effectiveLever === 'time'
+    ? resolveRoundTimeLimit(effectiveLever, resolveArmTimeDose(armResult.arm), [], 'board')
+    : null
 
   // An existing live attempt wins before any pool query. Its immutable
   // snapshot remains replayable even if approval or retirement changed after
   // serve; a rotated client session/round cannot create another open board.
   let currentAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'match' })
-  if (currentAttempt && isAttemptExpired(currentAttempt)) {
+  if (currentAttempt && isAttemptTerminalExpired(currentAttempt)) {
     try {
       await expireBoardAttempt(sql, currentAttempt)
     } catch (error) {
@@ -161,7 +160,7 @@ export async function GET(req: Request) {
       return serviceUnavailable()
     }
     currentAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'match' })
-    if (currentAttempt && isAttemptExpired(currentAttempt)) return serviceUnavailable()
+    if (currentAttempt && isAttemptTerminalExpired(currentAttempt)) return serviceUnavailable()
   }
   if (currentAttempt) {
     if (currentAttempt.scoringSnapshot.gameType !== 'match') {
@@ -171,7 +170,7 @@ export async function GET(req: Request) {
     const saved = await loadLatestBoardAttemptProgress(sql, currentAttempt)
     if (currentAttempt.currentProgressVersion > 0 && (!saved || saved.gameType !== 'match')) return serviceUnavailable()
     const placements = saved?.gameType === 'match' ? saved.placements : Object.fromEntries(snapshot.pairs.map((pair) => [pair.itemId, null]))
-    const clock = await sql`select case when time_limit is null then null else greatest(0, time_limit - floor(extract(epoch from (now() - opened_at)))::int) end as remaining_seconds from board_attempts where id=${currentAttempt.id}` as Array<{ remaining_seconds: number | null }>
+    const clock = await sql`select case when deadline_at is null then null else greatest(0, ceil(extract(epoch from (deadline_at - now())))::int) end as remaining_seconds from board_attempts where id=${currentAttempt.id}` as Array<{ remaining_seconds: number | null }>
     const boardToken = issueBoardToken(currentAttempt.servedItemIds, student.id, currentAttempt.difficultyLevel !== null, undefined, 'match', Math.floor(currentAttempt.openedAt.getTime() / 1000), undefined, currentAttempt.id, currentAttempt.currentTokenNonce)
     return Response.json({
       ok: true,
@@ -214,8 +213,10 @@ export async function GET(req: Request) {
       select ci.id, ci.term, ci.clue, ci.subject, ci.difficulty, ci.variants
       from content_items ci
       join sources s on s.id = ci.source_id
+      join courses c on c.id = s.course_id
       where ci.kind = 'term_definition'
         and s.course_id = ${courseId}
+        and ci.content_release_id = c.active_content_release_id
         and ci.term is not null and trim(ci.term) <> ''
         and ci.clue is not null and trim(ci.clue) <> ''
         and ci.retired_at is null
@@ -286,6 +287,7 @@ export async function GET(req: Request) {
     lever: effectiveLever,
     difficultyLevel: selection.difficultyHonored ? targetDifficulty : null,
     timeLimit,
+    deadlineInSeconds: timeLimit,
   })
   if (!attempt) return Response.json({ ok: false, error: 'board attempt is no longer available' }, { status: 409 })
   if (attempt.scoringSnapshot.gameType !== 'match' || attempt.scoringSnapshot.pairs.length !== BOARD_SIZE || attempt.scoringSnapshot.termOrder.length !== BOARD_SIZE) {

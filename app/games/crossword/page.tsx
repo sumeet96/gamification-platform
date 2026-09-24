@@ -81,7 +81,7 @@ interface EntryData {
 }
 interface BoardData {
   boardId: string; width: number; height: number; entries: EntryData[]; boardToken: string
-  timeLimitSeconds: number // full-bonus window, server-resolved (board/route.ts) -- display only, see header
+  timeLimitSeconds: number | null // null for the timer-off arm
 }
 
 // HIGH 1 FIX (9 Aug 2026 adversarial review): board/route.ts's GET response
@@ -97,7 +97,8 @@ interface BoardFetchResponse {
   height: number
   entries: EntryData[]
   boardToken: string
-  timeLimitSeconds: number
+  timeLimitSeconds: number | null
+  serverElapsedMs: number
   // The server's own count of checks remaining for the serve just issued --
   // fresh after a genuine round boundary, carried over across a mid-cycle
   // re-GET, and fail-safe to 0 (not the flat budget) on a server-side lookup
@@ -164,6 +165,9 @@ interface CompleteResponse {
   potential?: number
   perfect?: boolean
   checksUsed?: number
+  entriesCorrect?: number
+  entriesWrong?: number
+  entriesNotAttempted?: number
   reveal?: RevealEntry[]
   error?: string
   duplicate?: boolean
@@ -373,6 +377,7 @@ export default function CrosswordGame() {
     setBoardError(null)
     try {
       const params = new URLSearchParams({ session_id: sessionId, round: String(round), board_ordinal: '1' })
+      const requestedAt = Date.now()
       const res = await fetch(`/api/crossword/board?${params.toString()}`)
       const data = (await res.json()) as BoardFetchResponse
       const responseKind = classifyServeResponse(
@@ -393,10 +398,13 @@ export default function CrosswordGame() {
         setPhase('setup')
         return
       }
+      if (!Number.isFinite(data.serverElapsedMs) || data.serverElapsedMs < 0) {
+        throw new Error('crossword board response missing server elapsed time')
+      }
       const entries: EntryData[] = data.entries
       setBoard({
         boardId: data.boardId, width: data.width, height: data.height, entries, boardToken: data.boardToken,
-        timeLimitSeconds: typeof data.timeLimitSeconds === 'number' ? data.timeLimitSeconds : 0,
+        timeLimitSeconds: typeof data.timeLimitSeconds === 'number' ? data.timeLimitSeconds : null,
       })
       setGrid(data.grid && typeof data.grid === 'object' ? data.grid : {})
       setProgressVersion(typeof data.progressVersion === 'number' ? data.progressVersion : 0)
@@ -419,8 +427,11 @@ export default function CrosswordGame() {
       setLastScored(null)
       setCompleteError(null)
       inputRefs.current = new Map()
-      boardStartRef.current = Date.now()
-      setElapsedMs(0)
+      // Replay keeps the original server opening time. Reserve the whole
+      // fetch duration so the display never promises more bonus than scoring.
+      const elapsed = data.serverElapsedMs + Math.max(0, Date.now() - requestedAt)
+      boardStartRef.current = Date.now() - elapsed
+      setElapsedMs(elapsed)
       setPhase('playing')
     } catch (err) {
       console.error('crossword: board fetch failed', err)
@@ -820,9 +831,9 @@ export default function CrosswordGame() {
 
   function applyCompleteResult(data: CompleteResponse, elapsedMsAtSubmit: number) {
     const revealList = data.reveal ?? []
-    const entriesCorrect = revealList.filter((r) => r.status === 'correct').length
-    const entriesWrong = revealList.filter((r) => r.status === 'wrong').length
-    const entriesNotAttempted = revealList.filter((r) => r.status === 'not_attempted').length
+    const entriesCorrect = data.entriesCorrect ?? revealList.filter((r) => r.status === 'correct').length
+    const entriesWrong = data.entriesWrong ?? revealList.filter((r) => r.status === 'wrong').length
+    const entriesNotAttempted = data.entriesNotAttempted ?? revealList.filter((r) => r.status === 'not_attempted').length
     setRoundTotals({
       net: data.net ?? 0,
       potential: data.potential ?? 0,
@@ -908,11 +919,13 @@ export default function CrosswordGame() {
       if (reason === 'abandoned') return // fire-and-forget: navigating away regardless
       const data = (await res.json()) as CompleteResponse
       if (!res.ok || !data?.ok) {
-        if (data?.duplicate && data.reveal) {
-          // The first attempt's response was lost (network drop, tab
-          // suspend) but the server already scored it -- reconcile from the
-          // read-back instead of dead-ending here, same FIX 7 pattern
-          // Connections' completeBoard uses.
+        if (data?.duplicate && typeof data.net === 'number'
+          && typeof data.entriesCorrect === 'number'
+          && typeof data.entriesWrong === 'number'
+          && typeof data.entriesNotAttempted === 'number') {
+          // The first response was lost after scoring. Reconcile from the
+          // persisted score and entry counts; partial boards have no answer
+          // reveal, so reveal cannot be the replay success signal.
           applyCompleteResult(data, elapsed)
           return
         }
@@ -989,10 +1002,6 @@ export default function CrosswordGame() {
                 <p className="text-slate-300 text-sm font-semibold">Each unused free check: <span className="text-sky-300">+{CROSSWORD_POINTS.perUnusedCheck}</span> (max <span className="text-sky-300">+{CROSSWORD_POINTS.softCheckBudget * CROSSWORD_POINTS.perUnusedCheck}</span>)</p>
               </div>
               <div className="flex items-center gap-3">
-                <div className="rounded-full bg-amber-500/20 p-2 flex-shrink-0"><div className="w-2 h-2 bg-amber-400 rounded-full" /></div>
-                <p className="text-slate-300 text-sm font-semibold">Finish fast: up to <span className="text-amber-300">+{CROSSWORD_POINTS.maxTimeBonus}</span> time bonus, decaying the longer you take</p>
-              </div>
-              <div className="flex items-center gap-3">
                 <div className="rounded-full bg-emerald-500/20 p-2 flex-shrink-0"><div className="w-2 h-2 bg-emerald-400 rounded-full" /></div>
                 <p className="text-slate-300 text-sm font-semibold">Your first {CROSSWORD_POINTS.softCheckBudget} checks per board are free: right/wrong per letter, no letters shown, no penalty -- fix it yourself and still score full credit</p>
               </div>
@@ -1063,10 +1072,12 @@ export default function CrosswordGame() {
                 <span className="text-slate-300 font-medium">Unused-check bonus</span>
                 <span className="text-sky-300 font-black text-xl">+{roundTotals.checkBonus}</span>
               </div>
-              <div className="rounded-lg bg-slate-800/50 border border-slate-700/50 p-4 flex items-center justify-between">
-                <span className="text-slate-300 font-medium">Time bonus</span>
-                <span className="text-sky-300 font-black text-xl">+{roundTotals.timeBonus}</span>
-              </div>
+              {board && board.timeLimitSeconds !== null && (
+                <div className="rounded-lg bg-slate-800/50 border border-slate-700/50 p-4 flex items-center justify-between">
+                  <span className="text-slate-300 font-medium">Time bonus</span>
+                  <span className="text-sky-300 font-black text-xl">+{roundTotals.timeBonus}</span>
+                </div>
+              )}
               <div className="rounded-lg bg-slate-800/70 border border-violet-500/30 p-4 flex items-center justify-between">
                 <span className="text-white font-black">Net this round</span>
                 <span className={`font-black text-xl ${roundTotals.net < 0 ? 'text-red-300' : 'text-violet-300'}`}>{roundTotals.net}</span>
@@ -1106,7 +1117,7 @@ export default function CrosswordGame() {
   // down during play is the same curve the server actually scores against --
   // it is never sent back, and the server never reads windowMs/liveTimeBonus
   // from anything client-supplied; see this file's header.
-  const windowMs = board.timeLimitSeconds * 1000
+  const windowMs = (board.timeLimitSeconds ?? 0) * 1000
   const liveTimeBonus = timeBonusFor(elapsedMs, windowMs, CROSSWORD_POINTS.maxTimeBonus)
   const decaying = windowMs > 0 && elapsedMs > windowMs
 
@@ -1140,7 +1151,7 @@ export default function CrosswordGame() {
             <span className="text-sm font-semibold">Exit</span>
           </button>
           <div className="flex items-center gap-4">
-            {phase === 'playing' && (
+            {phase === 'playing' && board.timeLimitSeconds !== null && (
               <div className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-all ${
                 decaying ? 'bg-amber-500/20 border border-amber-500/40' : 'bg-slate-800/50 border border-slate-700/50'
               }`}>
@@ -1360,7 +1371,7 @@ export default function CrosswordGame() {
               >
                 <div className="relative bg-gradient-to-r from-violet-600 to-fuchsia-600 rounded-lg px-4 py-2.5 flex items-center justify-center gap-2">
                   <Eye className="w-4 h-4 text-white" />
-                  <p className="font-black text-white">{solving ? 'Solving…' : 'Solve'}</p>
+                  <p className="font-black text-white">{solving ? 'Finishing…' : 'Finish board'}</p>
                 </div>
               </button>
             </div>
@@ -1450,10 +1461,12 @@ export default function CrosswordGame() {
                       <span className="text-slate-400">Unused-check bonus ({roundTotals.checksUsed} used)</span>
                       <span className="text-sky-300 font-bold">+{lastScored.checkBonus}</span>
                     </div>
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="text-slate-400">Time bonus</span>
-                      <span className="text-sky-300 font-bold">+{lastScored.timeBonus ?? 0}</span>
-                    </div>
+                    {board.timeLimitSeconds !== null && (
+                      <div className="flex items-center justify-between text-sm">
+                        <span className="text-slate-400">Time bonus</span>
+                        <span className="text-sky-300 font-bold">+{lastScored.timeBonus ?? 0}</span>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between border-t border-slate-700/50 pt-2 mt-2">
                       <span className="text-white font-black">Net</span>
                       <span className={`font-black text-xl ${(lastScored.net ?? 0) < 0 ? 'text-red-300' : 'text-violet-300'}`}>{lastScored.net}</span>

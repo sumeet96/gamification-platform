@@ -2,13 +2,12 @@ import { redirect } from 'next/navigation'
 import { getSql } from '@/lib/db/client'
 import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 import GlassPanel from '@/components/GlassPanel'
-import { ChevronLeft, Upload, Search, Users, Puzzle, Layers } from 'lucide-react'
+import { ChevronLeft, Upload, Search, Users, Layers } from 'lucide-react'
 import Link from 'next/link'
 import ReviewQueue from './review-queue'
 import PdfUploader from './pdf-uploader'
-import RebuildGamesButton from './rebuild-games-button'
-import RecomposeBoardsButton from './recompose-boards-button'
-import { deriveGamesState, getGamesMessage } from '@/lib/instructor/upload-status'
+import ReleaseManager from './release-manager'
+import { getCourseReleaseOverview } from '@/lib/content/releases'
 
 export const dynamic = 'force-dynamic'
 
@@ -30,7 +29,7 @@ export default async function CourseManagementPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>
-  searchParams: Promise<{ source?: string | string[] }>
+  searchParams: Promise<{ source?: string | string[]; release?: string | string[] }>
 }) {
   const instructor = await getCurrentInstructor()
   if (!instructor) redirect('/login')
@@ -47,6 +46,28 @@ export default async function CourseManagementPage({
     where id = ${courseId} and instructor_id = ${instructor.id}
   `
   if (!course) redirect('/instructor')
+
+  // Release membership, readiness and active-release state are all resolved
+  // server-side. The UI only receives the instructor-scoped projection; it
+  // never infers course membership from a URL or a selected checkbox.
+  const releaseOverview = await getCourseReleaseOverview(courseId, instructor.id)
+  const releaseRequested = (await searchParams).release
+  const isReviewableCandidateRelease = (release: (typeof releaseOverview.releases)[number]) =>
+    release.id !== releaseOverview.activeReleaseId
+    && ['review', 'ready', 'generating', 'candidate'].includes(release.status)
+  const requestedRelease = typeof releaseRequested === 'string'
+    ? releaseOverview.releases.find((release) => release.id === releaseRequested && isReviewableCandidateRelease(release)) ?? null
+    : null
+  const reviewReleaseInvalid = releaseRequested !== undefined && requestedRelease === null
+  const selectedReviewReleaseId = releaseRequested !== undefined
+    ? requestedRelease?.id ?? null
+    : (releaseOverview.releases.find(isReviewableCandidateRelease)?.id ?? null)
+  // The review surface only reads a validated candidate. An invalid or absent
+  // candidate must return an empty queue, never silently turn into an
+  // all-course review surface that includes published or legacy material.
+  const reviewFilterReleaseId = selectedReviewReleaseId ?? '__unavailable_review_release__'
+  const authoringRelease = releaseOverview.releases.find((release) => release.id !== releaseOverview.activeReleaseId
+    && ['review', 'ready'].includes(release.status)) ?? null
 
   // `?source=` scopes the queue to one upload. `source` arrives as a string
   // normally but as string[] when the query string repeats the key
@@ -116,6 +137,7 @@ export default async function CourseManagementPage({
         where ci.retired_at is null and ci.reviewed_at is null
           and s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
           and ci.source_id = ${filterSource.id}
+          and (${reviewFilterReleaseId}::text is null or ci.content_release_id = ${reviewFilterReleaseId}::text)
         order by ci.created_at desc
         limit ${REVIEW_LIST_LIMIT}
       `
@@ -125,6 +147,7 @@ export default async function CourseManagementPage({
         join sources s on s.id = ci.source_id
         where ci.retired_at is null and ci.reviewed_at is null
           and s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
+          and (${reviewFilterReleaseId}::text is null or ci.content_release_id = ${reviewFilterReleaseId}::text)
         order by ci.created_at desc
         limit ${REVIEW_LIST_LIMIT}
       `
@@ -141,6 +164,7 @@ export default async function CourseManagementPage({
         where ci.retired_at is null and ci.reviewed_at is not null
           and s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
           and ci.source_id = ${filterSource.id}
+          and (${reviewFilterReleaseId}::text is null or ci.content_release_id = ${reviewFilterReleaseId}::text)
         order by ci.created_at desc
         limit ${REVIEW_LIST_LIMIT}
       `
@@ -150,6 +174,7 @@ export default async function CourseManagementPage({
         join sources s on s.id = ci.source_id
         where ci.retired_at is null and ci.reviewed_at is not null
           and s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
+          and (${reviewFilterReleaseId}::text is null or ci.content_release_id = ${reviewFilterReleaseId}::text)
         order by ci.created_at desc
         limit ${REVIEW_LIST_LIMIT}
       `
@@ -163,39 +188,8 @@ export default async function CourseManagementPage({
     from content_items ci
     join sources s on s.id = ci.source_id
     where s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
+      and (${reviewFilterReleaseId}::text is null or ci.content_release_id = ${reviewFilterReleaseId}::text)
   `
-
-  // Games (board-building) status per source -- increment 6 of the six-tiles
-  // plan. Scoped identically to every other query on this page
-  // (s.uploaded_by AND s.course_id, db/027) so an instructor only ever sees,
-  // and can only ever rebuild, sources they uploaded to a course they own.
-  // deriveGamesState/getGamesMessage are the same functions the upload poller
-  // in pdf-uploader.tsx uses -- this list is not polled (it is a plain server
-  // render, refreshed via router.refresh() after a rebuild), so "now" here is
-  // just the request time, not a live clock.
-  const sourceRows = await sql`
-    select
-      s.id, s.title, s.games_status as "gamesStatus",
-      s.games_built_at as "gamesBuiltAt", s.games_report as "gamesReport"
-    from sources s
-    where s.uploaded_by = ${instructor.id} and s.course_id = ${courseId}
-    order by s.created_at desc
-  `
-  const gamesRows = sourceRows.map(s => {
-    const gamesState = deriveGamesState(s.gamesStatus, s.gamesBuiltAt ? s.gamesBuiltAt.toISOString() : null, Date.now())
-    const connectionsDrafted = s.gamesReport?.connections?.drafted ?? 0
-    return {
-      id: s.id as string,
-      title: s.title as string,
-      gamesState,
-      message: getGamesMessage(gamesState, connectionsDrafted),
-      // "Rebuild games" only where a retry is meaningful: never while a build
-      // is actually in flight (that just races the worker's own claim), and
-      // never on 'games_ready' (nothing to fix).
-      canRebuild: gamesState === 'games_failed' || gamesState === 'games_partial' ||
-        gamesState === 'games_stalled' || gamesState === 'not_attempted',
-    }
-  })
 
   return (
     <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
@@ -224,14 +218,26 @@ export default async function CourseManagementPage({
             <Users className="w-4 h-4 text-emerald-400" />
             Roster
           </Link>
-          {/* Increment 7: without this the Connections board-formation page has no way in either. */}
+          {/* Candidate authoring requires an explicit release id. This link uses
+              the newest authorable candidate; legacy courses retain the old view. */}
           <Link
-            href={`/instructor/courses/${course.id}/connections`}
+            href={authoringRelease
+              ? `/instructor/courses/${course.id}/connections?release=${encodeURIComponent(authoringRelease.id)}`
+              : `/instructor/courses/${course.id}/connections`}
             className="flex items-center gap-2 rounded-lg border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-200 transition-colors hover:bg-slate-800/50"
           >
             <Layers className="w-4 h-4 text-emerald-400" />
             Connections
           </Link>
+        </div>
+
+        <div className="mb-8">
+          <ReleaseManager
+            courseId={courseId}
+            sources={releaseOverview.sources}
+            releases={releaseOverview.releases}
+            activeReleaseId={releaseOverview.activeReleaseId}
+          />
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
@@ -262,38 +268,6 @@ export default async function CourseManagementPage({
               </div>
             </GlassPanel>
 
-            {/* Game boards (crossword + Connections drafts) per source. A healthy run means the
-                crossword is ready and N Connections groups await selection -- getGamesMessage
-                already encodes that "drafted" is not "playable"; this panel never rewords it. */}
-            {gamesRows.length > 0 && (
-              <GlassPanel className="p-6">
-                <h3 className="font-bold text-white mb-4 flex items-center gap-2">
-                  <Puzzle className="w-5 h-5 text-emerald-400" />
-                  Game Boards
-                </h3>
-                <div className="flex flex-col gap-3">
-                  {gamesRows.map(row => (
-                    <div key={row.id} className="flex flex-col gap-1 py-2 border-b border-slate-800 last:border-b-0">
-                      <div className="flex items-start justify-between gap-3">
-                        <span className="text-sm text-slate-300 truncate">{row.title}</span>
-                        {row.canRebuild && <RebuildGamesButton sourceId={row.id} courseId={courseId} />}
-                      </div>
-                      <span className={`text-xs ${row.gamesState === 'games_failed' || row.gamesState === 'games_stalled' ? 'text-red-400' : 'text-slate-400'}`}>
-                        {row.gamesState === 'not_attempted' ? 'Not built yet.' : row.message}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-                {/* Course-level, not per-source: POST /boards is subject-wide in its WORK even
-                    though it takes a source id -- see recomposeBoards' doc comment. This is the only
-                    affordance that pulls newly APPROVED terms into boards without waiting for the
-                    next upload to trigger a build. */}
-                <RecomposeBoardsButton
-                  courseId={courseId}
-                  anyBuilding={gamesRows.some(r => r.gamesState === 'building')}
-                />
-              </GlassPanel>
-            )}
           </div>
 
           {/* Review Section (Right Col) */}
@@ -305,13 +279,25 @@ export default async function CourseManagementPage({
               </h2>
             </div>
 
+            {selectedReviewReleaseId && (
+              <div className="mb-4 rounded-lg border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-sm text-sky-200">
+                Reviewing release {selectedReviewReleaseId}. Its content remains hidden from students until publication.
+              </div>
+            )}
+
+            {reviewReleaseInvalid && (
+              <div className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+                That release is unavailable. Choose a candidate release from the content releases list.
+              </div>
+            )}
+
             {filterSource && (
               <div className="flex items-center justify-between gap-4 mb-4 rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm">
                 <span className="text-emerald-300">
                   Showing questions from <span className="font-semibold">{filterSource.title}</span> only.
                 </span>
                 <Link
-                  href={`/instructor/courses/${courseId}`}
+                  href={`/instructor/courses/${courseId}${selectedReviewReleaseId ? `?release=${encodeURIComponent(selectedReviewReleaseId)}` : ''}`}
                   className="font-semibold text-emerald-400 underline hover:text-emerald-300"
                 >
                   Show all
@@ -325,7 +311,21 @@ export default async function CourseManagementPage({
               </div>
             )}
 
-            <ReviewQueue items={items} approvedItems={approvedItems} courseId={courseId} />
+            {selectedReviewReleaseId ? (
+              <ReviewQueue
+                items={items}
+                approvedItems={approvedItems}
+                courseId={courseId}
+                releaseId={selectedReviewReleaseId}
+                emptyTitle="No content from this release is ready for review yet."
+                emptyHint="Generation may still be running, or this release has no reviewable content."
+              />
+            ) : (
+              <GlassPanel className="p-12 text-center">
+                <p className="mb-2 text-slate-400">Choose a candidate release to review generated content.</p>
+                <p className="text-sm text-slate-500">Published and legacy releases are retained for serving and research history, and cannot be changed here.</p>
+              </GlassPanel>
+            )}
           </div>
           
         </div>

@@ -13,13 +13,12 @@ A gamified adaptive-learning dashboard for a Design Science Research artifact. T
 spine; the quiz is one tile in it. `app/dashboard/page.tsx` renders a tile per ENABLED entry in
 `GAME_REGISTRY` (`lib/games/registry.ts`), the single source of truth for what games exist and how
 each scores — `enabled` is the display gate, and the two unbuilt entries (`fill-blanks`, `wordle`)
-stay in the registry but no longer render (1 Sep 2026). Six tiles show, and **one upload builds
-content for all six** — `POST /boards` in the Neon compute function is self-triggered after content
-generation (`HANDOFF.md` §36). **Serving is
-gated on approval**: pool routes filter `reviewed_at` per row, board routes exclude a whole board if
-any tile is unapproved. **Crossword boards are pooled across every deck** rather than bound to one
-(`scope='subject'`, `source_id` null; `db/029`, `docs/architecture/pooled-crossword-boards.md`) — the
-shape that lets heterogeneous sources feed one board set. A "keep going → next round" loop drives
+stay in the registry but no longer render (1 Sep 2026). Six tiles show. The in-progress selected-deck
+release flow registers uploaded PDF decks in a course library, then generates candidate content from
+an immutable chosen-source manifest. **Student serving requires the active published release and
+reviewed content**; board routes exclude boards with unapproved tiles. Crossword boards pool terms
+from the selected decks within one release (`db/044`); historical subject-pooled boards remain for
+replay. A "keep going → next round" loop drives
 persistence. **Per-question event logging is the research dataset** — the deliverable, not a
 byproduct. **All six tiles open, score and submit as a student** — rendering verified 6 Sep
 (`HANDOFF.md` §50), scoring and submission 6–7 Sep (§51), abandoned boards §52–53. Crossword
@@ -66,37 +65,32 @@ say so rather than silently following one.
 
 ## The open research question
 
-**The design is a 2×2 factorial as of 31 Aug 2026, and the supervisor has approved none of it.**
-Factor A is the timer (`time-tight` = on, `time-off` = off); Factor B is social comparison
-(`comparison-shown` / `comparison-hidden`). Both are drawn independently per enrollment at signup and
-at course-join, and are fixed for that student's term. Each main effect uses the full cohort, so 110
-students answer two questions instead of one. This replaced a single time-dose contrast that could
-not have worked: at ~55/arm the minimum detectable effect is d ≈ 0.53, above every effect size the
-field's meta-analyses report. Ruling and citations: `DECISIONS.md` § "The experimental design is a
-2×2 factorial"; `docs/literature/2026-08-31_*.md`.
+**The pilot design is now two timer arms, reported after the 22 September 2026 supervisor
+discussion. The user reports documented supervisor approval and owns student exposure.** Draw `time-tight` (timer on) or
+`time-off` (timer off) per student enrollment, balanced within roster section and fixed for the term.
+Both arms use the same leaderboard rules, and each student sees only their own arm. Preserve legacy
+`comparison_arm` data for historical analysis; new enrollments do not draw it. The design decision
+and exposure gate are in `DECISIONS.md` and
+`docs/experiments/2026-09-23_timer-leaderboard-protocol.md`. At ~55 per arm, removing the comparison
+factor does not improve the documented minimum detectable effect.
 
-**`time-off` is not `none`, and `comparison-hidden` is not NULL.** In each pair the first is a student
-DRAWN into a control condition and is half of what a main effect is computed from; the second was
-never randomised and is excluded from analysis. Collapsing either makes the control group vanish into
-the exclusion bucket while the effect is computed against nothing. Likewise `EXPERIMENTAL_ARMS` (what
-the database accepts, including legacy `time-generous`) and `LIVE_EXPERIMENTAL_ARMS` (the two-way
-draw) look redundant and are not — merged, the draw silently becomes three-way.
+**`time-off` is not `none`.** It is the drawn control condition. `EXPERIMENTAL_ARMS` includes legacy
+values accepted by the database; `LIVE_EXPERIMENTAL_ARMS` is the two-way draw. Keep both meanings.
 
 **Section is never the treatment.** There are two sections of ~55. Assigning a condition to a section
 is a two-cluster design with zero degrees of freedom — not estimable, not merely underpowered.
 Randomise per student, balanced within section, keep section in the model.
 
-**Prof. Singh must approve the exposure before it ships** — leaderboard design is his SDT territory
-(`docs/PROJECT_MAP.md` §L1). The randomisation may ship without him: an unused randomised column
-harms nothing. The brief at `docs/meeting/2026-08-16_between-arm-contrast-brief.md` is **superseded**
-by this entry — do not send it, and do not send the 10 Aug draft beside it.
+**The current Digital Transformation content and dummy roster are the pilot build environment.**
+The real course material and roster are planned for 5 October 2026. The user reports documented
+approval and owns the exposure process. The 16 Aug contrast brief and 10 Aug draft are superseded.
 
 **The point of no return is the first real student signup, not the course start** — assignment is
 one-shot per enrollment and re-randomising after collection destroys the contrast.
 
-Connections ships `lever: 'none'` and produces **no experimental data** — an engagement tile, not a
-study arm. Crossword's time bonus is arm-confounded by design, so it cannot be compared between arms
-and must never be the basis of a leaderboard ranking.
+Connections ships `lever: 'none'` and produces no timer-treatment contrast by itself. Only fully
+solved boards contribute Connections points to standings. Crossword's time bonus is arm-confounded
+and excluded from leaderboard ranking. Standings use server-scored points across published releases.
 
 Do not soften this entry. Live status — what is wired, what the database holds, whether any real
 student exists: `docs/CURRENT_STATE.md`, `docs/PROJECT_MAP.md` §4, `HANDOFF.md` §46 and §47.

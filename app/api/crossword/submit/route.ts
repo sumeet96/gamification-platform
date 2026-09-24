@@ -9,7 +9,7 @@ import { attributeStudent, insertAnswerAtomic } from '@/lib/game/answer-commit'
 import { parseSafeInt32 } from '@/lib/game/safe-int32'
 import {
   gradeEntry, gradeBoard, checkBudget, checkTierForOrdinal, scoreBoard, timeBonusFor, checkEntryCells,
-  applyCheckedWrongOverride,
+  applyCheckedWrongOverride, isFullySolved,
   type CrosswordBoard, type Direction, type GridState, type BoardGrading,
 } from '@/lib/games/crossword'
 import { resolveCrosswordServeAnchor } from '@/lib/games/crossword-serve-anchor'
@@ -35,7 +35,7 @@ import { acknowledgeBoardProgress, isAttemptExpired, loadBoundBoardAttempt, load
 //
 // THE ANSWER KEY (crossword_entries.fragment, as CrosswordEntry.answer) is
 // reconstructed here from the DB and never leaves this route except inside
-// `reveal` on an actual 'complete' response -- see that handler below.
+// `reveal` on a server-graded fully solved response -- see that handler below.
 //
 // TIME LEVER (added 8 Aug 2026, server + pure-logic slice; HARDENED same day
 // after two independent adversarial reviews -- HIGH 2 and MED 3 below):
@@ -235,17 +235,10 @@ import { acknowledgeBoardProgress, isAttemptExpired, loadBoundBoardAttempt, load
 // check budget. There is no dedupe/idempotency on repeat checks of one
 // entry -- this is a stated, deliberate simplification, not an oversight.
 //
-// ASYMMETRY WITH CONNECTIONS, stated explicitly: `terminal_reason` is NOT
-// re-derived server-side the way Connections' is. Connections can derive
-// 'budget' objectively from a mistake count; crossword has no equivalent --
-// 'solved' just means the student clicked the explicit solve action, and
-// there is no server-computable basis to check that against. This is safe
-// specifically because no scoring value in GridPoints (lib/games/registry.ts)
-// is gated on terminal_reason -- see lib/games/crossword.ts's scoreBoard --
-// it is pure telemetry here, never an input to accrual/bonus/checkBonus/net.
-// Do not generalise this into "client-claimed terminal_reason is fine
-// everywhere" -- Connections' own derivation exists for exactly the opposite
-// reason.
+// A client completion request is only an intent. The server derives 'solved'
+// from the graded board; an incomplete manual finish is 'abandoned'. The
+// answer reveal is allowed only for a server-graded full solve, including on
+// replay. A forged terminal_reason must never unlock the answer key.
 
 function buildBoard(snapshot: CrosswordAttemptScoringSnapshot): CrosswordBoard {
   return {
@@ -405,9 +398,15 @@ async function replayCrosswordCompletion(
   )
   return {
     checksUsed,
+    entriesCorrect: stored[0].entries_correct ?? grading.correct,
+    entriesWrong: stored[0].entries_wrong ?? grading.wrong,
+    entriesNotAttempted: stored[0].entries_not_attempted ?? grading.notAttempted,
     ...scored,
     net: stored[0].points_delta ?? scored.net,
-    ...(attempt.terminalReason === 'solved' ? { reveal: board.entries.map((entry) => ({
+    ...(attempt.terminalReason === 'solved' && isFullySolved(
+      stored[0].entries_correct ?? -1, stored[0].entries_wrong ?? -1,
+      stored[0].entries_not_attempted ?? -1, board.entries.length,
+    ) ? { reveal: board.entries.map((entry) => ({
       contentItemId: entry.contentItemId,
       answer: entry.answer,
       status: grading.statuses.get(entry.contentItemId)!,
@@ -540,17 +539,11 @@ export async function POST(req: Request) {
   // `isAbandonComplete` is the only signal available to tell the two apart:
   // there is no server-visible keepalive marker (fetch's `keepalive` option
   // is browser-request-lifetime plumbing, never forwarded to the server) and
-  // no other flag the client sends. AGENTS.md's "never trust a client-
-  // supplied ... terminal state" is a SCORING rule -- it stops a client
-  // inflating credit it did not earn. This use cannot do that: terminal_reason
-  // is already accepted unconditionally and stored as-is a few hundred lines
-  // below (see "ASYMMETRY WITH CONNECTIONS" above) precisely because nothing
-  // in GridPoints reads it, and gating THIS choice on it is strictly weaker
-  // than that -- a false 'abandoned' claim can only ever DOWNGRADE this row's
-  // own attribution (to null/null, never to a student_id it would not
-  // otherwise get) on top of an already-rare transient failure. It cannot
-  // inflate a score, fabricate correctness, or grant anything, so it is
-  // trustworthy for this narrow purpose specifically.
+  // no other flag the client sends. This is only an intent used for the
+  // attribution fallback during a transient course lookup failure. The
+  // terminal state and answer reveal are determined from server grading
+  // later. A false 'abandoned' claim can only downgrade this row's own
+  // attribution during that failure; it cannot grant points or reveal answers.
   //
   // The retry below does NOT call resolveCurrentStudentCourseId() again --
   // that function is wrapped in React's cache() (lib/auth/current-student.ts,
@@ -936,9 +929,8 @@ export async function POST(req: Request) {
   if (!terminalReasonClaimed || !(TERMINAL_REASONS as readonly string[]).includes(terminalReasonClaimed)) {
     return Response.json({ ok: false, error: 'invalid terminal_reason' }, { status: 400 })
   }
-  // NOT re-derived -- trusted as-is from the client. See the route header's
-  // "ASYMMETRY WITH CONNECTIONS" note for why that is safe here specifically.
-  const terminalReason = terminalReasonClaimed as (typeof TERMINAL_REASONS)[number]
+  // This is only an intent. The terminal reason and answer reveal below use
+  // server grading, so a forged 'solved' label cannot expose the key.
 
   // Never trust a client-supplied grading: the FULL board is graded fresh,
   // server-side, against the answers reconstructed above. `rawGrading` is
@@ -985,6 +977,9 @@ export async function POST(req: Request) {
   // `checksUsed` above is scoped to, so a round-1 hard check never bleeds
   // into round 2's grading.
   const grading = applyCheckedWrongOverride(rawGrading, new Set(completionProgress.hardCheckedItemIds))
+  const terminalReason: (typeof TERMINAL_REASONS)[number] =
+    terminalReasonClaimed === 'solved' && isFullySolved(grading.correct, grading.wrong, grading.notAttempted, entryCount)
+      ? 'solved' : 'abandoned'
 
   // The full-bonus window was stored in this immutable attempt snapshot at
   // serve time. It is never independently re-resolved or client-supplied.
@@ -1016,13 +1011,9 @@ export async function POST(req: Request) {
   // all), this row is where crossword's time lever is actually applied, so it
   // must report what the student was actually assigned.
   //
-  // `time_limit` still carries the resolved window even when lever is 'none'.
-  // That is deliberate and NOT the contradiction above: for crossword the
-  // window is a bonus-DECAY reference, never a deadline (the grid counts up
-  // and cannot time out -- DECISIONS.md forbids a 'timeout' terminal_reason),
-  // so it is the value the board was actually scored against regardless of
-  // arm. Dropping it to null for unassigned students would stop their bonus
-  // decaying at all and hand them a scoring advantage.
+  // The attempt's time window is null for timer-off students. It is a bonus
+  // reference for timer-on students, never a deadline. Older issued attempts
+  // retain their original numeric window and score against that snapshot.
   //
   // `server_time_taken_ms` (db/015) carries the server-authoritative elapsed
   // this board was actually scored against; `time_taken_ms` keeps carrying the
@@ -1033,13 +1024,8 @@ export async function POST(req: Request) {
   // "never assigned", both writing 'none'. getCurrentStudentArmResult keeps
   // them apart; on a genuine failure (already retried once inside
   // resolveActiveEnrollment) this writes the literal 'unresolved' instead.
-  // UNLIKE the other four writers, `time_limit` on THIS row is deliberately
-  // NOT nulled when the lever is unresolved -- see the comment a few lines
-  // above ("`time_limit` still carries the resolved window even when lever
-  // is 'none'"): `timeLimitSeconds` is the GET-time snapshot the grid was
-  // actually scored against regardless of arm, and nulling it here would
-  // stop the bonus decaying at all, a scoring ADVANTAGE, not a safe default.
-  // Only the lever LABEL is uncertain on a lookup failure.
+  // Persist the GET-time window exactly. A null window yields zero time bonus;
+  // a numeric window on an older issued attempt keeps its original scoring.
   // The attempt owns the effective lever resolved at serve time. Re-reading
   // an enrollment here could relabel a board after the fact and makes expiry
   // depend on a later lookup rather than the treatment the student received.
@@ -1157,7 +1143,10 @@ export async function POST(req: Request) {
         )
         const storedScored = scoreBoard(storedGrading, storedChecksUsed, entryCount, points, storedTimeBonus)
         const exactNet = stored[0].points_delta ?? storedScored.net
-        const reveal = terminalReason === 'solved' ? board.entries.map((e) => ({
+        const reveal = stored[0].terminal_reason === 'solved' && isFullySolved(
+          stored[0].entries_correct ?? -1, stored[0].entries_wrong ?? -1,
+          stored[0].entries_not_attempted ?? -1, entryCount,
+        ) ? board.entries.map((e) => ({
           contentItemId: e.contentItemId,
           answer: e.answer,
           status: freshGrading.statuses.get(e.contentItemId)!,
@@ -1168,6 +1157,9 @@ export async function POST(req: Request) {
             error: 'already completed',
             duplicate: true,
             checksUsed: storedChecksUsed,
+            entriesCorrect: stored[0].entries_correct ?? 0,
+            entriesWrong: stored[0].entries_wrong ?? 0,
+            entriesNotAttempted: stored[0].entries_not_attempted ?? 0,
             ...storedScored,
             net: exactNet,
             ...(reveal ? { reveal } : {}),
@@ -1188,13 +1180,15 @@ export async function POST(req: Request) {
   }
 
   // 'inserted': the board is genuinely being completed for the first time.
-  // Only now does the answer key reach the client, entry by entry, alongside
-  // each entry's graded status.
+  // Only a server-graded full solve receives the answer key, entry by entry.
   const reveal = terminalReason === 'solved' ? board.entries.map((e) => ({
     contentItemId: e.contentItemId,
     answer: e.answer,
     status: grading.statuses.get(e.contentItemId)!,
   })) : undefined
 
-  return Response.json({ ok: true, checksUsed, ...scored, ...(reveal ? { reveal } : {}) })
+  return Response.json({ ok: true, checksUsed,
+    entriesCorrect: grading.correct, entriesWrong: grading.wrong,
+    entriesNotAttempted: grading.notAttempted,
+    ...scored, ...(reveal ? { reveal } : {}) })
 }

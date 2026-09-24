@@ -44,7 +44,7 @@ test('updateContentItem verifies the instructor owns the item itself, not just t
   // exact regression this test exists to catch.
   assert.match(fnSrc, /join sources s on s\.id = ci\.source_id/,
     `${ACTIONS}: updateContentItem must join content_items to sources on source_id`)
-  assert.match(fnSrc, /where ci\.id = \$\{itemId\} and s\.uploaded_by = \$\{instructor\.id\}/,
+  assert.match(fnSrc, /where ci\.id = \$\{itemId\}[\s\S]{0,240}?s\.uploaded_by = \$\{instructor\.id\}/,
     `${ACTIONS}: the item lookup must filter on s.uploaded_by = instructor.id, the same ` +
     `ownership shape as the ?source= filter in page.tsx -- without it, an instructor can ` +
     `pair their own courseId with another instructor's itemId and rewrite that question`)
@@ -72,10 +72,10 @@ test('an item with events can never be rewritten in place -- the guard is inside
   // irrelevant. Ability to fail: delete the guard from either branch and the
   // corresponding assertion below stops matching.
   assert.match(fnSrc,
-    /update content_items\s+set stem[\s\S]{0,200}?not exists \(select 1 from events where content_item_id = \$\{itemId\}\)/,
+    /update content_items(?: ci)?\s+set stem[\s\S]{0,900}?not exists \(select 1 from events where content_item_id = \$\{itemId\}\)/,
     `${ACTIONS}: the MCQ in-place UPDATE must carry the not-exists events guard in its own WHERE`)
   assert.match(fnSrc,
-    /update content_items\s+set term[\s\S]{0,200}?not exists \(select 1 from events where content_item_id = \$\{itemId\}\)/,
+    /update content_items(?: ci)?\s+set term[\s\S]{0,900}?not exists \(select 1 from events where content_item_id = \$\{itemId\}\)/,
     `${ACTIONS}: the term in-place UPDATE must carry the not-exists events guard in its own WHERE`)
 })
 
@@ -84,7 +84,7 @@ test('retire-and-replace is a single statement, so it cannot half-apply', () => 
   // leaving the question retired with no live replacement -- gone from the
   // queue and from every `retired_at is null` serving query, while the
   // instructor is told the update failed.
-  assert.match(fnSrc, /with retired as \(\s*update content_items\s+set retired_at = now\(\), retired_reason = 'corrected'/,
+  assert.match(fnSrc, /with retired as \(\s*update content_items(?: ci)?\s+set retired_at = now\(\), retired_reason = 'corrected'/,
     `${ACTIONS}: the retire must be a CTE of the same statement as the replacement insert`)
   const cteIdx = fnSrc.indexOf('with retired as (')
   const insertIdx = fnSrc.indexOf('insert into content_items')
@@ -92,6 +92,35 @@ test('retire-and-replace is a single statement, so it cannot half-apply', () => 
     `${ACTIONS}: the replacement insert must sit inside the retire CTE's statement`)
   assert.match(fnSrc, /from retired/,
     `${ACTIONS}: the replacement insert must select from the retire CTE, so zero retired rows inserts nothing`)
+})
+
+test('updateContentItem requires a non-active candidate release in every write path', () => {
+  assert.match(fnSrc, /releaseId: string/,
+    `${ACTIONS}: updateContentItem must receive an explicit candidate release id`)
+
+  for (const write of ['set stem', 'set term', "retired_reason = 'corrected'"]) {
+    const writeIdx = write === "retired_reason = 'corrected'"
+      ? fnSrc.indexOf('with retired as (')
+      : fnSrc.indexOf(write)
+    assert.ok(writeIdx >= 0, `${ACTIONS}: expected ${write} write path`)
+    const writeSrc = fnSrc.slice(writeIdx, writeIdx + 1400)
+    assert.match(writeSrc, /ci\.content_release_id = \$\{releaseId\}/,
+      `${ACTIONS}: ${write} must bind its target item to the requested release in the write statement`)
+    assert.match(writeSrc, /r\.status in \('candidate', 'generating', 'review', 'ready'\)/,
+      `${ACTIONS}: ${write} must allow only mutable candidate-stage releases`)
+    assert.match(writeSrc, /c\.active_content_release_id is distinct from r\.id/,
+      `${ACTIONS}: ${write} must reject the course's active release in the same statement`)
+    assert.match(writeSrc, /c\.instructor_id = \$\{instructor\.id\}/,
+      `${ACTIONS}: ${write} must prove course ownership in the same statement`)
+  }
+})
+
+test('corrected replacements stay attached to their candidate release', () => {
+  const sqlSrc = fnSrc.slice(fnSrc.indexOf('const inserted ='))
+  assert.match(sqlSrc, /returning ci\.source_id, ci\.content_release_id/,
+    `${ACTIONS}: the retire CTE must retain the old candidate release id`)
+  assert.match(sqlSrc, /\(id, source_id, content_release_id, subject/,
+    `${ACTIONS}: the replacement insert must restore content_release_id`)
 })
 
 test('the replacement carries calibration and provenance forward, but not observed facility', () => {

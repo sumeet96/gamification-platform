@@ -12,11 +12,49 @@ import {
 } from '@/lib/game/engine'
 import { classifyServeResponse } from '@/lib/games/serve-response'
 import { isQuizServePayload } from '@/lib/games/serve-payload'
+import { visibleSecondsAfterServe } from '@/lib/game/serve-timer'
 
 type Feedback = 'none' | 'correct' | 'wrong'
 interface RoundTally {
   net: number; potential: number; correct: number; wrong: number
   answered: number; peakDifficulty: number; bestTimeMs: number | null
+}
+
+type QuizServe = { kind: 'ready'; nonce: string | null; timeLimit: number | null; visibleSeconds: number | null; question: Question | null }
+  | { kind: 'recent' } | { kind: 'temporary' }
+
+async function requestQuizServe(itemId: string, gameType: string, sessionId: string, round: number): Promise<QuizServe> {
+  try {
+    const requestedAt = Date.now()
+    const response = await fetch('/api/questions/serve', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ itemId, gameType, sessionId, round }),
+    })
+    const data = await response.json() as { ok?: boolean; serveNonce?: unknown; timeLimit?: unknown; remainingTimeSeconds?: unknown; question?: unknown; error?: unknown }
+    if (response.status === 409 && data.error === 'recently-served') return { kind: 'recent' }
+    if (!response.ok || !data.ok || (data.serveNonce !== null && typeof data.serveNonce !== 'string')
+      || (data.timeLimit !== null && (typeof data.timeLimit !== 'number' || !Number.isFinite(data.timeLimit)))) {
+      return { kind: 'temporary' }
+    }
+    const recovered = data.question
+    if (recovered !== undefined && (typeof recovered !== 'object' || recovered === null
+      || typeof (recovered as Question).id !== 'string'
+      || typeof (recovered as Question).stem !== 'string'
+      || !Array.isArray((recovered as Question).options)
+      || !(recovered as Question).options.every((option) => typeof option === 'string'))) {
+      return { kind: 'temporary' }
+    }
+    const remaining = data.remainingTimeSeconds === undefined ? data.timeLimit : data.remainingTimeSeconds
+    if (remaining !== null && (typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0)) {
+      return { kind: 'temporary' }
+    }
+    return { kind: 'ready', nonce: data.serveNonce, timeLimit: data.timeLimit,
+      question: recovered === undefined ? null : recovered as Question,
+      visibleSeconds: remaining === null ? null
+        : visibleSecondsAfterServe(remaining as number, Date.now() - requestedAt) }
+  } catch {
+    return { kind: 'temporary' }
+  }
 }
 
 export default function Quiz() {
@@ -39,6 +77,8 @@ export default function Quiz() {
   const [poolError, setPoolError] = useState<'shortage' | 'temporary' | null>(null)
   const [poolRetryKey, setPoolRetryKey] = useState(0)
   const [q, setQ] = useState<Question | null>(null)
+  const [serveNonce, setServeNonce] = useState<string | null>(null)
+  const [serveReady, setServeReady] = useState(false)
   const [index, setIndex] = useState(0)
   // Both difficulty and streak are now a single `LeverState` (lib/game/engine.ts),
   // read and advanced only through resolveLever/advanceLeverState -- see the
@@ -60,6 +100,8 @@ export default function Quiz() {
   // True between firing the /api/answer request and getting its response, so a
   // second click (or the timeout timer) can't double-submit.
   const [submitting, setSubmitting] = useState(false)
+  const [nextLoading, setNextLoading] = useState(false)
+  const [nextError, setNextError] = useState(false)
   const [round, setRound] = useState<RoundTally>({
     net: 0, potential: 0, correct: 0, wrong: 0, answered: 0, peakDifficulty: START_DIFFICULTY, bestTimeMs: null,
   })
@@ -106,6 +148,9 @@ export default function Quiz() {
   // Fetch the question pool (AI-generated from Neon, else seed) and initialise the round.
   useEffect(() => {
     if (!config) return
+    setServeReady(false)
+    setServeNonce(null)
+    setQ(null)
     let cancelled = false
     ;(async () => {
       let p: Question[]
@@ -150,23 +195,52 @@ export default function Quiz() {
       const startState = initialLeverState(config)
       const { difficulty: startDiff, timeLimit: startLimit } = resolveLever(config, startState)
       usedRef.current = new Set()
-      const first = pickQuestion(p, startDiff, usedRef.current)
-      if (first) usedRef.current.add(first.question.id)
+      let first = pickQuestion(p, startDiff, usedRef.current)
+      let firstServe: QuizServe | null = null
+      while (first) {
+        usedRef.current.add(first.question.id)
+        firstServe = await requestQuizServe(first.question.id, quizGameId(config.mode), sessionId, roundNo)
+        if (cancelled) return
+        if (firstServe.kind === 'ready' && firstServe.question) {
+          usedRef.current.delete(first.question.id)
+          first = { question: firstServe.question, difficultyHonored: false }
+          usedRef.current.add(first.question.id)
+        }
+        if (firstServe.kind === 'ready' && firstServe.nonce !== null
+          && (firstServe.timeLimit !== null) !== (config.lever === 'time')) {
+          setPoolError('temporary')
+          return
+        }
+        if (firstServe.kind === 'ready' && firstServe.timeLimit !== null
+          && firstServe.visibleSeconds === 0) {
+          setPoolError('temporary')
+          return
+        }
+        if (firstServe.kind === 'ready') break
+        if (firstServe.kind === 'temporary') { setPoolError('temporary'); return }
+        first = pickQuestion(p, startDiff, usedRef.current)
+      }
+      if (!first || firstServe?.kind !== 'ready') { setPoolError('shortage'); return }
       // time_limit is only meaningful (and only logged) for the time lever --
       // resolveLever always returns a number, so the null-out here is a logging
       // convention (db/schema.sql), not a re-decision of which lever is active.
-      limitRef.current = config.lever === 'time' ? startLimit : null
-      setPool(p)
+      const servedStartLimit = firstServe.nonce !== null && firstServe.timeLimit !== null
+        ? firstServe.timeLimit : startLimit
+      limitRef.current = config.lever === 'time' ? servedStartLimit : null
+      setPool(firstServe.question && !p.some((item) => item.id === firstServe.question?.id)
+        ? [firstServe.question, ...p] : p)
       setLeverState(startState)
       setIndex(0)
       setRound({ net: 0, potential: 0, correct: 0, wrong: 0, answered: 0, peakDifficulty: startDiff, bestTimeMs: null })
       setQ(first?.question ?? null)
+      setServeNonce(firstServe.nonce)
+      setServeReady(true)
       setDifficultyHonored(first?.difficultyHonored ?? false)
       setPicked(null)
       setFeedback('none')
       setCorrectIndex(null)
       setLastDelta(0)
-      setTimeLeft(startLimit)
+      setTimeLeft(firstServe.visibleSeconds ?? servedStartLimit)
       qStartRef.current = Date.now()
       emit({ event_type: 'round_start', game_type: quizGameId(config.mode), mode: config.mode, lever: config.lever, round: roundNo, difficulty_level: startDiff })
     })()
@@ -186,7 +260,7 @@ export default function Quiz() {
   // place. `selected` is null for a time-pressure timeout (no option chosen), which
   // /api/answer scores as wrong without treating it as a validation error.
   async function commit(selected: number | null) {
-    if (feedback !== 'none' || commitGuardRef.current || !config || !q) return
+    if (feedback !== 'none' || commitGuardRef.current || !config || !q || !serveReady) return
     commitGuardRef.current = true
     // Stop the countdown the instant a commit starts, not just when the effect
     // cleanup eventually runs on the next render -- see the guard comment
@@ -205,6 +279,7 @@ export default function Quiz() {
           // to null out attribution (package Q1 FIX 6, mirrors /api/events).
           client_student_id: studentId ?? undefined,
           item_id: q.id,
+          serve_nonce: serveNonce,
           selected,
           game_type: quizGameId(config.mode),
           mode: config.mode,
@@ -252,7 +327,7 @@ export default function Quiz() {
 
   // Timer (time-pressure mode). Timeout = wrong answer.
   useEffect(() => {
-    if (!config || config.lever !== 'time' || feedback !== 'none' || !q) return
+    if (!config || config.lever !== 'time' || feedback !== 'none' || !q || !serveReady) return
     const iv = setInterval(() => {
       // Belt-and-suspenders on top of the ref guard inside commit(): if a
       // manual answer is already in flight, never queue a fabricated timeout
@@ -269,35 +344,70 @@ export default function Quiz() {
       if (timerRef.current === iv) timerRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config, feedback, q])
+  }, [config, feedback, q, serveReady])
 
   function handleAnswer(i: number) {
-    if (feedback !== 'none' || commitGuardRef.current || !q) return
+    if (feedback !== 'none' || commitGuardRef.current || !q || !serveReady) return
     setPicked(i)
     void commit(i)
   }
 
-  function next() {
-    if (!config) return
+  async function next() {
+    if (!config || nextLoading) return
     const nextIndex = index + 1
     if (nextIndex >= total) return finish()
+    setNextLoading(true)
+    setNextError(false)
     // Change 1: next question's difficulty + time limit both come from the
     // resolver, not a re-implemented `config.lever === 'adaptive' ? ... : ...`.
     const { difficulty: targetDiff, timeLimit } = resolveLever(config, leverState)
-    const nq = pickQuestion(pool, targetDiff, usedRef.current)
-    if (!nq) return finish()
-    usedRef.current.add(nq.question.id)
+    let nq = pickQuestion(pool, targetDiff, usedRef.current)
+    let served: QuizServe | null = null
+    while (nq) {
+      usedRef.current.add(nq.question.id)
+      served = await requestQuizServe(nq.question.id, quizGameId(config.mode), sessionId, roundNo)
+      if (served.kind === 'ready' && served.question) {
+        usedRef.current.delete(nq.question.id)
+        nq = { question: served.question, difficultyHonored: false }
+        usedRef.current.add(nq.question.id)
+      }
+      if (served.kind === 'ready' && served.nonce !== null
+        && (served.timeLimit !== null) !== (config.lever === 'time')) {
+        setNextError(true)
+        setNextLoading(false)
+        return
+      }
+      if (served.kind === 'ready' && served.timeLimit !== null && served.visibleSeconds === 0) {
+        setNextError(true)
+        setNextLoading(false)
+        return
+      }
+      if (served.kind === 'ready') break
+      if (served.kind === 'temporary') {
+        usedRef.current.delete(nq.question.id)
+        setNextError(true)
+        setNextLoading(false)
+        return
+      }
+      nq = pickQuestion(pool, targetDiff, usedRef.current)
+    }
+    if (!nq || served?.kind !== 'ready') { setNextLoading(false); return finish() }
     // time_limit null-out is the same logging convention as the round-start site above.
-    limitRef.current = isTime ? timeLimit : null
+    const servedTimeLimit = served.nonce !== null && served.timeLimit !== null
+      ? served.timeLimit : timeLimit
+    limitRef.current = isTime ? servedTimeLimit : null
     setQ(nq.question)
+    setServeNonce(served.nonce)
+    setServeReady(true)
     setDifficultyHonored(nq.difficultyHonored)
     setIndex(nextIndex)
     setPicked(null)
     setFeedback('none')
     setCorrectIndex(null)
     setLastDelta(0)
-    setTimeLeft(timeLimit)
+    setTimeLeft(served.visibleSeconds ?? servedTimeLimit)
     qStartRef.current = Date.now()
+    setNextLoading(false)
   }
 
   function finish() {
@@ -456,10 +566,11 @@ export default function Quiz() {
                   : (picked === -1 ? `⏱ Time up! ${lastDelta < 0 ? `−${Math.abs(lastDelta)}` : lastDelta}` : `❌ Wrong ${lastDelta < 0 ? `−${Math.abs(lastDelta)}` : lastDelta}`)}
               </p>
             </div>
-            <button onClick={next} className="w-full group relative overflow-hidden rounded-xl bg-gradient-to-r from-blue-600 to-cyan-600 p-1 shadow-lg hover:shadow-2xl transition-all duration-300">
+            {nextError && <p role="alert" className="text-center text-sm text-red-200">The next question is temporarily unavailable. Try again.</p>}
+            <button onClick={() => { void next() }} disabled={nextLoading} className="w-full group relative overflow-hidden rounded-xl bg-gradient-to-r from-blue-600 to-cyan-600 p-1 shadow-lg hover:shadow-2xl transition-all duration-300 disabled:opacity-50">
               <div className="absolute inset-0 bg-gradient-to-r from-blue-500 to-cyan-500 opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
               <div className="relative bg-gradient-to-r from-blue-600 to-cyan-600 rounded-lg px-6 py-3">
-                <p className="font-black text-white text-center">{index === total - 1 ? 'See Results' : 'Next Question'}</p>
+                <p className="font-black text-white text-center">{nextLoading ? 'Preparing question…' : index === total - 1 ? 'See Results' : 'Next Question'}</p>
               </div>
             </button>
           </div>

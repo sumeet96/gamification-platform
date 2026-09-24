@@ -6,13 +6,16 @@ import GlassPanel from '@/components/GlassPanel'
 import {
   addRosterEntries,
   removeRosterEntry,
+  assignMissingRosterSections,
   type AddRosterState,
   type RemoveRosterState,
+  type AssignSectionState,
 } from './roster-actions'
 import type { RosterRejection } from '@/lib/identity/roll-number'
 
 const initialAddState: AddRosterState = { success: false }
 const initialRemoveState: RemoveRosterState = { success: false }
+const initialAssignState: AssignSectionState = { success: false }
 
 function reasonText(reason: RosterRejection['reason']): string {
   switch (reason) {
@@ -50,16 +53,21 @@ export default function RosterForm({ courseId }: { courseId: number }) {
     <GlassPanel className="p-6">
       <h2 className="text-xl font-bold text-white mb-4">Add Students</h2>
       <p className="text-sm text-slate-400 mb-4">
-        Paste one roll number per line. A name column is optional, separated by a tab or
-        comma, roll-first or name-first — it is detected automatically.
+        Paste one roll number and full name per line, separated by a tab or comma.
+        Add each class section separately so timer assignment can be balanced within it.
       </p>
 
       <form action={formAction} className="space-y-4">
         <input type="hidden" name="courseId" value={courseId} />
+        <label className="block text-sm text-slate-300">
+          Class section
+          <input name="section" maxLength={64} required placeholder="Section A"
+            className="mt-2 w-full bg-slate-900/50 border border-slate-700/50 rounded-lg px-4 py-3 text-white" />
+        </label>
         <textarea
           name="paste"
           rows={12}
-          placeholder={'G25111\nG25112, Asha Menon'}
+          placeholder={'G25111, Asha Menon\nG25112, Ravi Shah'}
           className="w-full bg-slate-900/50 border border-slate-700/50 rounded-lg px-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 focus:ring-1 focus:ring-emerald-500/50 outline-none transition-all font-mono text-sm"
           required
         />
@@ -101,6 +109,46 @@ export default function RosterForm({ courseId }: { courseId: number }) {
       )}
     </GlassPanel>
   )
+}
+
+/** Fill blank sections without moving a student already drawn into a live
+ * timer arm between assignment strata. */
+export function AssignMissingSectionsForm({ courseId }: { courseId: number }) {
+  const [state, formAction] = useFormState(assignMissingRosterSections, initialAssignState)
+  return (
+    <GlassPanel className="p-6 mt-6">
+      <h2 className="text-xl font-bold text-white mb-3">Fill missing sections</h2>
+      <p className="text-sm text-slate-400 mb-4">
+        Paste existing roll numbers, one per line. This fills blank sections only.
+        Claimed accounts with a timer-arm assignment are skipped.
+      </p>
+      <form action={formAction} className="space-y-4">
+        <input type="hidden" name="courseId" value={courseId} />
+        <label className="block text-sm text-slate-300">
+          Class section
+          <input name="section" maxLength={64} required placeholder="Section A"
+            className="mt-2 w-full bg-slate-900/50 border border-slate-700/50 rounded-lg px-4 py-3 text-white" />
+        </label>
+        <textarea name="paste" rows={8} required placeholder={'G25001\nG25002'}
+          className="w-full bg-slate-900/50 border border-slate-700/50 rounded-lg px-4 py-3 text-white placeholder-slate-500 focus:border-emerald-500/50 outline-none transition-all font-mono text-sm" />
+        <AssignSectionSubmitButton />
+      </form>
+      {state?.error && <p className="mt-4 text-sm text-red-300">{state.error}</p>}
+      {state?.success && <p className="mt-4 text-sm text-emerald-300">
+        {state.assigned} assigned; {state.skipped} already assigned, enrolled in a timer arm, or absent.
+        {state.skippedRolls && state.skippedRolls.length > 0 &&
+          <span className="block font-mono text-xs mt-1 break-all">{state.skippedRolls.join(', ')}</span>}
+      </p>}
+    </GlassPanel>
+  )
+}
+
+function AssignSectionSubmitButton() {
+  const { pending } = useFormStatus()
+  return <button type="submit" disabled={pending}
+    className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-2.5 px-4 rounded-lg disabled:opacity-50">
+    {pending ? 'Assigning...' : 'Fill blank sections'}
+  </button>
 }
 
 function RemoveSubmitButton() {

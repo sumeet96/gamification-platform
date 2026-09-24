@@ -52,7 +52,10 @@ export async function GET() {
       select count(*)::int as n
       from content_items ci
       join sources s on s.id = ci.source_id
-      where ci.kind = 'mcq' and s.course_id = ${courseId} and ci.retired_at is null and ci.reviewed_at is not null
+      join courses c on c.id = s.course_id
+      where ci.kind = 'mcq' and s.course_id = ${courseId}
+        and ci.content_release_id = c.active_content_release_id
+        and ci.retired_at is null and ci.reviewed_at is not null
     `) as Array<{ n: number }>
     return Response.json({ ok: true, count: rows[0]?.n ?? 0, source: 'db' })
   } catch (err) {

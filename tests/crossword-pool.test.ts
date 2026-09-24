@@ -21,6 +21,7 @@ import {
   shouldRetainLiveBoards,
   RETENTION_FLOOR,
   classifyLiveBoards,
+  selectedDeckSourceCap,
 } from '../scripts/lib/crossword-pool.mjs'
 
 type Candidate = { contentItemId: string; term: string; sourceId: string }
@@ -68,6 +69,62 @@ test('derived constants match the spec\'s §7.1 arithmetic', () => {
   assert.equal(MAX_PER_SOURCE, 6)
   assert.equal(MAX_REPEATS_PER_BOARD, 4)
   assert.equal(MIN_DISTINCT_SOURCES, 4)
+})
+
+test('selected-deck source caps follow the immutable-manifest policy', () => {
+  assert.equal(selectedDeckSourceCap(1), null)
+  assert.equal(selectedDeckSourceCap(2), 10)
+  assert.equal(selectedDeckSourceCap(3), 7)
+  assert.equal(selectedDeckSourceCap(4), 6)
+  assert.equal(selectedDeckSourceCap(9), 6)
+})
+
+test('selected-deck composition refuses a one-deck manifest before candidates can loosen the cap', () => {
+  const { boards, refusals } = partitionIntoBoards(
+    makePool({ BigData: 50 }), { seed: 42, selectedSourceCount: 1 }
+  )
+  assert.deepEqual(boards, [])
+  assert.equal(refusals[0].reason, 'insufficient-selected-sources')
+})
+
+test('two selected decks can fill a board but neither contributes more than ten entries', () => {
+  const { boards } = partitionIntoBoards(
+    makePool({ BigData: 30, Blockchain: 30 }), { seed: 42, selectedSourceCount: 2 }
+  )
+  assert.ok(boards.length > 0)
+  for (const board of boards as Candidate[][]) {
+    const counts = new Map<string, number>()
+    for (const item of board) counts.set(item.sourceId, (counts.get(item.sourceId) ?? 0) + 1)
+    assert.equal(counts.size, 2)
+    assert.ok(Math.max(...counts.values()) <= 10)
+  }
+})
+
+test('three selected decks use the seven-entry cap and require all three sources', () => {
+  const { boards } = partitionIntoBoards(
+    makePool({ BigData: 30, Blockchain: 30, Cloud: 30 }), { seed: 42, selectedSourceCount: 3 }
+  )
+  assert.ok(boards.length > 0)
+  for (const board of boards as Candidate[][]) {
+    const counts = new Map<string, number>()
+    for (const item of board) counts.set(item.sourceId, (counts.get(item.sourceId) ?? 0) + 1)
+    assert.equal(counts.size, 3)
+    assert.ok(Math.max(...counts.values()) <= 7)
+  }
+})
+
+test('four or more selected decks use the six-entry cap', () => {
+  const { boards } = partitionIntoBoards(
+    makePool({ BigData: 30, Blockchain: 30, Cloud: 30, Case: 30, Thoughtworks: 30 }),
+    { seed: 42, selectedSourceCount: 5 }
+  )
+  assert.ok(boards.length > 0)
+  for (const board of boards as Candidate[][]) {
+    const counts = new Map<string, number>()
+    for (const item of board) counts.set(item.sourceId, (counts.get(item.sourceId) ?? 0) + 1)
+    assert.ok(Math.max(...counts.values()) <= 6)
+    assert.ok(counts.size >= 4)
+  }
 })
 
 test('the live pool shape (46 terms, 4 sources) produces exactly 2 boards', () => {

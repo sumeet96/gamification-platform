@@ -16,6 +16,7 @@ import { GET as getMe } from '@/app/api/auth/me/route'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudentCourseId } from '@/lib/auth/current-student'
 import type { ExperimentalArm } from '@/lib/game/experimental-arm'
+import LeaderboardPanel from './leaderboard-panel'
 
 interface StatsOk {
   ok: true
@@ -287,6 +288,8 @@ export default async function DashboardPage() {
             </GlassPanel>
           </div>
         </section>
+
+        <LeaderboardPanel />
 
         {/* Games — the spine. Driven entirely by GAME_REGISTRY, never a hardcoded
             list, so a game added to the registry later needs no change here.

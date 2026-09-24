@@ -127,3 +127,34 @@ test('retireItem and submitReviews are also scoped by sources.uploaded_by and so
     `${ACTIONS}: submitReviews must scope both the approval and rejection branches by ` +
     `sources.uploaded_by and sources.course_id, found ${submitScopeOccurrences.length}`)
 })
+
+test('review mutations require a candidate release and reject the active release in their write statements', () => {
+  for (const name of ['retireItem', 'submitReviews', 'unapproveItems']) {
+    const fnStart = actionsSrc.indexOf(`export async function ${name}`)
+    const nextFn = actionsSrc.indexOf('\nexport ', fnStart + 1)
+    const fnSrc = actionsSrc.slice(fnStart, nextFn === -1 ? undefined : nextFn)
+
+    assert.ok(fnStart >= 0, `${ACTIONS}: must export ${name}`)
+    assert.match(fnSrc, /releaseId: string/,
+      `${ACTIONS}: ${name} must require an explicit candidate release id`)
+    assert.match(fnSrc, /ci\.content_release_id = \$\{releaseId\}/,
+      `${ACTIONS}: ${name} must bind each mutated item to that release`)
+    assert.match(fnSrc, /r\.status in \('candidate', 'generating', 'review', 'ready'\)/,
+      `${ACTIONS}: ${name} must only mutate a candidate-stage release`)
+    assert.match(fnSrc, /c\.active_content_release_id is distinct from r\.id/,
+      `${ACTIONS}: ${name} must exclude the active release in the mutation statement`)
+    assert.match(fnSrc, /c\.id = r\.course_id[\s\S]{0,180}?c\.instructor_id = \$\{instructor\.id\}/,
+      `${ACTIONS}: ${name} must prove the release course belongs to the current instructor`)
+  }
+})
+
+test('the page refuses explicit active or retired release selection and only mounts review actions for a candidate', () => {
+  assert.match(pageSrc, /const isReviewableCandidateRelease[\s\S]{0,220}?release\.id !== releaseOverview\.activeReleaseId/,
+    `${PAGE}: explicit review selection must exclude the current active release`)
+  assert.match(pageSrc, /\['review', 'ready', 'generating', 'candidate'\]\.includes\(release\.status\)/,
+    `${PAGE}: explicit review selection must allow only mutable candidate-stage releases`)
+  assert.match(pageSrc, /release\.id === releaseRequested && isReviewableCandidateRelease\(release\)/,
+    `${PAGE}: ?release must be validated with the active-release exclusion before it selects a queue`)
+  assert.match(pageSrc, /\{selectedReviewReleaseId \? \([\s\S]{0,380}?releaseId=\{selectedReviewReleaseId\}/,
+    `${PAGE}: review actions must only mount when a validated candidate release id exists`)
+})

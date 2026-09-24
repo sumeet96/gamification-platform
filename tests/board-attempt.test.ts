@@ -5,6 +5,8 @@ import {
   isBoardOrdinal,
   readBoardAttemptProgressSnapshot,
   readBoardAttemptScoringSnapshot,
+  isAttemptDeadlineExpired,
+  isAttemptTerminalExpired,
   validateBoardAttemptBinding,
   validateBoardProgressAgainstAttempt,
   type BoardAttempt,
@@ -29,6 +31,7 @@ const attempt: BoardAttempt = {
   anchorNonce: 'nonce-1', mode: null, lever: null, difficultyLevel: null, timeLimit: null,
   scoringSnapshot: matchSnapshot, snapshotVersion: 1, currentProgressVersion: 0,
   tokenEventId: '11', serveEventId: '12', openedAt: new Date('2026-09-17T00:00:00Z'),
+  deadlineAt: null,
   expiresAt: new Date('2026-09-17T00:30:00Z'), lastActivityAt: new Date('2026-09-17T00:00:00Z'),
   state: 'open', terminalReason: null, terminalSource: null, terminalAt: null,
   completionEventId: null, roundStopEventId: null,
@@ -47,6 +50,19 @@ test('scoring snapshots validate complete server-only answer material', () => {
   assert.equal(readBoardAttemptScoringSnapshot({ ...matchSnapshot, gameType: 'crossword' }), null)
   assert.equal(readBoardAttemptScoringSnapshot({ ...matchSnapshot, pairs: [{ itemId: 'i1' }] }), null)
   assert.equal(readBoardAttemptScoringSnapshot({ ...matchSnapshot, schemaVersion: 2 }), null)
+})
+
+test('crossword snapshots preserve a null timer window for timer-off attempts', () => {
+  const crossword = {
+    schemaVersion: 1, gameType: 'crossword', boardId: 'board-1', width: 3, height: 1,
+    entries: [{ contentItemId: 'i1', clue: 'First', x: 0, y: 0, direction: 'H', answer: 'CAT', ordinal: 1 }],
+    points: { kind: 'grid', perEntry: 10, perWrong: -5, perfectBonus: 10,
+      softCheckBudget: 3, hardCheckBudget: 3, perUnusedCheck: 2, maxTimeBonus: 20 },
+    timeWindowSeconds: null,
+  }
+  assert.deepEqual(readBoardAttemptScoringSnapshot(crossword), crossword)
+  assert.deepEqual(readBoardAttemptScoringSnapshot({ ...crossword, timeWindowSeconds: 90 }),
+    { ...crossword, timeWindowSeconds: 90 })
 })
 
 test('progress snapshots accept removals but reject malformed cells and versions', () => {
@@ -90,6 +106,14 @@ test('fixed expiry uses the persisted deadline', () => {
   assert.equal(isAttemptExpired(attempt, new Date('2026-09-17T00:29:59Z')), false)
   assert.equal(isAttemptExpired(attempt, new Date('2026-09-17T00:30:00Z')), true)
   assert.equal(isAttemptExpired(attempt, new Date('2026-09-17T01:00:00Z')), true)
+})
+
+test('a timed attempt has an immutable scoring deadline before its stale lifecycle expiry', () => {
+  const timed = { ...attempt, deadlineAt: new Date('2026-09-17T00:03:00Z') }
+  assert.equal(isAttemptDeadlineExpired(timed, new Date('2026-09-17T00:02:59Z')), false)
+  assert.equal(isAttemptDeadlineExpired(timed, new Date('2026-09-17T00:03:00Z')), true)
+  assert.equal(isAttemptTerminalExpired(timed, new Date('2026-09-17T00:03:00Z')), true)
+  assert.equal(isAttemptTerminalExpired(attempt, new Date('2026-09-17T00:03:00Z')), false, 'time-off keeps the 30-minute stale expiry')
 })
 
 test('match progress is constrained to the served items and term bag', () => {

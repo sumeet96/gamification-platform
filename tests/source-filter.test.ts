@@ -53,14 +53,13 @@ test('a non-string source value is not passed to the ownership query', () => {
     `so a repeated ?source= key cannot reach the DB query or crash the page`)
 })
 
-test('an unfiltered fallback query exists for when the filter does not apply', () => {
+test('an unfiltered fallback query keeps course ownership and release scope', () => {
   // Updated for the instructor+course scoping join (db/027): the bare
   // `where retired_at is null and reviewed_at is null` shape gained a `ci.`
   // alias and a `sources` join, but the unfiltered branch itself -- the one
   // that must still run when ?source= doesn't apply -- must still be there.
-  assert.match(src, /where ci\.retired_at is null and ci\.reviewed_at is null\s*\n\s*and s\.uploaded_by = \$\{instructor\.id\} and s\.course_id = \$\{courseId\}\s*\n\s*order by ci\.created_at desc/,
-    `${PAGE} must keep an unfiltered content_items query as the fallback path -- ` +
-    `a stale or invalid ?source= must render the normal queue, never throw`)
+  assert.match(src, /where ci\.retired_at is null and ci\.reviewed_at is null\s*\n\s*and s\.uploaded_by = \$\{instructor\.id\} and s\.course_id = \$\{courseId\}\s*\n\s*and \(\$\{reviewFilterReleaseId\}::text is null or ci\.content_release_id = \$\{reviewFilterReleaseId\}::text\)\s*\n\s*order by ci\.created_at desc/,
+    `${PAGE} must keep an unfiltered content_items query with course and selected-release scope`)
 })
 
 test('an ignored source filter renders a note rather than diverting the page', () => {

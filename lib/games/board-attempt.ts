@@ -53,7 +53,7 @@ export interface CrosswordAttemptScoringSnapshot {
   }>
   points: GridPoints
   /** The fixed serve-time bonus window, in seconds. */
-  timeWindowSeconds: number
+  timeWindowSeconds: number | null
 }
 
 export type BoardAttemptScoringSnapshot =
@@ -112,6 +112,8 @@ export interface BoardAttempt {
   tokenEventId: string
   serveEventId: string
   openedAt: Date
+  /** Timed-game scoring cutoff, distinct from the stale-attempt lifecycle expiry. */
+  deadlineAt: Date | null
   expiresAt: Date
   lastActivityAt: Date
   state: BoardAttemptState
@@ -163,6 +165,7 @@ type AttemptRow = {
   token_event_id: string | number
   serve_event_id: string | number
   opened_at: Date | string
+  deadline_at: Date | string | null
   expires_at: Date | string
   last_activity_at: Date | string
   state: BoardAttemptState
@@ -176,7 +179,7 @@ type AttemptRow = {
 const ATTEMPT_COLUMNS = `id, student_id, course_id, session_id, game_type, client_round, board_ordinal,
   board_id, served_item_ids, shuffle_seed, current_token_nonce, anchor_nonce, mode, lever,
   difficulty_level, time_limit, scoring_snapshot, snapshot_version, current_progress_version,
-  token_event_id, serve_event_id, opened_at, expires_at, last_activity_at, state, terminal_reason,
+  token_event_id, serve_event_id, opened_at, deadline_at, expires_at, last_activity_at, state, terminal_reason,
   terminal_source, terminal_at, completion_event_id, round_stop_event_id`
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -243,7 +246,7 @@ export function readBoardAttemptScoringSnapshot(value: unknown): BoardAttemptSco
   if (value.gameType === 'crossword') {
     if (typeof value.boardId !== 'string' || !isFiniteInteger(value.width, 1) || !isFiniteInteger(value.height, 1)
       || !Array.isArray(value.entries) || !isGridPoints(value.points)
-      || !isFiniteInteger(value.timeWindowSeconds, 0)) return null
+      || (value.timeWindowSeconds !== null && !isFiniteInteger(value.timeWindowSeconds, 0))) return null
     const entries: CrosswordAttemptScoringSnapshot['entries'] = []
     for (const rawEntry of value.entries) {
       if (!isRecord(rawEntry) || typeof rawEntry.contentItemId !== 'string' || typeof rawEntry.clue !== 'string'
@@ -315,10 +318,11 @@ function rowToAttempt(row: AttemptRow): BoardAttempt | null {
   if (!isFiniteInteger(row.client_round, 1) || !isFiniteInteger(row.board_ordinal, 1)
     || row.snapshot_version !== 1 || !isFiniteInteger(row.current_progress_version, 0)) return null
   const openedAt = new Date(row.opened_at)
+  const deadlineAt = row.deadline_at === null ? null : new Date(row.deadline_at)
   const expiresAt = new Date(row.expires_at)
   const lastActivityAt = new Date(row.last_activity_at)
   const terminalAt = row.terminal_at === null ? null : new Date(row.terminal_at)
-  if ([openedAt, expiresAt, lastActivityAt, ...(terminalAt ? [terminalAt] : [])]
+  if ([openedAt, ...(deadlineAt ? [deadlineAt] : []), expiresAt, lastActivityAt, ...(terminalAt ? [terminalAt] : [])]
     .some((date) => Number.isNaN(date.getTime()))) return null
   return {
     id: row.id, studentId: row.student_id, courseId: String(row.course_id), sessionId: row.session_id,
@@ -329,7 +333,7 @@ function rowToAttempt(row: AttemptRow): BoardAttempt | null {
     mode: row.mode, lever: row.lever, difficultyLevel: row.difficulty_level, timeLimit: row.time_limit,
     scoringSnapshot, snapshotVersion: 1, currentProgressVersion: row.current_progress_version,
     tokenEventId: String(row.token_event_id), serveEventId: String(row.serve_event_id),
-    openedAt, expiresAt, lastActivityAt, state: row.state, terminalReason: row.terminal_reason,
+    openedAt, deadlineAt, expiresAt, lastActivityAt, state: row.state, terminalReason: row.terminal_reason,
     terminalSource: row.terminal_source, terminalAt,
     completionEventId: row.completion_event_id === null ? null : String(row.completion_event_id),
     roundStopEventId: row.round_stop_event_id === null ? null : String(row.round_stop_event_id),
@@ -344,6 +348,16 @@ export function isBoardOrdinal(value: string | null): value is string {
 
 export function isAttemptExpired(attempt: Pick<BoardAttempt, 'expiresAt'>, now = new Date()): boolean {
   return attempt.expiresAt.getTime() <= now.getTime()
+}
+
+/** The scoring deadline is set once by the serving transaction. It is separate
+ * from `expiresAt`, which remains the longer stale-attempt lifecycle limit. */
+export function isAttemptDeadlineExpired(attempt: Pick<BoardAttempt, 'deadlineAt'>, now = new Date()): boolean {
+  return attempt.deadlineAt !== null && attempt.deadlineAt.getTime() <= now.getTime()
+}
+
+export function isAttemptTerminalExpired(attempt: Pick<BoardAttempt, 'deadlineAt' | 'expiresAt'>, now = new Date()): boolean {
+  return isAttemptExpired(attempt, now) || isAttemptDeadlineExpired(attempt, now)
 }
 
 export function validateBoardAttemptBinding(attempt: BoardAttempt, binding: BoardAttemptBinding): boolean {
@@ -424,8 +438,8 @@ export async function loadCurrentBoardAttempt(sql: Sql, input: {
 export async function loadExpiredBoardAttempts(sql: Sql, limit = 20): Promise<BoardAttempt[]> {
   const rows = await sql.query(`
     select ${ATTEMPT_COLUMNS} from board_attempts
-    where state='open' and expires_at <= now()
-    order by expires_at asc limit $1
+    where state='open' and (expires_at <= now() or deadline_at <= now())
+    order by least(expires_at, coalesce(deadline_at, expires_at)) asc limit $1
   `, [limit]) as AttemptRow[]
   return rows.map(rowToAttempt).filter((attempt): attempt is BoardAttempt => attempt !== null)
 }
@@ -460,6 +474,8 @@ export async function createBoardAttempt(sql: Sql, input: {
   lever?: EventLever | null
   difficultyLevel?: number | null
   timeLimit?: number | null
+  /** Server-owned scoring cutoff. `timeLimit` alone is metadata for games such as Crossword. */
+  deadlineInSeconds?: number | null
   expiresInSeconds?: number
 }): Promise<BoardAttempt | null> {
   const snapshot = readBoardAttemptScoringSnapshot(input.scoringSnapshot)
@@ -471,6 +487,9 @@ export async function createBoardAttempt(sql: Sql, input: {
     || !Number.isSafeInteger(input.boardOrdinal) || input.boardOrdinal < 1 || input.boardOrdinal > 2_147_483_647) return null
   const expiresInSeconds = input.expiresInSeconds ?? 30 * 60
   if (!Number.isSafeInteger(expiresInSeconds) || expiresInSeconds < 1 || expiresInSeconds > 86_400) return null
+  const deadlineInSeconds = input.deadlineInSeconds ?? null
+  if (deadlineInSeconds !== null
+    && (!Number.isSafeInteger(deadlineInSeconds) || deadlineInSeconds < 1 || deadlineInSeconds > 86_400)) return null
 
   const id = randomUUID()
   const nonce = randomBytes(16).toString('base64url')
@@ -482,9 +501,10 @@ export async function createBoardAttempt(sql: Sql, input: {
       insert into board_attempts
         (id, student_id, course_id, session_id, game_type, client_round, board_ordinal, board_id,
          served_item_ids, scoring_snapshot, snapshot_version, shuffle_seed, current_token_nonce,
-         anchor_nonce, mode, lever, difficulty_level, time_limit, expires_at,
+         anchor_nonce, mode, lever, difficulty_level, time_limit, deadline_at, expires_at,
          token_event_id, serve_event_id)
       values ($1,$2,$3,$4,$5,$6,$7,$8,$9::text[],$10::jsonb,1,$11,$12,$12,$13,$14,$15,$16,
+              case when $18::int is null then null else now() + make_interval(secs => $18) end,
               now() + make_interval(secs => $17),
               (select token_event_id from event_ids), (select serve_event_id from event_ids))
       on conflict do nothing
@@ -517,7 +537,7 @@ export async function createBoardAttempt(sql: Sql, input: {
     id, input.studentId, input.courseId, input.sessionId, input.gameType, input.round,
     input.boardOrdinal, input.boardId, [...input.itemIds].sort(), JSON.stringify(snapshot),
     input.shuffleSeed ?? null, nonce, input.mode ?? null, input.lever ?? null,
-    input.difficultyLevel ?? null, input.timeLimit ?? null, expiresInSeconds,
+    input.difficultyLevel ?? null, input.timeLimit ?? null, expiresInSeconds, deadlineInSeconds,
   ]) as AttemptRow[]
   if (inserted[0]) return rowToAttempt(inserted[0])
 
@@ -566,6 +586,7 @@ export async function acknowledgeBoardProgress(sql: Sql, input: BoardAttemptBind
       set current_progress_version=$8, last_activity_at=now()
       where id=$1 and student_id=$2 and course_id=$3 and game_type=$4
         and current_token_nonce=$5 and state='open' and expires_at > now()
+        and (deadline_at is null or deadline_at > now())
         and board_id is not distinct from $6 and served_item_ids=$7::text[]
         and current_progress_version=$8-1
         and $9::jsonb ->> 'gameType' = game_type

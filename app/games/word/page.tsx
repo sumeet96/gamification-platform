@@ -6,6 +6,7 @@ import {
   ChevronLeft, Check, X, Clock, Brain, Trophy, Zap, ArrowRight, Sparkles, Type, Lightbulb, AlertTriangle,
 } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
+import { visibleSecondsAfterServe } from '@/lib/game/serve-timer'
 import { useExperimentalArm } from '@/lib/game/use-experimental-arm'
 import {
   roundLength,
@@ -160,10 +161,12 @@ export default function WordGame() {
     const { difficulty, timeLimit } = resolveLever(cfg, state, 'item')
     try {
       const params = new URLSearchParams({ difficulty: String(difficulty), session_id: sessionId, round: String(round) })
+      const requestedAt = Date.now()
       const res = await fetch(`/api/word/question?${params.toString()}`)
       const data = await res.json() as {
         ok?: unknown; error?: unknown; retryable?: unknown
         itemId?: unknown; clue?: unknown; options?: unknown; token?: unknown; difficultyHonored?: unknown
+        timeLimit?: unknown; remainingTimeSeconds?: unknown
       }
       if (seq !== serveSeqRef.current) return // superseded by a newer serve -- never apply a stale response
       const successPayloadValid = isWordServePayload(data)
@@ -225,6 +228,37 @@ export default function WordGame() {
         setPhase('setup')
         return
       }
+      const serverTimeLimit = typeof data.timeLimit === 'number' && Number.isFinite(data.timeLimit)
+        && data.timeLimit > 0 ? data.timeLimit : null
+      if ((serverTimeLimit !== null) !== (cfg.lever === 'time')) {
+        setQuestion(null)
+        setQuestionError('The timer could not be verified. Your round is safe -- please retry.')
+        setPhase('loadError')
+        return
+      }
+      const serverRemaining = data.remainingTimeSeconds === undefined
+        ? serverTimeLimit : data.remainingTimeSeconds
+      if (serverTimeLimit === null && serverRemaining !== null) {
+        setQuestion(null)
+        setQuestionError('The timer could not be verified. Your round is safe -- please retry.')
+        setPhase('loadError')
+        return
+      }
+      if (serverTimeLimit !== null && (typeof serverRemaining !== 'number'
+        || !Number.isFinite(serverRemaining) || serverRemaining < 0)) {
+        setQuestion(null)
+        setQuestionError('The timer could not be verified. Your round is safe -- please retry.')
+        setPhase('loadError')
+        return
+      }
+      const visibleTime = serverTimeLimit === null ? null
+        : visibleSecondsAfterServe(serverRemaining as number, Date.now() - requestedAt)
+      if (visibleTime === 0) {
+        setQuestion(null)
+        setQuestionError('The question arrived too late to play fairly. Please retry.')
+        setPhase('loadError')
+        return
+      }
       pendingServeRef.current = null
       setQuestion({
         itemId: data.itemId as string,
@@ -242,8 +276,8 @@ export default function WordGame() {
       setLastDelta(0)
       // time_limit is only meaningful (and only logged) for the time lever --
       // same logging convention as quiz.
-      limitRef.current = cfg.lever === 'time' ? timeLimit : null
-      setTimeLeft(timeLimit)
+      limitRef.current = serverTimeLimit
+      setTimeLeft(visibleTime ?? timeLimit)
       qStartRef.current = Date.now()
       setPhase('playing')
     } catch (err) {

@@ -17,6 +17,7 @@ import { getGame, type BoardPoints } from '@/lib/games/registry'
 import { parseDifficultyHonored } from '@/lib/games/item-select'
 import { classifyServeResponse } from '@/lib/games/serve-response'
 import { isMatchServePayload } from '@/lib/games/serve-payload'
+import { visibleSecondsAfterServe } from '@/lib/game/serve-timer'
 
 const MATCH_GAME_ID = 'match'
 const MATCH_POINTS = getGame(MATCH_GAME_ID).points as BoardPoints
@@ -46,7 +47,7 @@ interface PairResult { itemId: string; correct: boolean; submitted: string | nul
 interface BankTile { id: string; term: string }
 interface ScoredBoard {
   total: number; correctCount: number; accrual: number; bonus: number; floor: number
-  net: number; potential: number; perfect: boolean; pairs: PairResult[]
+  net: number; potential: number; perfect: boolean; pairs: PairResult[]; timedOut?: boolean
 }
 
 // 'timedOut' (FIX 1): terminal state for a submit that failed BECAUSE the
@@ -157,9 +158,10 @@ export default function MatchGame() {
     // FIX 4: match is board-grained, not item-grained -- pass the 'board'
     // timing profile through the single lever chokepoint so the clock is
     // sized for six placements, not one MCQ.
-    const { difficulty, timeLimit } = resolveLever(cfg, state, 'board')
+    const { difficulty } = resolveLever(cfg, state, 'board')
     try {
       const params = new URLSearchParams({ difficulty: String(difficulty), mode: cfg.mode, session_id: sessionId, round: String(round), board_ordinal: String(boardOrdinal) })
+      const serveStartedAt = performance.now()
       const res = await fetch(`/api/match/board?${params.toString()}`)
       const data = await res.json() as {
         ok?: unknown; error?: unknown; retryable?: unknown
@@ -204,6 +206,10 @@ export default function MatchGame() {
       const restoredPlacements = data.placements as Record<string, string | null>
       if (!restoredPlacements || typeof restoredPlacements !== 'object') throw new Error('match board response missing placements')
       if (data.lever !== 'time' && data.lever !== 'none') throw new Error('match board response missing effective lever')
+      if (data.lever === 'time' && (typeof data.remainingTimeSeconds !== 'number' || !Number.isFinite(data.remainingTimeSeconds) || data.remainingTimeSeconds < 0)) {
+        throw new Error('match board response missing server countdown')
+      }
+      if (data.lever === 'none' && data.remainingTimeSeconds !== null) throw new Error('match timer-off board carried a countdown')
       setBoard({ clues, terms, boardToken, progressVersion, timeLimited: data.lever === 'time' })
       progressVersionRef.current = progressVersion
       placementQueueRef.current = Promise.resolve()
@@ -227,7 +233,9 @@ export default function MatchGame() {
       setBank(remainingTerms.map((term, i) => ({ id: `tile-${i}`, term })))
       setPlacements(restoredPlacements)
       setSelected(null)
-      setTimeLeft(typeof data.remainingTimeSeconds === 'number' ? data.remainingTimeSeconds : timeLimit)
+      setTimeLeft(data.lever === 'time'
+        ? visibleSecondsAfterServe(data.remainingTimeSeconds as number, performance.now() - serveStartedAt)
+        : 0)
       boardStartRef.current = Date.now()
       setPhase('playing')
     } catch (err) {
@@ -498,7 +506,9 @@ export default function MatchGame() {
         return
       }
       const result = data as ScoredBoard
-      const succeeded = boardSucceeded(result.correctCount, result.total)
+      // A timed-out board can contain correct placements for the research
+      // record, but cannot advance adaptivity or count as a board success.
+      const succeeded = !result.timedOut && boardSucceeded(result.correctCount, result.total)
       roundNetRef.current += result.net
       setScored(result)
       setRoundTotals((t) => ({

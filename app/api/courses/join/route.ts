@@ -2,8 +2,7 @@ import { NextResponse } from 'next/server'
 import { NeonDbError } from '@neondatabase/serverless'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent } from '@/lib/auth/current-student'
-import { assignExperimentalArm } from '@/lib/game/experimental-arm.server'
-import { assignComparisonArm } from '@/lib/game/comparison-arm.server'
+import { drawTimerTieBit } from '@/lib/game/experimental-arm.server'
 import { ACTIVE_COURSE_COOKIE, ACTIVE_COURSE_MAX_AGE_SECONDS } from '@/lib/auth/active-course'
 
 // POST /api/courses/join -- enroll an ALREADY REGISTERED student in a second
@@ -97,7 +96,9 @@ export async function POST(req: Request) {
   // is NOT the gate -- `claimed_by is null` inside the UPDATE below is, and a
   // concurrent claim can still race past this read and be caught there.
   const rosterRes = await sql`
-    select claimed_by is not null as claimed from course_roster
+    select claimed_by is not null as claimed,
+      section is not null and trim(section) <> '' and full_name is not null and trim(full_name) <> '' as ready
+    from course_roster
     where course_id = ${courseId} and roll_number = ${rollNumber}
   `
   if (rosterRes.length === 0) {
@@ -118,16 +119,13 @@ export async function POST(req: Request) {
       { status: 409 }
     )
   }
+  if (!rosterRes[0].ready) {
+    return NextResponse.json({ ok: false, error: `The class list needs a name and section for this roll number on ${courseName}. Ask the instructor to complete it.` }, { status: 409 })
+  }
 
-  // Independent draw per enrollment. The arm belongs to the (student, course)
-  // pair -- see lib/game/experimental-arm.ts -- so a student in two courses
-  // carries two independent assignments, and lib/auth/current-student.ts reads
-  // the one for whichever course is active.
-  const experimentalArm = assignExperimentalArm()
-  // Factor B (comparison_arm), drawn independently of experimentalArm above
-  // and independently of whatever this student's OTHER enrollment (if any)
-  // carries -- Factor B is per-enrollment, not per-student, same as Factor A.
-  const comparisonArm = assignComparisonArm()
+  // The DB balances the timer arms within this course's roster section. The
+  // cryptographic bit resolves a tie; comparison_arm remains NULL for new rows.
+  const tieBit = drawTimerTieBit()
 
   let rows
   try {
@@ -141,10 +139,12 @@ export async function POST(req: Request) {
         where course_id = ${courseId}
           and roll_number = ${rollNumber}
           and claimed_by is null
+          and section is not null and trim(section) <> ''
+          and full_name is not null and trim(full_name) <> ''
         returning roll_number
       )
       insert into course_enrollments (student_id, course_id, experimental_arm, comparison_arm)
-      select ${student.id}, ${courseId}, ${experimentalArm}, ${comparisonArm}
+      select ${student.id}, ${courseId}, assign_timer_arm_for_roster(${courseId}, claim.roll_number, ${tieBit}), null
       from claim
       returning student_id
     `

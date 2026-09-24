@@ -22,7 +22,7 @@ import {
 } from '../scripts/lib/crossword-author.mjs'
 // Pooled (subject-wide) board composition -- docs/architecture/pooled-crossword-boards.md work
 // package 5. Pure/no-DB module, already built and unit-tested (tests/crossword-pool.test.ts).
-import { partitionIntoBoards, shouldRetainLiveBoards, RETENTION_FLOOR, classifyLiveBoards } from '../scripts/lib/crossword-pool.mjs'
+import { partitionIntoBoards, selectedDeckSourceCap, shouldRetainLiveBoards, RETENTION_FLOOR, classifyLiveBoards } from '../scripts/lib/crossword-pool.mjs'
 import {
   buildProposalPrompt, PROPOSAL_SCHEMA, validateProposedGroup, computeDraftGroupId,
 } from '../scripts/lib/connections-propose.mjs'
@@ -87,22 +87,43 @@ app.post('/process', async (c) => {
   
   if (!sourceId) return c.json({ error: 'sourceId required' }, 400)
 
-  // We do not await this function! We return immediately to the client and let the processing happen in the background.
-  // Neon compute functions support this out of the box because the process stays alive.
-  // c.req.url is this request's own full URL -- passed through so processSource can derive the
-  // self-trigger URL for POST /boards without a new env var (the function does not reliably know
-  // CONTENTPROCESSOR_URL; see upload-actions.ts's own CONTENTPROCESSOR_URL fallback for why that
-  // variable is not a dependable source here either).
-  processSource(sourceId, c.req.url).catch(async (err) => {
-    console.error('Background processing failed for source:', sourceId, err)
-    try {
-      await pool.query(`UPDATE sources SET status = 'failed' WHERE id = $1`, [sourceId])
-    } catch (dbErr) {
-      console.error('Failed to update source status:', dbErr)
-    }
-  })
+  // The app already verified the PDF object with HeadObject before calling
+  // this endpoint. Upload registers a reusable deck; question generation is
+  // started only by an instructor-selected immutable release manifest.
+  const ready = await pool.query(
+    `update sources set status = 'ready' where id = $1 and status = 'processing' returning id`,
+    [sourceId]
+  )
+  if ((ready.rowCount ?? 0) !== 1) return c.json({ error: 'source is not awaiting upload confirmation' }, 409)
+  return c.json({ success: true, message: 'Deck is ready for selection' })
+})
 
-  return c.json({ success: true, message: 'Processing started in background' })
+// A release is created by the authenticated application transaction. This endpoint owns only the
+// compute-side claim: one current lease per course, a run-bound lease token, and generation from
+// the release's immutable manifest. It never accepts source ids from this request.
+app.post('/releases/generate', async (c) => {
+  const expected = process.env.CONTENTPROCESSOR_TOKEN || ''
+  if (expected.length === 0 || c.req.header('authorization') !== `Bearer ${expected}`) {
+    return c.json({ error: 'Unauthorized' }, 401)
+  }
+  const payload = await c.req.json<{ courseId?: string | number; releaseId?: string; runId?: string }>()
+  const courseId = String(payload.courseId ?? '')
+  const { releaseId, runId } = payload
+  if (!/^[1-9]\d*$/.test(courseId) || !releaseId || !runId) {
+    return c.json({ error: 'valid courseId, releaseId, and runId are required' }, 400)
+  }
+
+  const claim = await claimReleaseGeneration(courseId, releaseId, runId)
+  if (!claim.ok) return c.json({ error: claim.error }, claim.status)
+
+  try {
+    await runReleaseGeneration(claim.context)
+  } catch (err) {
+    console.error(`Release generation failed for ${claim.context.releaseId}:`, err)
+    await failReleaseGeneration(claim.context, String((err as Error)?.message ?? err))
+    return c.json({ success: false, releaseId, runId, error: 'Release generation failed' }, 500)
+  }
+  return c.json({ success: true, releaseId, runId, message: 'Release generation finished' })
 })
 
 // --- POST /boards: increment 5's second route -- builds the crossword board and Connections draft
@@ -164,20 +185,367 @@ app.post('/boards', async (c) => {
   return c.json({ success: true, message: 'Board building started in background' })
 })
 
-async function processSource(sourceId: string, requestUrl: string) {
+type ReleaseGenerationContext = {
+  courseId: string
+  releaseId: string
+  runId: string
+  leaseToken: string
+  selectedSourceIds: string[]
+}
+
+const RELEASE_LEASE_SECONDS = 20 * 60
+
+async function claimReleaseGeneration(courseId: string, releaseId: string, runId: string): Promise<
+  { ok: true; context: ReleaseGenerationContext } | { ok: false; status: 404 | 409; error: string }
+> {
+  const dbClient = await pool.connect()
+  const leaseToken = randomBytes(16).toString('hex')
+  try {
+    await dbClient.query('BEGIN')
+    const release = await dbClient.query(
+      `select id, course_id, status, selected_source_ids
+         from content_releases where id = $1 and course_id = $2 for update`,
+      [releaseId, courseId]
+    )
+    if (release.rows.length === 0) {
+      await dbClient.query('ROLLBACK')
+      return { ok: false, status: 404, error: 'release does not belong to this course' }
+    }
+    if (!['candidate', 'generating'].includes(release.rows[0].status)) {
+      await dbClient.query('ROLLBACK')
+      return { ok: false, status: 409, error: `release is ${release.rows[0].status}, not candidate` }
+    }
+    const selectedSourceIds = release.rows[0].selected_source_ids as string[]
+    if (!Array.isArray(selectedSourceIds) || selectedSourceIds.length === 0) {
+      await dbClient.query('ROLLBACK')
+      return { ok: false, status: 409, error: 'release has no immutable selected-source manifest' }
+    }
+    const run = await dbClient.query(
+      `update content_generation_runs
+          set status = 'running', lease_token = $4, started_at = coalesce(started_at, now()),
+              heartbeat_at = now(), lease_expires_at = now() + ($5::int * interval '1 second')
+        where id = $1 and release_id = $2 and course_id = $3 and status = 'queued'
+        returning id`,
+      [runId, releaseId, courseId, leaseToken, RELEASE_LEASE_SECONDS]
+    )
+    if ((run.rowCount ?? 0) === 0) {
+      await dbClient.query('ROLLBACK')
+      return { ok: false, status: 409, error: 'generation run is not queued for this release' }
+    }
+    const courseLease = await dbClient.query(
+      `insert into course_generation_leases
+         (course_id, generation_run_id, lease_token, acquired_at, heartbeat_at, expires_at)
+       values ($1, $2, $3, now(), now(), now() + ($4::int * interval '1 second'))
+       on conflict (course_id) do update
+         set generation_run_id = excluded.generation_run_id, lease_token = excluded.lease_token,
+             acquired_at = now(), heartbeat_at = now(), expires_at = excluded.expires_at,
+             released_at = null
+       where course_generation_leases.released_at is not null
+          or course_generation_leases.expires_at < now()
+       returning course_id`,
+      [courseId, runId, leaseToken, RELEASE_LEASE_SECONDS]
+    )
+    if ((courseLease.rowCount ?? 0) === 0) {
+      await dbClient.query('ROLLBACK')
+      return { ok: false, status: 409, error: 'another content release is generating for this course' }
+    }
+    await dbClient.query(
+      `update content_releases set status = 'generating', generation_started_at = coalesce(generation_started_at, now())
+        where id = $1 and course_id = $2`,
+      [releaseId, courseId]
+    )
+    await dbClient.query(
+      `update content_release_game_status set status = 'generating', updated_at = now()
+        where release_id = $1 and status = 'pending'`,
+      [releaseId]
+    )
+    await dbClient.query('COMMIT')
+    return { ok: true, context: { courseId, releaseId, runId, leaseToken, selectedSourceIds } }
+  } catch (err) {
+    await dbClient.query('ROLLBACK')
+    throw err
+  } finally {
+    dbClient.release()
+  }
+}
+
+async function releaseLeaseStillHeld(dbClient: import('pg').PoolClient, context: ReleaseGenerationContext): Promise<boolean> {
+  const result = await dbClient.query(
+    `select 1 from course_generation_leases l
+      join content_generation_runs r on r.id = l.generation_run_id and r.course_id = l.course_id
+     where l.course_id = $1 and l.generation_run_id = $2 and l.lease_token = $3
+       and l.released_at is null and l.expires_at >= now()
+       and r.release_id = $4 and r.lease_token = $3 and r.status = 'running'
+       for update of l`,
+    [context.courseId, context.runId, context.leaseToken, context.releaseId]
+  )
+  return (result.rowCount ?? 0) === 1
+}
+
+async function heartbeatReleaseLease(context: ReleaseGenerationContext): Promise<boolean> {
+  const result = await pool.query(
+     `with refreshed_run as (
+       update content_generation_runs set heartbeat_at = now(), lease_expires_at = now() + ($4::int * interval '1 second')
+        where id = $1 and course_id = $2 and lease_token = $3 and status = 'running'
+          and lease_expires_at >= now()
+        returning id
+     )
+     update course_generation_leases set heartbeat_at = now(), expires_at = now() + ($4::int * interval '1 second')
+      where course_id = $2 and generation_run_id = $1 and lease_token = $3 and released_at is null
+        and expires_at >= now()
+        and exists (select 1 from refreshed_run)
+      returning course_id`,
+    [context.runId, context.courseId, context.leaseToken, RELEASE_LEASE_SECONDS]
+  )
+  return (result.rowCount ?? 0) === 1
+}
+
+/**
+ * Renew the course-level release lease before a potentially slow generation stage.  The final
+ * ownership check still happens inside each writing transaction: this only prevents an active
+ * worker from losing its 20-minute lease while Gemini is processing a large source document.
+ */
+async function heartbeatReleaseStage(context: ReleaseGenerationContext | undefined, stage: string) {
+  if (context && !(await heartbeatReleaseLease(context))) {
+    throw new Error(`release generation lease was superseded before ${stage}`)
+  }
+}
+
+/** Compose only this release's newly generated terms. Candidate boards remain
+ * unservable until every member is reviewed and the release is published. */
+async function buildSelectedCrosswordStage(context: ReleaseGenerationContext): Promise<StageReport> {
+  const cap = selectedDeckSourceCap(context.selectedSourceIds.length)
+  if (cap === null) return { ok: false, report: { status: 'blocked', reason: 'select at least two decks' } }
+  const { rows } = await pool.query(
+    `select ci.id, ci.term, ci.clue, ci.page, ci.subject, ci.source_id
+       from content_items ci join sources s on s.id = ci.source_id
+      where ci.content_release_id = $1 and ci.source_id = any($2)
+        and s.course_id = $3 and ci.kind = 'term_definition'
+        and ci.retired_at is null and ci.page is not null
+        and ci.term is not null and trim(ci.term) <> ''
+        and ci.clue is not null and trim(ci.clue) <> ''
+      order by ci.id`,
+    [context.releaseId, context.selectedSourceIds, context.courseId]
+  )
+  const candidates = rows.map((row: any) => ({ contentItemId: row.id, term: row.term, sourceId: row.source_id }))
+  const { boards, refusals } = partitionIntoBoards(candidates, {
+    seed: seedFromSubject(context.releaseId), selectedSourceCount: context.selectedSourceIds.length,
+  })
+  if (boards.length === 0) return { ok: false, report: { status: 'pending-pool', candidateCount: rows.length, refusals } }
+
+  const rowsById = new Map<string, any>(rows.map((row: any) => [row.id, row]))
+  const sourceById = new Map<string, string>(rows.map((row: any) => [row.id, row.source_id]))
+  const subject = String(rows[0].subject)
+  const client = createClient('gemini', { model: process.env.GEMINI_MODEL })
+  const prepared: Array<{ board: any; entries: any[]; kept: number }> = []
+  const skipped: Array<{ index: number; reason: string }> = []
+  for (let index = 0; index < boards.length; index++) {
+    if (!(await heartbeatReleaseLease(context))) throw new Error('release lease expired during crossword composition')
+    const boardRows = boards[index].map((candidate: any) => rowsById.get(candidate.contentItemId))
+    let plan: any
+    try {
+      plan = buildPlacementPlan({ rows: boardRows, log: () => {} })
+      autoResolveCollisions(plan, { log: () => {} })
+      assignOrdinals(plan.resolvedEntries)
+      await mintClues({
+        entries: plan.resolvedEntries, rowsById, rowFragsById: plan.rowFragsById,
+        generateJSON: (args: any) => client.generateJSON(args),
+        reviewedEntryByItemId: new Map(), log: () => {},
+      })
+    } catch (error) {
+      skipped.push({ index, reason: String((error as Error)?.message ?? error) })
+      continue
+    }
+    const kept = plan.resolvedEntries.filter((entry: any) => entry.clueStatus === 'ok')
+    const bySource = new Map<string, number>()
+    for (const entry of kept) {
+      const source = sourceById.get(entry.contentItemId)!
+      bySource.set(source, (bySource.get(source) ?? 0) + 1)
+    }
+    if (kept.length < 6 || bySource.size < 2 || [...bySource.values()].some((count) => count > cap)) {
+      skipped.push({ index, reason: `final board has ${kept.length} entries from ${bySource.size} deck(s); cap is ${cap} per deck` })
+      continue
+    }
+    const { board, entries } = boardRowsFor({
+      sourceId: null, subject, scope: 'subject', width: plan.width,
+      height: plan.height, resolvedEntries: kept,
+    })
+    prepared.push({ board, entries, kept: kept.length })
+  }
+  if (prepared.length === 0) return { ok: false, report: { status: 'blocked', candidateCount: rows.length, skipped, refusals } }
+
+  const dbClient = await pool.connect()
+  try {
+    await dbClient.query('BEGIN')
+    if (!(await releaseLeaseStillHeld(dbClient, context))) {
+      await dbClient.query('ROLLBACK')
+      throw new Error('release lease was superseded before crossword commit')
+    }
+    for (const { board, entries } of prepared) {
+      await dbClient.query(
+        `insert into crossword_boards
+          (id, subject, source_id, width, height, scope, course_id, content_release_id)
+         values ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [board.id, board.subject, board.sourceId, board.width, board.height, board.scope,
+          context.courseId, context.releaseId]
+      )
+      for (const entry of entries) {
+        await dbClient.query(
+          `insert into crossword_entries
+            (board_id, content_item_id, fragment, x, y, direction, ordinal, clue)
+           values ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [board.id, entry.contentItemId, entry.fragment, entry.x, entry.y,
+            entry.direction, entry.ordinal, entry.clue]
+        )
+      }
+    }
+    await dbClient.query('COMMIT')
+  } catch (error) {
+    await dbClient.query('ROLLBACK')
+    throw error
+  } finally {
+    dbClient.release()
+  }
+  return { ok: true, report: { status: 'candidate-boards', boardCount: prepared.length,
+    entryCounts: prepared.map((item) => item.kept), skipped, refusals } }
+}
+
+async function runReleaseGeneration(context: ReleaseGenerationContext) {
+  for (const sourceId of context.selectedSourceIds) {
+    if (!(await heartbeatReleaseLease(context))) throw new Error('release generation lease was superseded')
+    await processSource(sourceId, context)
+  }
+  if (!(await heartbeatReleaseLease(context))) throw new Error('release generation lease was superseded before reporting')
+
+  const crossword = await buildSelectedCrosswordStage(context)
+  if (!(await heartbeatReleaseLease(context))) throw new Error('release generation lease was superseded after crossword composition')
+
+  // Connections proposals are candidate artifacts too: their group rows carry the release id, so
+  // the later board-authoring step cannot accidentally select a group from another release.
+  const connections = await buildConnectionsStage(context.selectedSourceIds[0], null, { release: context })
+  if (!connections.ok) throw new Error(`Connections proposal stage failed: ${connections.report.reason ?? connections.report.status}`)
+
+  const { rows: yieldRows } = await pool.query(
+    `select kind, count(*)::int as generated_count,
+            count(*) filter (where reviewed_at is not null)::int as reviewed_count
+       from content_items
+      where content_release_id = $1 and source_id = any($2)
+      group by kind`,
+    [context.releaseId, context.selectedSourceIds]
+  )
+  const counts = new Map<string, { generated: number; reviewed: number }>(
+    yieldRows.map((row: any) => [row.kind, { generated: row.generated_count, reviewed: row.reviewed_count }])
+  )
+  const mcq = counts.get('mcq') ?? { generated: 0, reviewed: 0 }
+  const terms = counts.get('term_definition') ?? { generated: 0, reviewed: 0 }
+  const crosswordBoards = crossword.ok ? Number(crossword.report.boardCount ?? 0) : 0
+  const connectionGroups = Number(connections.report.passed ?? 0)
+  const gameRows = [
+    { gameType: 'quiz-normal', count: mcq, status: mcq.generated > 0 ? 'review' : 'blocked', report: null },
+    { gameType: 'quiz-rapid', count: mcq, status: mcq.generated > 0 ? 'review' : 'blocked', report: null },
+    { gameType: 'choose-word', count: terms, status: terms.generated > 0 ? 'review' : 'blocked', report: null },
+    { gameType: 'match', count: terms, status: terms.generated > 0 ? 'review' : 'blocked', report: null },
+    { gameType: 'crossword', count: { generated: crosswordBoards, reviewed: terms.reviewed },
+      status: crossword.ok ? 'review' : 'blocked', report: crossword.report },
+    { gameType: 'connections', count: { generated: connectionGroups, reviewed: terms.reviewed },
+      status: connectionGroups > 0 ? 'review' : 'blocked', report: connections.report },
+  ] as const
+
+  const dbClient = await pool.connect()
+  try {
+    await dbClient.query('BEGIN')
+    if (!(await releaseLeaseStillHeld(dbClient, context))) {
+      await dbClient.query('ROLLBACK')
+      throw new Error('release generation lease was superseded before completion')
+    }
+    for (const game of gameRows) {
+      await dbClient.query(
+        `insert into content_release_game_status
+          (release_id, game_type, status, generated_count, reviewed_count, playable_count, report, updated_at)
+         values ($1, $2, $3, $4, $5, 0,
+           coalesce($6::jsonb, jsonb_build_object('status', case when $4::int > 0 then 'awaiting-review' else 'no-generated-content' end)), now())
+         on conflict (release_id, game_type) do update
+           set status = excluded.status, generated_count = excluded.generated_count,
+               reviewed_count = excluded.reviewed_count, playable_count = excluded.playable_count,
+               report = excluded.report, updated_at = excluded.updated_at`,
+        [context.releaseId, game.gameType, game.status, game.count.generated, game.count.reviewed,
+          game.report == null ? null : JSON.stringify(game.report)]
+      )
+    }
+    const report = {
+      selectedSourceIds: context.selectedSourceIds,
+      generated: Object.fromEntries(gameRows.map((game) => [game.gameType, game.count.generated])),
+      crossword: crossword.report,
+      connections: connections.report,
+    }
+    await dbClient.query(
+      `update content_generation_runs set status = 'succeeded', finished_at = now(), report = $3
+        where id = $1 and course_id = $2 and lease_token = $4`,
+      [context.runId, context.courseId, JSON.stringify(report), context.leaseToken]
+    )
+    await dbClient.query(
+      `update content_releases set status = 'review', generation_finished_at = now(), generation_report = $2
+        where id = $1 and course_id = $3`,
+      [context.releaseId, JSON.stringify(report), context.courseId]
+    )
+    await dbClient.query(
+      `update course_generation_leases set released_at = now(), heartbeat_at = now()
+        where course_id = $1 and generation_run_id = $2 and lease_token = $3 and released_at is null`,
+      [context.courseId, context.runId, context.leaseToken]
+    )
+    await dbClient.query('COMMIT')
+  } catch (err) {
+    await dbClient.query('ROLLBACK')
+    throw err
+  } finally {
+    dbClient.release()
+  }
+}
+
+async function failReleaseGeneration(context: ReleaseGenerationContext, error: string) {
+  await pool.query(
+    `with failed_run as (
+       update content_generation_runs set status = 'failed', finished_at = now(), error_message = $4
+        where id = $1 and course_id = $2 and lease_token = $3 and status = 'running'
+        returning id
+     ), failed_release as (
+       update content_releases set status = 'failed', failed_at = now(), failure_reason = $4
+        where id = $5 and course_id = $2 and exists (select 1 from failed_run)
+        returning id
+     ), failed_game_statuses as (
+       insert into content_release_game_status
+         (release_id, game_type, status, generated_count, reviewed_count, playable_count, report, updated_at)
+       select $5, game_type, 'failed', 0, 0, 0, jsonb_build_object('error', $4), now()
+       from unnest(array['quiz-normal', 'quiz-rapid', 'match', 'choose-word', 'connections', 'crossword']) as game_type
+       where exists (select 1 from failed_release)
+       on conflict (release_id, game_type) do update
+         set status = 'failed', report = excluded.report, updated_at = excluded.updated_at
+       returning game_type
+     )
+     update course_generation_leases set released_at = now(), heartbeat_at = now()
+      where course_id = $2 and generation_run_id = $1 and lease_token = $3 and released_at is null
+        and exists (select 1 from failed_release)`,
+    [context.runId, context.courseId, context.leaseToken, error, context.releaseId]
+  )
+}
+
+async function processSource(sourceId: string, release?: ReleaseGenerationContext) {
   console.log(`Starting processing for source: ${sourceId}`)
 
   // 1. Fetch source details from DB
   const { rows } = await pool.query(
-    `SELECT subject, filename, status FROM sources WHERE id = $1`,
+    `SELECT subject, filename, status, course_id FROM sources WHERE id = $1`,
     [sourceId]
   )
   if (rows.length === 0) {
     throw new Error(`Source ${sourceId} not found`)
   }
   const source = rows[0]
-  if (source.status !== 'processing') {
+  if (!release && source.status !== 'processing') {
     throw new Error(`Source ${sourceId} is not in processing state`)
+  }
+  if (release && (String(source.course_id) !== release.courseId || !release.selectedSourceIds.includes(sourceId))) {
+    throw new Error(`Source ${sourceId} is outside release ${release.releaseId}'s immutable manifest`)
   }
 
   const objectKey = `${source.subject}/${sourceId}.pdf`
@@ -215,6 +583,8 @@ async function processSource(sourceId: string, requestUrl: string) {
   if (fileState.state === 'FAILED') {
     throw new Error('Gemini failed to process the PDF')
   }
+
+  await heartbeatReleaseStage(release, 'MCQ generation')
 
   // 4. Generate MCQs
   // Model id is pinned here rather than read from env because this function is
@@ -268,6 +638,8 @@ async function processSource(sourceId: string, requestUrl: string) {
     console.error('Failed to parse Gemini MCQ JSON')
   }
 
+  await heartbeatReleaseStage(release, 'glossary generation')
+
   // 5. Generate Concepts Glossary (Stage 1)
   const glossaryPrompt = `You are building a CONCEPT GLOSSARY from a university lecture slide deck.
 A concept is something with a definition that stands on its own — independent of any particular number, company, country, or year — that a student could be asked about in a context this deck never showed. A good disqualifying test: if stating the definition requires naming a specific company, country, or year, it is a DATA POINT, not a concept.
@@ -303,6 +675,8 @@ Output as JSON array matching this schema:
   } catch(e) {
     console.error('Failed to parse Gemini Glossary JSON')
   }
+
+  await heartbeatReleaseStage(release, 'term-item generation')
 
   // 6. Generate Term Items (Stage 2)
   let terms: any[] = []
@@ -398,9 +772,18 @@ Output as JSON array matching this schema:
   // 7. Insert into Database (content_items)
   console.log(`Inserting ${validQuestions.length} MCQs and ${terms.length} Terms into DB...`)
 
+  await heartbeatReleaseStage(release, 'source-content commit')
+
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
+
+    // A worker can be superseded after the last stage heartbeat and before this source batch
+    // begins. Check ownership through this transaction before inserting any candidate rows, so a
+    // stale worker cannot mix material into a release claimed by its replacement.
+    if (release && !(await releaseLeaseStillHeld(client, release))) {
+      throw new Error('release generation lease was superseded before source content commit')
+    }
 
     // Provenance (page, source_excerpt) is what lets the crossword clue minter ground a clue in
     // source text and the difficulty calibrator run at all -- both skip items with no
@@ -418,9 +801,9 @@ Output as JSON array matching this schema:
       const page = normalizePage(q.page) ?? null
       const sourceExcerpt = typeof q.source_excerpt === 'string' && q.source_excerpt.trim() ? q.source_excerpt : null
       await client.query(
-        `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, source_excerpt, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())`,
-        [contentId, sourceId, source.subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(), page, sourceExcerpt]
+        `INSERT INTO content_items (id, source_id, subject, kind, stem, options, answer, page, source_excerpt, content_release_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
+        [contentId, sourceId, source.subject, 'mcq', q.prompt, JSON.stringify(q.options), q.answer.toString(), page, sourceExcerpt, release?.releaseId ?? null]
       )
     }
 
@@ -429,17 +812,19 @@ Output as JSON array matching this schema:
       const page = normalizePage(t.page) ?? null
       const sourceExcerpt = typeof t.source_excerpt === 'string' && t.source_excerpt.trim() ? t.source_excerpt : null
       await client.query(
-        `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, source_excerpt, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())`,
-        [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, sourceExcerpt]
+        `INSERT INTO content_items (id, source_id, subject, kind, term, clue, example_sentence, variants, distractors, cognitive_level, page, source_excerpt, content_release_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
+        [contentId, sourceId, source.subject, 'term_definition', t.term, t.clue, t.example_sentence, JSON.stringify(t.variants || []), JSON.stringify(t.distractors || []), t.cognitive_level, page, sourceExcerpt, release?.releaseId ?? null]
       )
     }
 
     // 8. Update source status
-    await client.query(
-      `UPDATE sources SET status = 'ready' WHERE id = $1`,
-      [sourceId]
-    )
+    if (!release) {
+      await client.query(
+        `UPDATE sources SET status = 'ready' WHERE id = $1`,
+        [sourceId]
+      )
+    }
     
     await client.query('COMMIT')
     console.log(`Source ${sourceId} processing complete!`)
@@ -450,73 +835,9 @@ Output as JSON array matching this schema:
     client.release()
   }
 
-  // 9. Self-trigger POST /boards now that the content transaction has committed. This whole block
-  // must never throw back into processSource's own promise -- the /process route's .catch() marks
-  // sources.status = 'failed' on any throw from here, and a board-building trigger failure must
-  // never make a successful content generation look failed (same posture as
-  // upload-actions.ts:95-99's swallowed pipeline-trigger error). games_status is set to 'pending'
-  // before firing so the UI has something to show even if the fetch itself never lands.
-  //
-  // Review fixes (HIGH 1 / MED, uncommitted pass): a bare 'pending' write with no res.ok check and
-  // only a network-error .catch() left the row stuck at 'pending' forever on a 401/409/500 response
-  // or a dead process -- never stalled (deriveGamesState only watched 'building'), never terminal.
-  // The fetch is now awaited (processSource itself already runs unawaited from the /process route,
-  // so this does not block the HTTP response) so a non-ok response can be recorded explicitly.
-  try {
-    // HIGH 1(a): stamp games_built_at with the 'pending' write so deriveGamesState (fixed below)
-    // has a start time to measure staleness from even if the self-trigger fetch never resolves.
-    // MED (:455): guard with `is distinct from 'building'` so this can never clobber a worker that
-    // has already claimed the row -- that guard is what /boards' own claim UPDATE relies on to
-    // refuse a second builder; without it here, a retried /process could reset 'building' back to
-    // 'pending' mid-run and let two builders race on the same source.
-    await pool.query(
-      `UPDATE sources SET games_status = 'pending', games_built_at = now()
-        WHERE id = $1 AND games_status IS DISTINCT FROM 'building'`,
-      [sourceId]
-    )
-    const boardsUrl = new URL(requestUrl)
-    boardsUrl.pathname = boardsUrl.pathname.replace(/\/process$/, '/boards')
-    // MED (:456-457): TLS most likely terminates upstream of this process, so requestUrl's scheme
-    // can read as http:// even though the real inbound request was https://. A same-origin
-    // http->https redirect would follow, and undici strips the Authorization header on any origin
-    // change (scheme included) -- turning the self-trigger into a silent 401. Force https except
-    // for local dev, where there is no TLS terminator and therefore no redirect to strip it.
-    if (boardsUrl.hostname !== 'localhost' && boardsUrl.hostname !== '127.0.0.1') {
-      boardsUrl.protocol = 'https:'
-    }
-    const selfTriggerRes = await fetch(boardsUrl.toString(), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${process.env.CONTENTPROCESSOR_TOKEN || ''}`,
-      },
-      body: JSON.stringify({ sourceId }),
-    })
-    // HIGH 1(c): a non-2xx response previously fell through silently -- only a network-level
-    // rejection was ever caught. Record it explicitly so the row carries a diagnostic instead of
-    // sitting at 'pending' forever with nothing to look at.
-    if (!selfTriggerRes.ok) {
-      console.error(`Self-trigger POST /boards returned ${selfTriggerRes.status} for source:`, sourceId)
-      await pool.query(
-        `UPDATE sources SET games_status = 'failed', games_built_at = now(),
-                games_report = jsonb_build_object('error', $2::text)
-          WHERE id = $1`,
-        [sourceId, `self-trigger POST /boards responded ${selfTriggerRes.status}`]
-      )
-    }
-  } catch (err) {
-    console.error('Self-trigger POST /boards failed for source:', sourceId, err)
-    try {
-      await pool.query(
-        `UPDATE sources SET games_status = 'failed', games_built_at = now(),
-                games_report = jsonb_build_object('error', $2::text)
-          WHERE id = $1`,
-        [sourceId, String((err as Error)?.message ?? err)]
-      )
-    } catch (dbErr) {
-      console.error('Failed to record self-trigger failure for source:', sourceId, dbErr)
-    }
-  }
+  // Deliberately no /boards self-trigger. Uploads add candidates to the course library; only
+  // POST /releases/generate, bound to a fresh immutable selected-source manifest, may build a
+  // release's game material.
 }
 
 // ============================================================================================
@@ -1196,8 +1517,13 @@ function classifyRejectionProblem(p: string): string {
   return 'other'
 }
 
-async function buildConnectionsStage(sourceId: string, leaseId: string | null, opts: { dryRun?: boolean } = {}): Promise<StageReport> {
+async function buildConnectionsStage(
+  sourceId: string,
+  leaseId: string | null,
+  opts: { dryRun?: boolean; release?: ReleaseGenerationContext } = {}
+): Promise<StageReport> {
   const dryRun = opts.dryRun ?? false
+  const release = opts.release
 
   const { rows: sourceRows } = await pool.query(`select subject, course_id from sources where id = $1`, [sourceId])
   if (sourceRows.length === 0) {
@@ -1205,10 +1531,29 @@ async function buildConnectionsStage(sourceId: string, leaseId: string | null, o
   }
   const subject: string = sourceRows[0].subject
   const courseId: string | null = sourceRows[0].course_id
+  if (release && (String(courseId) !== release.courseId || !release.selectedSourceIds.includes(sourceId))) {
+    return { ok: false, report: { status: 'failed', reason: 'source is outside the immutable release manifest' } }
+  }
 
   // Course-scoped, not source-scoped -- mirrors scripts/propose-connections-groups.mjs:78-101
   // exactly, including the null-course_id fallback to `subject` for CLI-authored rows (db/027).
-  const { rows: candidateRows } = courseId != null
+  const { rows: candidateRows } = release
+    ? await pool.query(
+        `select ci.id, ci.term, ci.clue
+           from content_items ci
+           join sources s on s.id = ci.source_id
+          where ci.content_release_id = $1
+            and ci.source_id = any($2)
+            and s.course_id = $3
+            and ci.kind = 'term_definition'
+            and ci.retired_at is null
+            and ci.term is not null and trim(ci.term) <> ''
+            and ci.clue is not null and trim(ci.clue) <> ''
+            and ci.recipe is distinct from 'connections-tile-v1'
+          order by ci.id`,
+        [release.releaseId, release.selectedSourceIds, release.courseId]
+      )
+    : courseId != null
     ? await pool.query(
         `select ci.id, ci.term, ci.clue
            from content_items ci
@@ -1296,7 +1641,7 @@ async function buildConnectionsStage(sourceId: string, leaseId: string | null, o
     // HIGH 2: re-check the lease immediately -- see leaseStillHeld's doc comment above
     // buildCrosswordStage. Same race: a slow worker can still be writing after a retry has taken a
     // new lease.
-    if (!(await leaseStillHeld(dbClient, sourceId, leaseId))) {
+    if (!(release ? await releaseLeaseStillHeld(dbClient, release) : await leaseStillHeld(dbClient, sourceId, leaseId))) {
       await dbClient.query('ROLLBACK')
       return { ok: false, report: { status: 'failed', reason: 'lease superseded before commit -- a newer worker claimed this source' } }
     }
@@ -1308,13 +1653,13 @@ async function buildConnectionsStage(sourceId: string, leaseId: string | null, o
       // update so it only ever touches a group that is still a live, unattached draft; a group
       // that's retired or already on a board keeps whatever label it shipped with.
       await dbClient.query(
-        `insert into connection_groups (id, subject, label) values ($1, $2, $3)
+        `insert into connection_groups (id, subject, label, content_release_id) values ($1, $2, $3, $4)
          on conflict (id) do update set label = excluded.label
            where connection_groups.retired_at is null
              and not exists (
                select 1 from connection_board_groups bg where bg.group_id = connection_groups.id
              )`,
-        [s.groupId, subject, s.label]
+        [s.groupId, subject, s.label, release?.releaseId ?? null]
       )
       for (let ordinal = 0; ordinal < s.sortedContentItemIds.length; ordinal++) {
         await dbClient.query(
