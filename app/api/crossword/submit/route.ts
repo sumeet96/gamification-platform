@@ -346,7 +346,7 @@ export async function finalizeCrosswordAttempt(sql: NonNullable<ReturnType<typeo
       select c.round_stop_event_id,c.session_id,c.student_id,c.course_id,'round_stop','crossword',c.client_round,'abandoned',c.id,c.terminal_at from claimed c where $5='abandoned'
       returning id,board_attempt_id
     )
-    select c.id from claimed c join completion x on x.board_attempt_id=c.id
+    select c.id, c.round_stop_event_id is not null as round_stopped from claimed c join completion x on x.board_attempt_id=c.id
       left join stopped s on s.board_attempt_id=c.id left join progress p on p.attempt_id=c.id
   `, [input.attemptId,input.studentId,input.courseId,input.nonce,input.terminalReason,input.terminalSource,
     input.checksUsed,input.correct,input.wrong,input.notAttempted,input.timeLimit,input.clientElapsed,
@@ -1046,7 +1046,7 @@ export async function POST(req: Request) {
   // rule genuinely drops it from round 2's eligible set. See this file's
   // "FIFTH FIX" header block and lib/games/crossword-serve-anchor.ts's own
   // header note for the full trace.
-  let commit: { outcome: 'inserted' | 'conflict' | 'error' }
+  let commit: { outcome: 'inserted' | 'conflict' | 'error'; roundStopped?: boolean }
   try {
     const finalized = await finalizeCrosswordAttempt(sql, {
       attemptId: attempt.id, studentId: student.id, courseId: attemptCourseId,
@@ -1058,7 +1058,7 @@ export async function POST(req: Request) {
       lever: boardCompleteLever, perfect: scored.perfect, net: scored.net,
       negativeApplied: grading.wrong > 0,
     })
-    commit = { outcome: finalized.length > 0 ? 'inserted' : 'conflict' }
+    commit = { outcome: finalized.length > 0 ? 'inserted' : 'conflict', roundStopped: finalized[0]?.round_stopped === true }
   } catch (err) {
     console.error('crossword/submit: attempt finalization failed', err)
     commit = { outcome: 'error' }
@@ -1156,6 +1156,7 @@ export async function POST(req: Request) {
             ok: false,
             error: 'already completed',
             duplicate: true,
+            roundStopped: attempt.roundStopEventId !== null,
             checksUsed: storedChecksUsed,
             entriesCorrect: stored[0].entries_correct ?? 0,
             entriesWrong: stored[0].entries_wrong ?? 0,
@@ -1187,7 +1188,7 @@ export async function POST(req: Request) {
     status: grading.statuses.get(e.contentItemId)!,
   })) : undefined
 
-  return Response.json({ ok: true, checksUsed,
+  return Response.json({ ok: true, roundStopped: commit.roundStopped === true, checksUsed,
     entriesCorrect: grading.correct, entriesWrong: grading.wrong,
     entriesNotAttempted: grading.notAttempted,
     ...scored, ...(reveal ? { reveal } : {}) })

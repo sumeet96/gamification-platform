@@ -82,6 +82,7 @@ interface EntryData {
 interface BoardData {
   boardId: string; width: number; height: number; entries: EntryData[]; boardToken: string
   timeLimitSeconds: number | null // null for the timer-off arm
+  attemptSessionId: string; clientRound: number; boardOrdinal: number
 }
 
 // HIGH 1 FIX (9 Aug 2026 adversarial review): board/route.ts's GET response
@@ -107,6 +108,10 @@ interface BoardFetchResponse {
   checksRemaining?: number
   grid?: GridState
   progressVersion?: number
+  attemptSessionId: string
+  clientRound: number
+  boardOrdinal: number
+  createdByRequest: boolean
   error?: string
 }
 
@@ -171,6 +176,7 @@ interface CompleteResponse {
   reveal?: RevealEntry[]
   error?: string
   duplicate?: boolean
+  roundStopped?: boolean
 }
 
 type Phase = 'setup' | 'loading' | 'playing' | 'boardResult' | 'roundResult'
@@ -259,7 +265,7 @@ function ClueList({ title, entries, selectedEntryId, entryFeedback, reveal, lock
 export default function CrosswordGame() {
   const router = useRouter()
   const {
-    session, sessionId, studentId, setConfig, recordRound, registerContinue, announceRoundOffer, abandonRound, emit,
+    session, sessionId, studentId, setConfig, recordRound, noteServerOwnedRoundTerminal, registerContinue, announceRoundOffer, abandonRound, emit,
   } = useGame()
 
   const [phase, setPhase] = useState<Phase>('setup')
@@ -283,6 +289,7 @@ export default function CrosswordGame() {
   const [roundTotals, setRoundTotals] = useState<RoundTotals>(EMPTY_TOTALS)
   const [roundNo, setRoundNo] = useState(0)
   const [boardError, setBoardError] = useState<string | null>(null)
+  const [roundSummaryIncomplete, setRoundSummaryIncomplete] = useState(false)
   // Count-up display clock (time-lever slice, 8 Aug 2026): elapsed ms since
   // boardStartRef, ticked once a second while phase === 'playing' by the
   // effect below. DISPLAY ONLY -- never sent to the server (submit/route.ts
@@ -322,6 +329,14 @@ export default function CrosswordGame() {
   // React's state-update timing -- state is for rendering, this ref is for any
   // logic that must be correct within the same synchronous call stack.
   const selectedEntryRef = useRef<string | null>(null)
+
+  function abandonFailedServe(round: number) {
+    emit({
+      event_type: 'round_start', game_type: CROSSWORD_GAME_ID,
+      mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever, round,
+    })
+    abandonRound(round, { game_type: CROSSWORD_GAME_ID, mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever })
+  }
 
   // ---- Derived board geometry ---------------------------------------------
 
@@ -394,7 +409,7 @@ export default function CrosswordGame() {
               ? 'Crossword boards are temporarily unavailable. Please try again.'
               : 'Could not load a board. Please try again.'
         )
-        abandonRound(round, { game_type: CROSSWORD_GAME_ID, mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever })
+        abandonFailedServe(round)
         setPhase('setup')
         return
       }
@@ -402,9 +417,13 @@ export default function CrosswordGame() {
         throw new Error('crossword board response missing server elapsed time')
       }
       const entries: EntryData[] = data.entries
+      const recoveredWithoutAggregates = data.attemptSessionId !== sessionId || data.boardOrdinal !== 1
+      setRoundSummaryIncomplete(recoveredWithoutAggregates)
+      setRoundNo(data.clientRound)
       setBoard({
         boardId: data.boardId, width: data.width, height: data.height, entries, boardToken: data.boardToken,
         timeLimitSeconds: typeof data.timeLimitSeconds === 'number' ? data.timeLimitSeconds : null,
+        attemptSessionId: data.attemptSessionId, clientRound: data.clientRound, boardOrdinal: data.boardOrdinal,
       })
       setGrid(data.grid && typeof data.grid === 'object' ? data.grid : {})
       setProgressVersion(typeof data.progressVersion === 'number' ? data.progressVersion : 0)
@@ -432,11 +451,17 @@ export default function CrosswordGame() {
       const elapsed = data.serverElapsedMs + Math.max(0, Date.now() - requestedAt)
       boardStartRef.current = Date.now() - elapsed
       setElapsedMs(elapsed)
+      if (data.createdByRequest && data.boardOrdinal === 1 && data.attemptSessionId === sessionId) {
+        emit({
+          event_type: 'round_start', game_type: CROSSWORD_GAME_ID,
+          mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever, round: data.clientRound,
+        })
+      }
       setPhase('playing')
     } catch (err) {
       console.error('crossword: board fetch failed', err)
       setBoardError('Crossword boards are temporarily unavailable. Please try again.')
-      abandonRound(round, { game_type: CROSSWORD_GAME_ID, mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever })
+      abandonFailedServe(round)
       setPhase('setup')
     }
   }
@@ -490,10 +515,7 @@ export default function CrosswordGame() {
     const nextRoundNo = session.roundsPlayed + 1
     setRoundNo(nextRoundNo)
     setRoundTotals(EMPTY_TOTALS)
-    emit({
-      event_type: 'round_start', game_type: CROSSWORD_GAME_ID,
-      mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever, round: nextRoundNo,
-    })
+    setRoundSummaryIncomplete(false)
     void fetchBoard(nextRoundNo)
   }
 
@@ -528,6 +550,7 @@ export default function CrosswordGame() {
   // emit round_stop, or a pagehide race would create an unlinked duplicate.
   function abandonInFlightBoard() {
     if (phase === 'playing' && board) {
+      if (board.attemptSessionId === sessionId) noteServerOwnedRoundTerminal(board.clientRound)
       void completeBoard('abandoned', { keepalive: true })
     }
   }
@@ -548,6 +571,10 @@ export default function CrosswordGame() {
   }
 
   function finishRound() {
+    if (roundSummaryIncomplete) {
+      router.push('/')
+      return
+    }
     const summary: RoundSummary = {
       net: roundTotals.net,
       potential: roundTotals.potential,
@@ -572,7 +599,7 @@ export default function CrosswordGame() {
   }
 
   useEffect(() => {
-    if (phase !== 'roundResult') return
+    if (phase !== 'roundResult' || roundSummaryIncomplete) return
     announceRoundOffer(roundNo, { game_type: CROSSWORD_GAME_ID, mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever })
   }, [phase, roundNo, announceRoundOffer])
 
@@ -918,6 +945,9 @@ export default function CrosswordGame() {
       })
       if (reason === 'abandoned') return // fire-and-forget: navigating away regardless
       const data = (await res.json()) as CompleteResponse
+      if (data.roundStopped === true && board.attemptSessionId === sessionId) {
+        noteServerOwnedRoundTerminal(board.clientRound)
+      }
       if (!res.ok || !data?.ok) {
         if (data?.duplicate && typeof data.net === 'number'
           && typeof data.entriesCorrect === 'number'

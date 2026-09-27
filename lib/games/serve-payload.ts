@@ -18,6 +18,16 @@ function areUniqueNonEmptyStrings(values: unknown[], expectedLength?: number): v
   return new Set(values).size === values.length
 }
 
+/** Every stateful board response identifies the server-owned attempt it is
+ * rendering. Clients use this only for lifecycle reconciliation; tokens and
+ * finalizers remain the authority for scoring and terminal events. */
+function hasBoardAttemptLifecycle(value: UnknownRecord): boolean {
+  return isNonEmptyString(value.attemptSessionId)
+    && isIntegerInRange(value.clientRound, 1, 2_147_483_647)
+    && isIntegerInRange(value.boardOrdinal, 1, 2_147_483_647)
+    && typeof value.createdByRequest === 'boolean'
+}
+
 /** The quiz can render any pool with at least one valid, answerable MCQ. */
 export function isQuizServePayload(value: unknown): boolean {
   if (!isRecord(value) || !Array.isArray(value.questions) || value.questions.length === 0) return false
@@ -45,6 +55,7 @@ export function isWordServePayload(value: unknown): boolean {
 
 export function isMatchServePayload(value: unknown): boolean {
   if (!isRecord(value) || value.ok !== true || !isNonEmptyString(value.boardToken)) return false
+  if (!hasBoardAttemptLifecycle(value)) return false
   if (!Array.isArray(value.clues) || value.clues.length !== 6) return false
   // Duplicate display strings are valid when distinct content items happen to
   // share a term. The client gives the six tiles synthetic identities for this
@@ -61,6 +72,7 @@ export function isMatchServePayload(value: unknown): boolean {
 
 export function isConnectionsServePayload(value: unknown): boolean {
   if (!isRecord(value) || value.ok !== true) return false
+  if (!hasBoardAttemptLifecycle(value)) return false
   if (!isNonEmptyString(value.boardId) || !isNonEmptyString(value.boardToken)) return false
   if (!isIntegerInRange(value.progressVersion, 0, Number.MAX_SAFE_INTEGER)
     || !isIntegerInRange(value.mistakes, 0, Number.MAX_SAFE_INTEGER) || !Array.isArray(value.solvedGroups)) return false
@@ -80,10 +92,11 @@ export function isConnectionsServePayload(value: unknown): boolean {
 
 export function isCrosswordServePayload(value: unknown): boolean {
   if (!isRecord(value) || value.ok !== true) return false
+  if (!hasBoardAttemptLifecycle(value)) return false
   if (!isNonEmptyString(value.boardId) || !isNonEmptyString(value.boardToken)) return false
   if (!isIntegerInRange(value.width, 1, Number.MAX_SAFE_INTEGER)
     || !isIntegerInRange(value.height, 1, Number.MAX_SAFE_INTEGER)) return false
-  if (typeof value.timeLimitSeconds !== 'number' || !Number.isFinite(value.timeLimitSeconds) || value.timeLimitSeconds < 0) return false
+  if (value.timeLimitSeconds !== null && (typeof value.timeLimitSeconds !== 'number' || !Number.isFinite(value.timeLimitSeconds) || value.timeLimitSeconds < 0)) return false
   if (!Array.isArray(value.entries) || value.entries.length === 0) return false
 
   const itemIds: string[] = []

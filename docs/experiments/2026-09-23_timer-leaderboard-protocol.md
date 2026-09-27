@@ -75,13 +75,28 @@ Candidate content is invisible until approved and all six games are playable. Th
 active pointer changes atomically on publication; past releases, events, and already
 issued attempts remain available for analysis and completion.
 
-## Open measurement detail
+## Open measurement detail resolved: Option A (27 Sep 2026)
 
-The pilot Postgres setting `track_commit_timestamp` is off. The current snapshot
-implementation filters the server-authored event `created_at` before a refresh boundary
-and persists the first materialized result. That prevents later expiry finalizers from
-rewriting a saved view, but a transaction begun before a boundary and committed after
-it can still enter a snapshot materialized later. Exact commit-time cutoff semantics
-need a verified database mechanism before this is called fully implemented.
-Quiz submissions now use a server-owned single-use serve anchor. The remaining
-snapshot cutoff issue is separate from that completed answer-path fix.
+The pilot Postgres setting `track_commit_timestamp` is locked to off by Neon and cannot be
+enabled. Rather than relying on an external cron scheduler or unenforceable commit timestamps,
+the study adopts Option A (atomic on-demand capture):
+- Snapshots for each 09:00, 14:00, and 20:00 IST window are generated on-demand at the first
+  student request after the boundary.
+- Standings for BOTH experimental arms (`time-tight` and `time-off`) are materialized in the
+  same repeatable-read transaction using one MVCC snapshot for events, roster and exposure gates.
+- The snapshot persists both `boundary_at` (the scheduled refresh window) and `captured_at`
+  (the database timestamp at the start of the first capture statement, added in `db/051`),
+  plus `capture_snapshot` (the MVCC visibility token, added in `db/052`). The timestamp is not
+  an event commit timestamp or the later insertion/commit instant.
+- Events authored before the boundary (`created_at < boundary_at`) and visible in that snapshot
+  enter the snapshot; events authored after the boundary (`created_at >= boundary_at`) are excluded
+  and roll over to the subsequent refresh window. Subsequent student requests read the immutable
+  saved pair. Both rows must share capture metadata. Partial pairs and historical rows without
+  recorded provenance fail closed and remain immutable.
+
+Connections deselect/shuffle/time fields are optional client observations. When an attempt is
+re-served, page-local counters restart, so its completion records those fields as NULL rather
+than partial board totals. Legacy clients without an explicit complete-coverage signal and
+server-expired attempts also record NULL. Treat these as missing observations, never as zero;
+retain their authoritative completion, score and terminal-state events in the dataset. This
+coverage signal does not make client-reported behavior tamper-proof.

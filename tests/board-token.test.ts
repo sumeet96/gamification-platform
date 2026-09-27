@@ -180,10 +180,9 @@ test('isTokenCurrent: no marker found at all (null) is never current', () => {
 // db/035 package 1: gameType is an optional 5th arg, added so
 // app/api/word/answer/route.ts can refuse a token minted for a different
 // game. Same backward-compatibility contract as boardId's tests above --
-// every match/connections call site still uses the 3- or 4-arg form and its
-// serialised payload must stay byte-identical (JSON.stringify drops an
-// `undefined` field entirely, it does not serialise it as `"gameType":null`
-// or similar).
+// legacy callers can still use the 3- or 4-arg form and their serialised
+// payload must stay byte-identical (JSON.stringify drops an `undefined` field
+// entirely, it does not serialise it as `"gameType":null` or similar).
 test('gameType is optional: an omitted gameType round-trips as undefined, not a decode failure', () => {
   const token = issueBoardToken(['a', 'b'], 's_student1', false)
   const payload = readBoardToken(token)
@@ -214,12 +213,12 @@ test('a non-string gameType injected into an otherwise-valid payload is rejected
   assert.equal(readBoardToken(`${payloadB64}.${sig}`), null)
 })
 
-// CRITICAL for this package: a match or connections token (issued via the
-// existing 3-arg or 4-arg call sites in app/api/match/board/route.ts) must
-// serialise to EXACTLY the same bytes as before gameType existed as a field
-// on this module at all -- adding an optional field to the type must never
-// grow the payload for a caller that doesn't pass it. Proven directly on the
-// decoded JSON's own key set, not just on the round-tripped value, since
+// CRITICAL for backwards compatibility: a Match token and a legacy
+// boardId-only Connections-shaped token must serialise to EXACTLY the same
+// bytes as before gameType existed as a field on this module. Adding an
+// optional field must never grow the payload for a caller that does not pass
+// it. Proven directly on the decoded JSON's own key set, not just on the
+// round-tripped value, since
 // `payload!.gameType === undefined` alone would also be true for
 // `"gameType": null` explicitly present in the payload (a different, WIDER
 // wire shape that would still satisfy that assertion).
@@ -231,9 +230,9 @@ test('a match-shaped token (3-arg, no gameType) has no gameType key in its decod
   assert.equal('boardId' in decoded, false, 'JSON.stringify must drop the undefined boardId field entirely')
 })
 
-// Connections' 4-arg form (boardId set, gameType omitted) -- same guarantee,
-// isolating that boardId being present does not change gameType's omission.
-test('a connections-shaped token (4-arg, boardId set, no gameType) still omits the gameType key', () => {
+// The legacy boardId-only shape remains valid even though current Connections
+// issuers also stamp gameType, courseId and attemptId.
+test('a legacy Connections-shaped token (4-arg, boardId set, no gameType) still omits the gameType key', () => {
   const token = issueBoardToken(['a', 'b'], 's_student1', false, 'board-9')
   const [payloadB64] = token.split('.')
   const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
@@ -277,14 +276,13 @@ test('iatOverride: an already-expired override iat produces a token readBoardTok
   assert.equal(readBoardToken(token), null)
 })
 
-// courseId (2 Sep 2026): snapshotted at issue time by
-// app/api/crossword/board/route.ts so crossword/submit can attribute a
-// board_complete row with no DB lookup when its own course resolution fails.
-// Optional, because match/Connections tokens never carry it and crossword
-// tokens issued before that change stay redeemable for up to
-// BOARD_TOKEN_TTL_SECONDS.
+// courseId is snapshotted at issue time by Crossword and Connections board
+// issuers. It lets their submission routes recover only from a transient
+// course lookup failure before binding the request to the server-owned
+// attempt. It is optional so legacy in-flight tokens and issuers without that
+// recovery need remain valid.
 
-test('courseId round-trips when stamped at issue time', () => {
+test('courseId round-trips when a board issuer stamps it at issue time', () => {
   const token = issueBoardToken(['a', 'b'], 's_student1', false, 'board-9', undefined, undefined, '8')
   const payload = readBoardToken(token)
   assert.ok(payload)
@@ -294,9 +292,9 @@ test('courseId round-trips when stamped at issue time', () => {
   assert.equal(payload!.gameType, undefined)
 })
 
-test('a token issued without courseId still verifies, with courseId undefined', () => {
-  // The backward-compatibility case that matters in production: every token
-  // already in flight at deploy time, plus every match/Connections token.
+test('a legacy token issued without courseId still verifies, with courseId undefined', () => {
+  // Every token in flight before course stamping, plus issuers such as Match,
+  // remains valid under the optional payload contract.
   const token = issueBoardToken(['a', 'b'], 's_student1', false)
   const payload = readBoardToken(token)
   assert.ok(payload)

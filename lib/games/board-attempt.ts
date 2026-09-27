@@ -477,7 +477,7 @@ export async function createBoardAttempt(sql: Sql, input: {
   /** Server-owned scoring cutoff. `timeLimit` alone is metadata for games such as Crossword. */
   deadlineInSeconds?: number | null
   expiresInSeconds?: number
-}): Promise<BoardAttempt | null> {
+}): Promise<(BoardAttempt & { createdByRequest: boolean }) | null> {
   const snapshot = readBoardAttemptScoringSnapshot(input.scoringSnapshot)
   if (!snapshot || snapshot.gameType !== input.gameType
     || !sameStrings(input.itemIds, snapshotItemIds(snapshot))) return null
@@ -539,7 +539,10 @@ export async function createBoardAttempt(sql: Sql, input: {
     input.shuffleSeed ?? null, nonce, input.mode ?? null, input.lever ?? null,
     input.difficultyLevel ?? null, input.timeLimit ?? null, expiresInSeconds, deadlineInSeconds,
   ]) as AttemptRow[]
-  if (inserted[0]) return rowToAttempt(inserted[0])
+  if (inserted[0]) {
+    const attempt = rowToAttempt(inserted[0])
+    return attempt ? { ...attempt, createdByRequest: true } : null
+  }
 
   const existing = await sql.query(`
     select ${ATTEMPT_COLUMNS}
@@ -547,7 +550,8 @@ export async function createBoardAttempt(sql: Sql, input: {
     where student_id=$1 and course_id=$2 and game_type=$3 and state='open'
     limit 1
   `, [input.studentId, input.courseId, input.gameType]) as AttemptRow[]
-  return existing[0] ? rowToAttempt(existing[0]) : null
+  const attempt = existing[0] ? rowToAttempt(existing[0]) : null
+  return attempt ? { ...attempt, createdByRequest: false } : null
 }
 
 /** Reads an attempt only when every server-authoritative token binding matches.

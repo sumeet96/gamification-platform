@@ -2434,30 +2434,36 @@ returns trigger
 language plpgsql
 as $$
 begin
-  if tg_table_name = 'connection_group_members' and not exists (
-    select 1
-    from connection_groups cg
-    join content_items ci on ci.id = new.content_item_id
-    where cg.id = new.group_id
-      and cg.content_release_id is not distinct from ci.content_release_id
-  ) then
-    raise exception 'connection group member must come from the group content release';
-  elsif tg_table_name = 'connection_board_groups' and not exists (
-    select 1
-    from connection_boards cb
-    join connection_groups cg on cg.id = new.group_id
-    where cb.id = new.board_id
-      and cb.content_release_id is not distinct from cg.content_release_id
-  ) then
-    raise exception 'connection board group must come from the board content release';
-  elsif tg_table_name = 'crossword_entries' and not exists (
-    select 1
-    from crossword_boards cb
-    join content_items ci on ci.id = new.content_item_id
-    where cb.id = new.board_id
-      and cb.content_release_id is not distinct from ci.content_release_id
-  ) then
-    raise exception 'crossword entry must come from the board content release';
+  if tg_table_name = 'connection_group_members' then
+    if not exists (
+      select 1
+      from connection_groups cg
+      join content_items ci on ci.id = new.content_item_id
+      where cg.id = new.group_id
+        and cg.content_release_id is not distinct from ci.content_release_id
+    ) then
+      raise exception 'connection group member must come from the group content release';
+    end if;
+  elsif tg_table_name = 'connection_board_groups' then
+    if not exists (
+      select 1
+      from connection_boards cb
+      join connection_groups cg on cg.id = new.group_id
+      where cb.id = new.board_id
+        and cb.content_release_id is not distinct from cg.content_release_id
+    ) then
+      raise exception 'connection board group must come from the board content release';
+    end if;
+  elsif tg_table_name = 'crossword_entries' then
+    if not exists (
+      select 1
+      from crossword_boards cb
+      join content_items ci on ci.id = new.content_item_id
+      where cb.id = new.board_id
+        and cb.content_release_id is not distinct from ci.content_release_id
+    ) then
+      raise exception 'crossword entry must come from the board content release';
+    end if;
   end if;
   return new;
 end;
@@ -2505,6 +2511,8 @@ create table if not exists leaderboard_snapshots (
   scoring_version    text        not null,
   standings          jsonb       not null,
   entry_count        int         not null,
+  captured_at        timestamptz not null default now(),
+  capture_snapshot   text,
   created_at         timestamptz not null default now(),
 
   constraint leaderboard_snapshots_id_course_key unique (id, course_id),

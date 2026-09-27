@@ -42,7 +42,7 @@ async function latestMatchProgress(sql: Sql, attempt: BoardAttempt): Promise<Mat
 
 /** One CTE finalizer. Every write depends on `claimed`, whose open/version
  * predicate makes normal submit, abandon and expiry a single-winner race. */
-export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBinding, attempt: BoardAttempt, terminalReason: MatchTerminalReason, terminalSource: 'client' | 'pagehide' | 'expiry', expectedProgressVersion: number, forceTimedOut = false): Promise<ScoredBoard | null> {
+export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBinding, attempt: BoardAttempt, terminalReason: MatchTerminalReason, terminalSource: 'client' | 'pagehide' | 'expiry', expectedProgressVersion: number, forceTimedOut = false): Promise<(ScoredBoard & { roundStopped: boolean }) | null> {
   if (forceTimedOut && (terminalReason !== 'submitted' || terminalSource !== 'expiry')) return null
   const progress = await latestMatchProgress(sql, attempt)
   if (!progress || attempt.scoringSnapshot.gameType !== 'match') return null
@@ -58,12 +58,12 @@ export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBindin
     ), claimed as (
       update board_attempts set state='closed', finalization_id=$14,
         terminal_reason=$12, terminal_source=$13,
-        terminal_at=case when $6 then coalesce(deadline_at, expires_at) else now() end,
+        terminal_at=case when $6::boolean then coalesce(deadline_at, expires_at) else now() end,
         completion_event_id=(select completion_id from event_ids),
-        round_stop_event_id=case when $10 then (select stop_id from event_ids) else null end,
+        round_stop_event_id=case when $10::boolean then (select stop_id from event_ids) else null end,
         last_activity_at=now()
-      where id=$1 and student_id=$2 and course_id=$3 and game_type='match' and current_token_nonce=$4
-        and state='open' and current_progress_version=$5
+      where id=$1 and student_id=$2 and course_id=$3::bigint and game_type='match' and current_token_nonce=$4
+        and state='open' and current_progress_version=$5::int
         and (
           ($13='expiry' and (expires_at <= now() or deadline_at <= now()))
           or ($13 <> 'expiry' and expires_at > now() and (deadline_at is null or deadline_at > now()))
@@ -71,19 +71,20 @@ export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBindin
       returning *
     ), completion as (
       insert into events (id,session_id,student_id,course_id,event_type,game_type,mode,lever,round,question_id,adapt_granularity,boards_completed,difficulty_level,time_limit,time_taken_ms,is_correct,points_delta,negative_applied,net_after,terminal_reason,board_attempt_id,occurred_at)
-      select completion_event_id,session_id,student_id,course_id,'board_complete','match',mode,lever,client_round,current_token_nonce,'board',board_ordinal,difficulty_level,time_limit,floor(extract(epoch from (terminal_at-opened_at))*1000)::int,$7,$8,$9,null,case when $10 then 'abandoned' else null end,id,terminal_at from claimed
+      select completion_event_id,session_id,student_id,course_id,'board_complete','match',mode,lever,client_round,current_token_nonce,'board',board_ordinal,difficulty_level,time_limit,floor(extract(epoch from (terminal_at-opened_at))*1000)::int,$7::boolean,$8::int,$9::boolean,null,case when $10::boolean then 'abandoned' else null end,id,terminal_at from claimed
       returning id,board_attempt_id
     ), pairs as (
       insert into events (session_id,student_id,course_id,event_type,game_type,mode,lever,round,content_item_id,submitted_text,adapt_granularity,boards_completed,difficulty_level,is_correct,points_delta,terminal_reason,board_attempt_id,occurred_at)
-      select c.session_id,c.student_id,c.course_id,'question_answered','match',c.mode,c.lever,c.client_round,p.item_id,p.submitted_text,'board',c.board_ordinal,c.difficulty_level,p.is_correct,p.points_delta,case when $10 then 'abandoned' else null end,c.id,c.terminal_at from claimed c join completion complete on complete.board_attempt_id=c.id cross join jsonb_to_recordset($11::jsonb) as p(item_id text,submitted_text text,is_correct boolean,points_delta int)
+      select c.session_id,c.student_id,c.course_id,'question_answered','match',c.mode,c.lever,c.client_round,p.item_id,p.submitted_text,'board',c.board_ordinal,c.difficulty_level,p.is_correct,p.points_delta,case when $10::boolean then 'abandoned' else null end,c.id,c.terminal_at from claimed c join completion complete on complete.board_attempt_id=c.id cross join jsonb_to_recordset($11::jsonb) as p(item_id text,submitted_text text,is_correct boolean,points_delta int)
       returning id
     ), pair_count as (select count(*) as count from pairs), round_stop as (
       insert into events (id,session_id,student_id,course_id,event_type,game_type,mode,lever,round,terminal_reason,board_attempt_id,occurred_at)
-      select c.round_stop_event_id,c.session_id,c.student_id,c.course_id,'round_stop','match',c.mode,c.lever,c.client_round,'abandoned',c.id,c.terminal_at from claimed c cross join pair_count where $10
+      select c.round_stop_event_id,c.session_id,c.student_id,c.course_id,'round_stop','match',c.mode,c.lever,c.client_round,'abandoned',c.id,c.terminal_at from claimed c cross join pair_count where $10::boolean
       returning id,board_attempt_id
-    ) select c.id from claimed c join completion on completion.board_attempt_id=c.id left join round_stop on round_stop.board_attempt_id=c.id cross join pair_count
-  `, [binding.attemptId,binding.studentId,binding.courseId,binding.nonce,expectedProgressVersion,terminalSource === 'expiry',!forceTimedOut && boardCompleteIsCorrect(terminalReason,scored.correctCount,scored.total),scored.bonus + scored.floor,scored.floor !== 0,terminalReason === 'abandoned',JSON.stringify(pairRows),terminalReason,terminalSource,randomUUID()]) as Array<{ id: string }>
-  return rows[0] ? scored : null
+    )
+    select c.id, c.round_stop_event_id is not null as round_stopped from claimed c join completion on completion.board_attempt_id=c.id left join round_stop on round_stop.board_attempt_id=c.id cross join pair_count
+  `, [binding.attemptId,binding.studentId,binding.courseId,binding.nonce,expectedProgressVersion,terminalSource === 'expiry',!forceTimedOut && boardCompleteIsCorrect(terminalReason,scored.correctCount,scored.total),scored.bonus + scored.floor,scored.floor !== 0,terminalReason === 'abandoned',JSON.stringify(pairRows),terminalReason,terminalSource,randomUUID()]) as Array<{ id: string; round_stopped: boolean }>
+  return rows[0] ? { ...scored, roundStopped: rows[0].round_stopped } : null
 }
 
 /** A terminal request may have committed while its response was lost. Closed
@@ -137,6 +138,7 @@ export async function POST(req: Request) {
     return replay
       ? Response.json({ ok: true, duplicate: true,
           ...(attempt.terminalSource === 'expiry' && attempt.deadlineAt !== null ? { timedOut: true } : {}),
+          roundStopped: attempt.roundStopEventId !== null,
           ...terminalMatchResponse(replay, attempt.terminalReason === 'submitted' ? 'submitted' : 'abandoned') })
       : Response.json({ ok: false, error: 'board already finalized', duplicate: true }, { status: 409 })
   }
@@ -170,6 +172,7 @@ export async function POST(req: Request) {
       const replay = await replayMatchAttempt(sql, refreshed)
       if (replay) return Response.json({ ok: true, duplicate: true,
         ...(refreshed.terminalSource === 'expiry' && refreshed.deadlineAt !== null ? { timedOut: true } : {}),
+        roundStopped: refreshed.roundStopEventId !== null,
         ...terminalMatchResponse(replay, refreshed.terminalReason === 'submitted' ? 'submitted' : 'abandoned') })
     }
     return Response.json({ ok: false, error: 'board changed before finalization', duplicate: true }, { status: 409 })

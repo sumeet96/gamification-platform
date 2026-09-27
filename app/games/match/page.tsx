@@ -35,7 +35,10 @@ interface ClueItem { itemId: string; clue: string }
 // FIX 1: `boardToken` is the server-signed claim over this exact board (issued
 // by GET /api/match/board) -- it rides along with the board data and is sent
 // back verbatim on submit. Never generated or altered client-side.
-interface BoardData { clues: ClueItem[]; terms: string[]; boardToken: string; progressVersion: number; timeLimited: boolean }
+interface BoardData {
+  clues: ClueItem[]; terms: string[]; boardToken: string; progressVersion: number; timeLimited: boolean
+  attemptSessionId: string; clientRound: number; boardOrdinal: number
+}
 interface PairResult { itemId: string; correct: boolean; submitted: string | null; term: string }
 // FIX 10: a bank tile's identity is this synthetic `id`, assigned once at
 // fetch time -- NOT the term string. Two content_items rows can legitimately
@@ -47,7 +50,7 @@ interface PairResult { itemId: string; correct: boolean; submitted: string | nul
 interface BankTile { id: string; term: string }
 interface ScoredBoard {
   total: number; correctCount: number; accrual: number; bonus: number; floor: number
-  net: number; potential: number; perfect: boolean; pairs: PairResult[]; timedOut?: boolean
+  net: number; potential: number; perfect: boolean; pairs: PairResult[]; timedOut?: boolean; roundStopped?: boolean
 }
 
 // 'timedOut' (FIX 1): terminal state for a submit that failed BECAUSE the
@@ -81,7 +84,7 @@ export default function MatchGame() {
   const router = useRouter()
   const {
     getConfig, session, sessionId, setConfig,
-    recordRound, registerContinue, announceRoundOffer, emit, abandonRound,
+    recordRound, noteServerOwnedRoundTerminal, registerContinue, announceRoundOffer, emit, abandonRound,
   } = useGame()
   // FIX 5 (A5 review): only a config this game's own setup screen set,
   // tagged MATCH_GAME_ID, is ever handed back -- see lib/game/engine.ts's
@@ -129,6 +132,7 @@ export default function MatchGame() {
   // this, a failed submit leaves `phase` unchanged, no other dep changes, and
   // the clock freezes for the rest of the board.
   const [timerResetKey, setTimerResetKey] = useState(0)
+  const [roundSummaryIncomplete, setRoundSummaryIncomplete] = useState(false)
 
   const boardStartRef = useRef(0)
   const commitGuardRef = useRef(false) // guards against a double board-submit, same pattern as app/quiz/page.tsx
@@ -140,6 +144,17 @@ export default function MatchGame() {
   const progressVersionRef = useRef(0)
   const placementQueueRef = useRef<Promise<void>>(Promise.resolve())
   const placementSyncErrorRef = useRef(false)
+  const completedBoardCountRef = useRef(0)
+
+  function abandonFailedServe(cfg: GameConfig, state: LeverState, round: number, boardOrdinal: number) {
+    if (boardOrdinal === 1) {
+      emit({
+        event_type: 'round_start', game_type: MATCH_GAME_ID, mode: cfg.mode, lever: cfg.lever,
+        round, difficulty_level: resolveLever(cfg, state, 'board').difficulty,
+      })
+    }
+    abandonRound(round, { game_type: MATCH_GAME_ID, mode: cfg.mode, lever: cfg.lever })
+  }
 
   const isTime = config?.lever === 'time'
 
@@ -166,6 +181,7 @@ export default function MatchGame() {
       const data = await res.json() as {
         ok?: unknown; error?: unknown; retryable?: unknown
         clues?: unknown; terms?: unknown; boardToken?: unknown; difficultyHonored?: unknown; progressVersion?: unknown; placements?: unknown; remainingTimeSeconds?: unknown; lever?: unknown
+        attemptSessionId?: unknown; clientRound?: unknown; boardOrdinal?: unknown; createdByRequest?: unknown
       }
       const responseKind = classifyServeResponse(
         res.status,
@@ -188,7 +204,7 @@ export default function MatchGame() {
         // for exactly this: a board fetch failure ends a started round without
         // completing it, same category as the quiz's abandoned-round fix (1 Aug
         // 2026) and match's own reintroduction of it (package A1).
-        abandonRound(round, { game_type: MATCH_GAME_ID, mode: cfg.mode, lever: cfg.lever })
+        abandonFailedServe(cfg, state, round, boardOrdinal)
         setPhase('setup')
         return
       }
@@ -210,7 +226,14 @@ export default function MatchGame() {
         throw new Error('match board response missing server countdown')
       }
       if (data.lever === 'none' && data.remainingTimeSeconds !== null) throw new Error('match timer-off board carried a countdown')
-      setBoard({ clues, terms, boardToken, progressVersion, timeLimited: data.lever === 'time' })
+      const servedRound = data.clientRound as number
+      const servedBoardOrdinal = data.boardOrdinal as number
+      const recoveredWithoutAggregates = data.attemptSessionId !== sessionId
+        || servedBoardOrdinal !== completedBoardCountRef.current + 1
+      setRoundSummaryIncomplete(recoveredWithoutAggregates)
+      setRoundNo(servedRound)
+      setBoard({ clues, terms, boardToken, progressVersion, timeLimited: data.lever === 'time',
+        attemptSessionId: data.attemptSessionId as string, clientRound: servedRound, boardOrdinal: servedBoardOrdinal })
       progressVersionRef.current = progressVersion
       placementQueueRef.current = Promise.resolve()
       placementSyncErrorRef.current = false
@@ -237,12 +260,18 @@ export default function MatchGame() {
         ? visibleSecondsAfterServe(data.remainingTimeSeconds as number, performance.now() - serveStartedAt)
         : 0)
       boardStartRef.current = Date.now()
+      if (data.createdByRequest === true && servedBoardOrdinal === 1 && data.attemptSessionId === sessionId) {
+        emit({
+          event_type: 'round_start', game_type: MATCH_GAME_ID, mode: cfg.mode, lever: cfg.lever,
+          round: servedRound, difficulty_level: resolveLever(cfg, state, 'board').difficulty,
+        })
+      }
       setPhase('playing')
     } catch (err) {
       console.error('match: board fetch failed', err)
       setBoardError('Boards are temporarily unavailable. Please try again.')
       // FIX 2: same round-number consumption as the non-ok branch above.
-      abandonRound(round, { game_type: MATCH_GAME_ID, mode: cfg.mode, lever: cfg.lever })
+      abandonFailedServe(cfg, state, round, boardOrdinal)
       setPhase('setup')
     }
   }
@@ -254,13 +283,11 @@ export default function MatchGame() {
     const nextRoundNo = session.roundsPlayed + 1
     setRoundNo(nextRoundNo)
     setRoundTotals(EMPTY_TOTALS)
+    completedBoardCountRef.current = 0
+    setRoundSummaryIncomplete(false)
     roundNetRef.current = 0
     setScored(null)
     setLeverState(startState)
-    emit({
-      event_type: 'round_start', game_type: MATCH_GAME_ID, mode: cfg.mode, lever: cfg.lever,
-      round: nextRoundNo, difficulty_level: resolveLever(cfg, startState, 'board').difficulty,
-    })
     void fetchBoard(cfg, startState, nextRoundNo, 1)
   }
 
@@ -325,14 +352,14 @@ export default function MatchGame() {
   //
   // Shared by every exit path (Exit button, tab close/refresh, browser Back,
   // any client-side navigation) via useAbandonOnPagehide below -- this is the
-  // one implementation, not a copy kept in sync by hand. `abandonRound` is
-  // real and not "pointless once unloading": it emits round_stop (lib/game/
-  // game-context.tsx -> logEvent.ts), which already fires
-  // fetch('/api/events', { keepalive: true }) with no preceding await, so
-  // it's exactly as durable as the board abandon-submit below.
+  // one implementation, not a copy kept in sync by hand. A confirmed board
+  // is terminalized server-side, so only the local cursor moves here; a
+  // pre-board failure still uses the client-owned abandonRound path below.
   function abandonInFlightBoard() {
     if ((phase === 'playing' || phase === 'timedOut') && board && config) {
+      if (board.attemptSessionId === sessionId) noteServerOwnedRoundTerminal(board.clientRound)
       void submitBoard(config, leverState, 'manual', { terminalReason: 'abandoned', keepalive: true })
+      return
     }
     if (config && roundNo > 0) {
       abandonRound(roundNo, { game_type: MATCH_GAME_ID, mode: config.mode, lever: config.lever })
@@ -356,6 +383,10 @@ export default function MatchGame() {
 
   function finishRound() {
     if (!config) return
+    if (roundSummaryIncomplete) {
+      router.push('/')
+      return
+    }
     const summary: RoundSummary = {
       net: roundTotals.net,
       potential: roundTotals.potential,
@@ -377,7 +408,7 @@ export default function MatchGame() {
   // (lib/game/game-context.tsx) makes this fire once per round even though
   // this effect is allowed to re-run.
   useEffect(() => {
-    if (phase !== 'roundResult' || !config) return
+    if (phase !== 'roundResult' || !config || roundSummaryIncomplete) return
     announceRoundOffer(roundNo, { game_type: MATCH_GAME_ID, mode: config.mode, lever: config.lever })
   }, [phase, roundNo, config, announceRoundOffer])
 
@@ -506,10 +537,14 @@ export default function MatchGame() {
         return
       }
       const result = data as ScoredBoard
+      if (result.roundStopped === true && board.attemptSessionId === sessionId) {
+        noteServerOwnedRoundTerminal(board.clientRound)
+      }
       // A timed-out board can contain correct placements for the research
       // record, but cannot advance adaptivity or count as a board success.
       const succeeded = !result.timedOut && boardSucceeded(result.correctCount, result.total)
       roundNetRef.current += result.net
+      completedBoardCountRef.current += 1
       setScored(result)
       setRoundTotals((t) => ({
         net: t.net + result.net,
@@ -620,10 +655,14 @@ export default function MatchGame() {
 
   function nextBoard() {
     if (!config) return
+    if (roundSummaryIncomplete) {
+      router.push('/')
+      return
+    }
     if (roundTotals.boardsPlayed >= BOARDS_PER_ROUND) {
       finishRound()
     } else {
-      void fetchBoard(config, leverState, roundNo, roundTotals.boardsPlayed + 1)
+      void fetchBoard(config, leverState, roundNo, (board?.boardOrdinal ?? roundTotals.boardsPlayed) + 1)
     }
   }
 

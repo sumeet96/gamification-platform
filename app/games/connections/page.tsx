@@ -55,7 +55,10 @@ interface Tile { contentItemId: string; text: string }
 // boardId (FIX 6, A5 review): the plain board id the board route now also
 // returns -- not secret (unlike the shuffle seed, which never leaves the
 // server), needed so board_reported_ambiguous can be joined back to a board.
-interface BoardData { tiles: Tile[]; boardToken: string; boardId: string; progressVersion: number }
+interface BoardData {
+  tiles: Tile[]; boardToken: string; boardId: string; progressVersion: number; observationsComplete: boolean
+  attemptSessionId: string; clientRound: number; boardOrdinal: number
+}
 interface SolvedGroup { groupId: string; groupOrdinal: number; label: string; tileIds: string[] }
 
 interface GuessResponse {
@@ -86,6 +89,7 @@ interface CompleteResponse {
   potential?: number
   perfect?: boolean
   duplicate?: boolean
+  roundStopped?: boolean
 }
 
 type Phase = 'setup' | 'loading' | 'playing' | 'boardResult' | 'roundResult'
@@ -113,7 +117,7 @@ const EMPTY_TOTALS: RoundTotals = {
 export default function ConnectionsGame() {
   const router = useRouter()
   const {
-    session, sessionId, studentId, setConfig, recordRound, registerContinue, announceRoundOffer, abandonRound, emit,
+    session, sessionId, studentId, setConfig, recordRound, noteServerOwnedRoundTerminal, registerContinue, announceRoundOffer, abandonRound, emit,
   } = useGame()
 
   const [phase, setPhase] = useState<Phase>('setup')
@@ -133,12 +137,27 @@ export default function ConnectionsGame() {
   const [roundTotals, setRoundTotals] = useState<RoundTotals>(EMPTY_TOTALS)
   const [roundNo, setRoundNo] = useState(0)
   const [boardError, setBoardError] = useState<string | null>(null)
+  const [roundSummaryIncomplete, setRoundSummaryIncomplete] = useState(false)
 
   const boardStartRef = useRef(0)
   const guessGuardRef = useRef(false) // guards a double guess-submit
   const completeGuardRef = useRef(false) // guards a double/duplicate board-complete submit
   const roundNetRef = useRef(0)
   const tilesByIdRef = useRef<Map<string, Tile>>(new Map())
+  const completedBoardCountRef = useRef(0)
+
+  function abandonFailedServe(round: number, boardOrdinal: number) {
+    // A round does not exist until its first board is served. Preserve the
+    // established start/stop pair for an ordinal-1 failure, but never invent
+    // a second start for a later board in an already-started round.
+    if (boardOrdinal === 1) {
+      emit({
+        event_type: 'round_start', game_type: CONNECTIONS_GAME_ID,
+        mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever, round,
+      })
+    }
+    abandonRound(round, { game_type: CONNECTIONS_GAME_ID, mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever })
+  }
 
   // ---- Board fetch -----------------------------------------------------
 
@@ -152,6 +171,7 @@ export default function ConnectionsGame() {
         ok?: unknown; error?: unknown; retryable?: unknown
         tiles?: unknown; boardToken?: unknown; boardId?: unknown; progressVersion?: unknown
         solvedGroups?: unknown; mistakes?: unknown
+        observationsComplete?: unknown; attemptSessionId?: unknown; clientRound?: unknown; boardOrdinal?: unknown; createdByRequest?: unknown
       }
       const responseKind = classifyServeResponse(
         res.status,
@@ -167,14 +187,21 @@ export default function ConnectionsGame() {
               ? 'Connections boards are temporarily unavailable. Please try again.'
               : 'Could not load a board. Please try again.'
         )
-        abandonRound(round, { game_type: CONNECTIONS_GAME_ID, mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever })
+        abandonFailedServe(round, boardOrdinal)
         setPhase('setup')
         return
       }
       const tiles: Tile[] = data.tiles as Tile[]
+      const servedRound = data.clientRound as number
+      const servedBoardOrdinal = data.boardOrdinal as number
+      const recoveredWithoutAggregates = data.attemptSessionId !== sessionId
+        || servedBoardOrdinal !== completedBoardCountRef.current + 1
+      setRoundSummaryIncomplete(recoveredWithoutAggregates)
+      setRoundNo(servedRound)
       tilesByIdRef.current = new Map(tiles.map((t) => [t.contentItemId, t]))
       setBoard({ tiles, boardToken: data.boardToken as string, boardId: data.boardId as string,
-        progressVersion: data.progressVersion as number })
+        progressVersion: data.progressVersion as number, observationsComplete: data.observationsComplete === true,
+        attemptSessionId: data.attemptSessionId as string, clientRound: servedRound, boardOrdinal: servedBoardOrdinal })
       setTileOrder(tiles.map((t) => t.contentItemId))
       setSolvedGroups(data.solvedGroups as SolvedGroup[])
       setMistakes(data.mistakes as number)
@@ -186,11 +213,17 @@ export default function ConnectionsGame() {
       setCompleteError(null)
       setLastScored(null)
       boardStartRef.current = Date.now()
+      if (data.createdByRequest === true && servedBoardOrdinal === 1 && data.attemptSessionId === sessionId) {
+        emit({
+          event_type: 'round_start', game_type: CONNECTIONS_GAME_ID,
+          mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever, round: servedRound,
+        })
+      }
       setPhase('playing')
     } catch (err) {
       console.error('connections: board fetch failed', err)
       setBoardError('Connections boards are temporarily unavailable. Please try again.')
-      abandonRound(round, { game_type: CONNECTIONS_GAME_ID, mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever })
+      abandonFailedServe(round, boardOrdinal)
       setPhase('setup')
     }
   }
@@ -205,11 +238,9 @@ export default function ConnectionsGame() {
     const nextRoundNo = session.roundsPlayed + 1
     setRoundNo(nextRoundNo)
     setRoundTotals(EMPTY_TOTALS)
+    completedBoardCountRef.current = 0
+    setRoundSummaryIncomplete(false)
     roundNetRef.current = 0
-    emit({
-      event_type: 'round_start', game_type: CONNECTIONS_GAME_ID,
-      mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever, round: nextRoundNo,
-    })
     void fetchBoard(nextRoundNo, 1)
   }
 
@@ -247,6 +278,7 @@ export default function ConnectionsGame() {
   // emit round_stop, or a pagehide race would create an unlinked duplicate.
   function abandonInFlightBoard() {
     if (phase === 'playing' && board) {
+      if (board.attemptSessionId === sessionId) noteServerOwnedRoundTerminal(board.clientRound)
       void completeBoard('abandoned', { keepalive: true })
     }
   }
@@ -267,6 +299,10 @@ export default function ConnectionsGame() {
   }
 
   function finishRound() {
+    if (roundSummaryIncomplete) {
+      router.push('/')
+      return
+    }
     // recordRound is what makes session.roundsPlayed advance -- must run
     // before this round's results render, or the next beginRound()/
     // registerContinue() call reads a stale count and reuses this round's
@@ -291,7 +327,7 @@ export default function ConnectionsGame() {
   }
 
   useEffect(() => {
-    if (phase !== 'roundResult') return
+    if (phase !== 'roundResult' || roundSummaryIncomplete) return
     announceRoundOffer(roundNo, { game_type: CONNECTIONS_GAME_ID, mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever })
   }, [phase, roundNo, announceRoundOffer])
 
@@ -387,6 +423,7 @@ export default function ConnectionsGame() {
   // this depends on.
   function applyCompleteResult(data: CompleteResponse) {
     roundNetRef.current += data.net ?? 0
+    completedBoardCountRef.current += 1
     setRoundTotals((t) => ({
       net: t.net + (data.net ?? 0),
       potential: t.potential + (data.potential ?? 0),
@@ -429,6 +466,7 @@ export default function ConnectionsGame() {
           round: roundNo,
           boards_completed: roundTotals.boardsPlayed + 1,
           deselect_count: deselectCount,
+          observations_complete: board.observationsComplete,
           shuffle_count: shuffleCount,
           time_taken_ms: elapsed,
           terminal_reason: reason,
@@ -437,6 +475,9 @@ export default function ConnectionsGame() {
       })
       if (reason === 'abandoned') return // fire-and-forget: navigating away regardless
       const data = (await res.json()) as CompleteResponse
+      if (data.roundStopped === true && board.attemptSessionId === sessionId) {
+        noteServerOwnedRoundTerminal(board.clientRound)
+      }
       if (!res.ok || !data?.ok) {
         if (data?.duplicate) {
           // FIX 7: the first attempt's response was lost (network drop, tab
@@ -477,10 +518,14 @@ export default function ConnectionsGame() {
   }, [phase, board, solvedGroups.length, mistakes])
 
   function nextBoard() {
+    if (roundSummaryIncomplete) {
+      router.push('/')
+      return
+    }
     if (roundTotals.boardsPlayed >= BOARDS_PER_ROUND) {
       finishRound()
     } else {
-      void fetchBoard(roundNo, roundTotals.boardsPlayed + 1)
+      void fetchBoard(roundNo, (board?.boardOrdinal ?? roundTotals.boardsPlayed) + 1)
     }
   }
 
@@ -521,6 +566,7 @@ export default function ConnectionsGame() {
   function reportAmbiguous() {
     if (ambiguousReported || !board) return
     setAmbiguousReported(true)
+    if (board.attemptSessionId !== sessionId) return
     emit({
       event_type: 'board_reported_ambiguous', game_type: CONNECTIONS_GAME_ID,
       mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever, round: roundNo,

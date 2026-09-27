@@ -119,7 +119,9 @@ export async function GET(req: Request) {
     const mistakes = progressRows.filter((row) => row.event_type === 'guess_submitted' && row.is_correct === false).length
     const boardToken = issueBoardToken(openAttempt.servedItemIds, student.id, false, snapshot.boardId, 'connections', Math.floor(openAttempt.openedAt.getTime() / 1000), courseId, openAttempt.id, openAttempt.currentTokenNonce)
     return Response.json({ ok: true, tiles, boardToken, difficultyHonored: false, boardId: snapshot.boardId,
-      progressVersion: openAttempt.currentProgressVersion, solvedGroups, mistakes })
+      progressVersion: openAttempt.currentProgressVersion, solvedGroups, mistakes, observationsComplete: false,
+      attemptSessionId: openAttempt.sessionId, clientRound: openAttempt.clientRound,
+      boardOrdinal: openAttempt.boardOrdinal, createdByRequest: false })
   }
   let allBoards: EligibleConnectionsBoard[]
   try {
@@ -287,7 +289,7 @@ export async function GET(req: Request) {
   const tilesById = new Map(snapshot.groups.flatMap((group) => group.members.map((member) => [member.contentItemId, member] as const)))
   const servedTiles = snapshot.tileOrder.map((id) => tilesById.get(id)).filter((tile): tile is { contentItemId: string; text: string } => tile !== undefined)
   if (servedTiles.length !== 16) return Response.json({ ok: false, error: 'failed to load board' }, { status: 500 })
-  const boardToken = issueBoardToken(attempt.servedItemIds, student.id, difficultyHonored, snapshot.boardId, 'connections', Math.floor(attempt.openedAt.getTime() / 1000), undefined, attempt.id, attempt.currentTokenNonce)
+  const boardToken = issueBoardToken(attempt.servedItemIds, student.id, difficultyHonored, snapshot.boardId, 'connections', Math.floor(attempt.openedAt.getTime() / 1000), courseId, attempt.id, attempt.currentTokenNonce)
 
   // Two server-only marker/log rows, same split match uses (board_token_issued
   // for the security supersession check; board_served is Connections' own
@@ -310,6 +312,11 @@ export async function GET(req: Request) {
     // reportAmbiguous()).
     boardId: snapshot.boardId,
     progressVersion: attempt.currentProgressVersion,
+    observationsComplete: attempt.createdByRequest,
+    attemptSessionId: attempt.sessionId,
+    clientRound: attempt.clientRound,
+    boardOrdinal: attempt.boardOrdinal,
+    createdByRequest: attempt.createdByRequest,
     solvedGroups: [],
     mistakes: 0,
   })

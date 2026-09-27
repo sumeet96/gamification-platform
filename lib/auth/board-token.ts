@@ -67,20 +67,14 @@ export interface BoardTokenPayload {
   // don't carry which route is allowed to accept it. Deliberately NOT read
   // by anything else: match and connections never set or check it.
   gameType?: string
-  // Crossword `board_complete` last-resort attribution fallback (1 Sep 2026,
-  // closing the window `8e60821` narrowed but did not close) -- undefined
-  // for every match/connections token, and optional even for crossword: match
-  // and Connections tokens never carry it at all, and crossword tokens issued
-  // before this change (still redeemable for up to BOARD_TOKEN_TTL_SECONDS
-  // after deploy) don't have it either. app/api/crossword/board/route.ts:233
-  // stamps the courseId it already resolved server-side (guaranteed non-null
-  // past that route's own early return -- see the comment at its line 272)
-  // at issue time; submit/route.ts reads it back ONLY after both the cached
-  // and uncached course lookups have failed. Because the whole payload is
-  // HMAC-signed and verified with timingSafeEqual (this module's header), a
-  // stamped value here is server-asserted, not client-forgeable -- reading it
-  // back is not "trusting the client", it is trusting this route's own
-  // earlier, already-verified assertion.
+  // A server-resolved course snapshot for board-submit recovery. Crossword
+  // and Connections stamp it at issue time; their submit routes may use it
+  // only after a transient current-enrollment lookup failure, then still bind
+  // the request to the signed attempt, student, nonce and board. The payload
+  // is HMAC-signed and verified with timingSafeEqual, so this is the serving
+  // route's earlier assertion, never a client claim. It remains optional for
+  // legacy in-flight tokens and issuers such as Match that do not need this
+  // recovery path.
   courseId?: string
   // Board attempts are server-side state. Match stamps this opaque id into
   // tokens so submit and the terminal-event route can bind a browser request
@@ -131,8 +125,8 @@ export function issueBoardToken(
     difficultyHonored,
     // Omitted (not just `undefined`) from the serialised payload when the
     // caller doesn't pass one -- JSON.stringify drops `undefined` values, so
-    // a match/connections token's payload shape is byte-identical to before
-    // either field existed. Verified in tests/board-token.test.ts.
+    // a legacy token's payload shape is byte-identical to before either field
+    // existed. Verified in tests/board-token.test.ts.
     boardId,
     gameType,
     courseId,

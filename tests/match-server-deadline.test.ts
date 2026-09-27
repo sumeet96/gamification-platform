@@ -24,7 +24,7 @@ test('late Match claims keep acknowledged pair facts and apply only the fixed fl
   assert.match(source, /attempt\.terminalSource === 'expiry' && attempt\.deadlineAt !== null/)
   assert.match(source, /timedOut: true/)
   assert.match(source, /'submitted', 'expiry', version - 1, true/)
-  assert.match(source, /case when \$6 then coalesce\(deadline_at, expires_at\) else now\(\) end/)
+  assert.match(source, /case when \$6(::boolean)? then coalesce\(deadline_at, expires_at\) else now\(\) end/)
 })
 
 test('Match client does not treat factual timeout placements as an adaptivity success', () => {

@@ -145,6 +145,8 @@ export async function GET(req: Request) {
       boardToken, timeLimitSeconds: snapshot.timeWindowSeconds, serverElapsedMs,
       checksRemaining: Math.max(0, checkBudgetTotal - (saved?.checksUsed ?? 0)),
       grid: saved?.cells ?? {}, progressVersion: openAttempt.currentProgressVersion,
+      attemptSessionId: openAttempt.sessionId, clientRound: openAttempt.clientRound,
+      boardOrdinal: openAttempt.boardOrdinal, createdByRequest: false,
     })
   }
   let allBoardRows: Array<{ id: string; subject: string; width: number; height: number }>
@@ -412,5 +414,9 @@ export async function GET(req: Request) {
     timeLimitSeconds,
     serverElapsedMs,
     checksRemaining,
+    attemptSessionId: attempt.sessionId,
+    clientRound: attempt.clientRound,
+    boardOrdinal: attempt.boardOrdinal,
+    createdByRequest: attempt.createdByRequest,
   })
 }

@@ -28,7 +28,7 @@ test('Match finalization is one claimed-attempt CTE with linked terminal records
   assert.match(source, /with event_ids as \([\s\S]*?claimed as \([\s\S]*?update board_attempts/)
   assert.match(source, /and state='open' and current_progress_version=\$5/)
   assert.match(source, /board_attempt_id/)
-  assert.match(source, /round_stop_event_id=case when \$10 then \(select stop_id from event_ids\)/)
+  assert.match(source, /round_stop_event_id=case when \$10(::boolean)? then \(select stop_id from event_ids\)/)
   assert.match(source, /terminalReason === 'submitted' && pair\.correct \? snapshot\.points\.perPair : 0/)
   assert.match(source, /terminalSource === 'expiry'/)
 })

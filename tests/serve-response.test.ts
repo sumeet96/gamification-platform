@@ -53,8 +53,16 @@ test('quiz and word payloads reject unanswerable option sets', () => {
 })
 
 test('board payloads reject duplicate identities and incomplete crossword geometry', () => {
+  const lifecycle = {
+    attemptSessionId: 'sess_test',
+    clientRound: 1,
+    boardOrdinal: 1,
+    createdByRequest: true,
+  }
+
   const match = {
     ok: true,
+    ...lifecycle,
     boardToken: 'signed',
     clues: Array.from({ length: 6 }, (_, index) => ({ itemId: `m${index}`, clue: `Clue ${index}` })),
     terms: Array.from({ length: 6 }, (_, index) => `Term ${index}`),
@@ -65,6 +73,7 @@ test('board payloads reject duplicate identities and incomplete crossword geomet
 
   const connections = {
     ok: true,
+    ...lifecycle,
     boardId: 'board',
     boardToken: 'signed',
     progressVersion: 0,
@@ -80,10 +89,13 @@ test('board payloads reject duplicate identities and incomplete crossword geomet
 
   const entry = { contentItemId: 'x1', clue: 'Across clue', x: 0, y: 0, direction: 'H', length: 3, ordinal: 1 }
   const crossword = {
-    ok: true, boardId: 'crossword', boardToken: 'signed', width: 3, height: 3,
+    ok: true, ...lifecycle, boardId: 'crossword', boardToken: 'signed', width: 3, height: 3,
     timeLimitSeconds: 90, entries: [entry],
   }
   assert.equal(isCrosswordServePayload(crossword), true)
+  assert.equal(isCrosswordServePayload({ ...crossword, timeLimitSeconds: null }), true)
+  assert.equal(isCrosswordServePayload({ ...crossword, timeLimitSeconds: -1 }), false)
+  assert.equal(isCrosswordServePayload({ ...crossword, timeLimitSeconds: '90' }), false)
   assert.equal(isCrosswordServePayload({ ...crossword, width: -1 }), false)
   assert.equal(isCrosswordServePayload({ ...crossword, width: 2.5 }), false)
   for (const missing of ['x', 'y', 'direction', 'ordinal'] as const) {

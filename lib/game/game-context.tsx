@@ -40,6 +40,10 @@ interface GameState {
   // a raw `config` field, so a foreign game's config can never leak in.
   getConfig: (ownerGameId: string) => GameConfig | null
   recordRound: (r: RoundSummary) => void
+  // The board finalizers own their terminal event rows, including round_stop.
+  // This advances only the client cursor after a confirmed server-owned
+  // terminal action; it deliberately emits nothing and changes no totals.
+  noteServerOwnedRoundTerminal: (round: number) => void
   registerContinue: () => void
   // Emits 'round_offer' the first time the results screen actually renders the
   // Keep Going affordance for a given round, and never again for that same round
@@ -82,6 +86,10 @@ export function GameProvider({ children }: { children: ReactNode }) {
   // /api/auth/me, not from anything the server would trust back — see fetchStudentId.
   // Null until the fetch resolves (or if it fails); events go out without it until then.
   const [studentId, setStudentId] = useState<string | null>(null)
+  const sessionIdRef = useRef('')
+  const sessionRef = useRef<SessionTotals>(EMPTY_SESSION)
+  const configRef = useRef<GameConfig | null>(null)
+  const lastRoundRef = useRef<RoundSummary | null>(null)
   const hydrated = useRef(false)
   // Guards 'round_offer' so it fires exactly once per round. A ref, not the
   // effect dependency array that calls announceRoundOffer from app/results/page.tsx --
@@ -108,9 +116,19 @@ export function GameProvider({ children }: { children: ReactNode }) {
       if (raw) {
         const p = JSON.parse(raw)
         id = p.sessionId || ''
-        if (p.config) setConfigState(p.config)
-        if (p.session) setSession({ ...EMPTY_SESSION, ...p.session })
-        if (p.lastRound) setLastRound(p.lastRound)
+        if (p.config) {
+          configRef.current = p.config
+          setConfigState(p.config)
+        }
+        if (p.session) {
+          const restoredSession = { ...EMPTY_SESSION, ...p.session }
+          sessionRef.current = restoredSession
+          setSession(restoredSession)
+        }
+        if (p.lastRound) {
+          lastRoundRef.current = p.lastRound
+          setLastRound(p.lastRound)
+        }
         // Restore the offer guard too. A ref alone dies on a hard reload, and a student
         // refreshing /results would emit a second round_offer for the same round -- which
         // inflates the denominator of the persistence measure this event exists to provide.
@@ -121,6 +139,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
     }
     const isNew = !id
     if (!id) id = (globalThis.crypto?.randomUUID?.() ?? `s_${Date.now()}_${Math.random()}`)
+    sessionIdRef.current = id
     setSessionId(id)
     hydrated.current = true
     if (isNew) logEvent({ session_id: id, event_type: 'session_start' })
@@ -155,7 +174,11 @@ export function GameProvider({ children }: { children: ReactNode }) {
     // the quiz-page call sites that emit round_stop.
     if (e.event_type === 'round_stop' && typeof e.round === 'number') {
       const stoppedRound = e.round
-      setSession((s) => (stoppedRound > s.roundsPlayed ? { ...s, roundsPlayed: stoppedRound } : s))
+      setSession((s) => {
+        const next = stoppedRound > s.roundsPlayed ? { ...s, roundsPlayed: stoppedRound } : s
+        sessionRef.current = next
+        return next
+      })
     }
     if (sessionId) logEvent({ session_id: sessionId, client_student_id: studentId ?? undefined, ...e })
   }
@@ -196,19 +219,61 @@ export function GameProvider({ children }: { children: ReactNode }) {
     emit({ event_type: 'round_stop', round, ...ctx })
   }
 
-  const setConfig = (c: GameConfig) => setConfigState(c)
+  const setConfig = (c: GameConfig) => {
+    configRef.current = c
+    setConfigState(c)
+  }
   const getConfig = (ownerGameId: string): GameConfig | null => configBelongsTo(config, ownerGameId)
+
+  const noteServerOwnedRoundTerminal = (round: number) => {
+    if (!Number.isSafeInteger(round) || round < 1 || round > 2_147_483_647) return
+    const cursor = Math.max(sessionRef.current.roundsPlayed, round)
+    sessionRef.current = { ...sessionRef.current, roundsPlayed: cursor }
+    setSession((s) => {
+      const nextCursor = Math.max(s.roundsPlayed, cursor)
+      const next = nextCursor === s.roundsPlayed ? s : { ...s, roundsPlayed: nextCursor }
+      sessionRef.current = next
+      return next
+    })
+    // An Exit immediately navigates or closes the document. Write only the
+    // cursor through now, preserving the persisted config, totals, result and
+    // offer guard until React's ordinary persistence effect catches up.
+    try {
+      const raw = sessionStorage.getItem(STORAGE_KEY)
+      const persisted = raw ? JSON.parse(raw) : null
+      const saved = persisted && typeof persisted === 'object' && !Array.isArray(persisted)
+        ? persisted as Record<string, unknown>
+        : {}
+      const savedSession = saved.session && typeof saved.session === 'object' && !Array.isArray(saved.session)
+        ? saved.session as Record<string, unknown>
+        : {}
+      const savedRounds = typeof savedSession.roundsPlayed === 'number' && Number.isSafeInteger(savedSession.roundsPlayed)
+        ? savedSession.roundsPlayed
+        : 0
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify({
+        ...saved,
+        sessionId: typeof saved.sessionId === 'string' ? saved.sessionId : sessionIdRef.current,
+        config: saved.config ?? configRef.current,
+        session: { ...EMPTY_SESSION, ...savedSession, roundsPlayed: Math.max(savedRounds, cursor) },
+        lastRound: saved.lastRound ?? lastRoundRef.current,
+        offeredRound: saved.offeredRound ?? offeredRoundRef.current,
+      }))
+    } catch {
+      /* the in-memory cursor still protects this mounted tab */
+    }
+  }
 
   const recordRound = (r: RoundSummary) => {
     setSession((s) => ({
       net: s.net + r.net,
       potential: s.potential + r.potential,
-      roundsPlayed: s.roundsPlayed + 1,
+      roundsPlayed: Math.max(s.roundsPlayed, r.round),
       continues: s.continues,
       correct: s.correct + r.correct,
       wrong: s.wrong + r.wrong,
       answered: s.answered + r.answered,
     }))
+    lastRoundRef.current = r
     setLastRound(r)
   }
 
@@ -224,9 +289,13 @@ export function GameProvider({ children }: { children: ReactNode }) {
   const resetSession = () => {
     try { sessionStorage.removeItem(STORAGE_KEY) } catch { /* ignore */ }
     const id = globalThis.crypto?.randomUUID?.() ?? `s_${Date.now()}_${Math.random()}`
+    sessionIdRef.current = id
     setSessionId(id)
+    sessionRef.current = EMPTY_SESSION
     setSession(EMPTY_SESSION)
+    lastRoundRef.current = null
     setLastRound(null)
+    configRef.current = null
     setConfigState(null)
     // A new session means round numbering restarts at 1, so a stale "already
     // offered round 1" guard from the previous student's session must not
@@ -250,7 +319,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
 
   return (
     <GameContext.Provider
-      value={{ sessionId, session, lastRound, studentId, setConfig, getConfig, recordRound, registerContinue, announceRoundOffer, abandonRound, resetSession, emit }}
+      value={{ sessionId, session, lastRound, studentId, setConfig, getConfig, recordRound, noteServerOwnedRoundTerminal, registerContinue, announceRoundOffer, abandonRound, resetSession, emit }}
     >
       {children}
     </GameContext.Provider>

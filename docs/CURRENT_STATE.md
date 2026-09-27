@@ -1,4 +1,4 @@
-# Current state — 16 September 2026
+# Current state â€” 16 September 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
 
@@ -15,12 +15,12 @@ Specification and evidence: `docs/architecture/serving-failure-recovery.md`.
 
 **Abandoned boards are now recorded everywhere except a mobile OS tab kill, and the foundation for
 that remaining case is committed.** Match previously wrote NO scoring
-row when a student left a board — the board vanished from the event log, which is the research
+row when a student left a board â€” the board vanished from the event log, which is the research
 deliverable. Two packages closed that: `be057f7` (Gap A, the header Exit button) and `ef909a9`
 (Gap B, tab close / refresh / browser Back, via a new `lib/game/use-abandon-on-pagehide.ts`). All
 four exit paths across all three board games now write exactly one scoring row plus one `round_stop`.
 An abandoned MATCH board scores net zero and is excluded from student-facing statistics; connections
-and crossword keep what the student genuinely earned. That difference is deliberate — see "Decisions".
+and crossword keep what the student genuinely earned. That difference is deliberate â€” see "Decisions".
 
 `db/042_add_stale_board_expiry.sql` is applied on the pilot branch. It adds the intentionally empty,
 server-owned `board_attempts` lifecycle record and nullable event links needed to close the
@@ -31,10 +31,10 @@ rejected partial finalizer was removed rather than risk score corruption.
 
 **The quiz no longer over-promises.** `3fc3377` added `GET /api/questions/count` so the setup screen
 shows `min(nominal, servable)` instead of the nominal 20. Three other carried-over items were settled
-as DECISIONS rather than fixed; `HANDOFF.md` §54 has the arithmetic.
+as DECISIONS rather than fixed; `HANDOFF.md` Â§54 has the arithmetic.
 
 **The pilot's blocker is unchanged and is not technical.** The Business Gamification course still does
-not exist in the database. There is one course — `Digital Transformation` (`DT-2026`, id 8), the
+not exist in the database. There is one course â€” `Digital Transformation` (`DT-2026`, id 8), the
 retired corpus, 81 content items, 14 approved MCQs, 54 servable term rows. No pilot student can sign
 up because there is nothing to sign up to.
 
@@ -62,8 +62,8 @@ again the moment one does:** run `npx neonctl deploy` BEFORE `git push`.
 ## In progress right now
 
 **Application work is paused at a safe stale-board-expiry foundation.** The serving-failure package went
-design challenge → implementation → browser verification → adversarial review → fixes →
-second review → full gates. Final gates are 806/806 tests, clean standalone TypeScript,
+design challenge â†’ implementation â†’ browser verification â†’ adversarial review â†’ fixes â†’
+second review â†’ full gates. Final gates are 806/806 tests, clean standalone TypeScript,
 clean production build and clean diff check. The completed reviewer found no answer-key,
 scoring-authority, course-scope or token/marker weakening. A separate Sol security agent
 hit the account usage limit and produced no review; do not claim one from it.
@@ -73,7 +73,7 @@ passed **806/806**, and standalone TypeScript passed. A post-apply pilot-Neon ve
 0 attempt rows, nullable event links, and all six required indexes valid and ready. There is no browser
 validation for this incomplete package.
 
-### Operational recipes that cost real time to learn — reuse, do not rediscover
+### Operational recipes that cost real time to learn â€” reuse, do not rediscover
 
 ```bash
 # ALWAYS clear .next first. Restarting the dev server against an existing .next
@@ -106,10 +106,10 @@ Live harnesses, all gitignored in `spike-data/`: `all-tiles-recon.mjs`, `play-ro
   while dropping the floor would make quitting strictly dominate submitting on a weak board.
   `terminalReason` is a REQUIRED parameter so no call site can silently inherit the ungated behaviour.
 - **Connections' quit-to-dodge incentive is deliberately NOT fixed, and must not be "made consistent
-  with match".** At 0 groups / 3 mistakes, quitting costs −30 and playing on costs −70. Net-zero would
-  make quitting cost 0, taking the advantage from 40 to 70 — the opposite of a fix. In match the
+  with match".** At 0 groups / 3 mistakes, quitting costs âˆ’30 and playing on costs âˆ’70. Net-zero would
+  make quitting cost 0, taking the advantage from 40 to 70 â€” the opposite of a fix. In match the
   alternative to abandoning is SUBMITTING (can be positive); in connections it is CONTINUING (can
-  reach −70). Revisit only if the leaderboard ships.
+  reach âˆ’70). Revisit only if the leaderboard ships.
 - **Crossword needs no terminal-reason gating.** The farm-by-quitting attack was closed 8 Aug by
   scaling `checkBonus`/`timeBonus` by `fractionCorrect`, and `timeBonusFor` is flat inside its window,
   so quitting early buys nothing. Continuing strictly dominates quitting everywhere. Adding net-zero
@@ -122,7 +122,7 @@ Live harnesses, all gitignored in `spike-data/`: `all-tiles-recon.mjs`, `play-ro
 - **`event.persisted` is skipped on pagehide.** A bfcache-restorable page may come back with the board
   intact; abandoning it would make the student's real submit fail as a duplicate and destroy completed
   work.
-- **`'submitted'` is stored as NULL in `events.terminal_reason`** — `db/011`'s CHECK predates match and
+- **`'submitted'` is stored as NULL in `events.terminal_reason`** â€” `db/011`'s CHECK predates match and
   admits only `('solved','budget','abandoned')`. No migration was needed.
 
 ## Open questions / blocked on
@@ -135,15 +135,15 @@ Live harnesses, all gitignored in `spike-data/`: `all-tiles-recon.mjs`, `play-ro
 - **The course-join route has never executed** (`app/api/courses/join/route.ts`, the second arm-draw
   site). Test it the day a second course exists, BEFORE any student joins.
 - **The Business Gamification course does not exist.** Blocked on Prof. Singh's decks.
-- **Prof. Singh has approved none of the 2×2 design.** Randomisation may ship without him; the
+- **Prof. Singh has approved none of the 2Ã—2 design.** Randomisation may ship without him; the
   exposure may not.
 - **`.codex/` is approved persistent tooling.** The user authorized this commit and production
   push on 9 September. Stage only named files. Never use the removed paid CLI bridges.
 
 ## Next 3 actions
 
-1. **Send Prof. Singh the consent copy and the 2×2 design.** Unchanged, still the critical path.
-   `/about#data` is the text; `DECISIONS.md` § "The experimental design is a 2×2 factorial".
+1. **Send Prof. Singh the consent copy and the 2Ã—2 design.** Unchanged, still the critical path.
+   `/about#data` is the text; `DECISIONS.md` Â§ "The experimental design is a 2Ã—2 factorial".
 2. **Build server-side stale-board expiry**, the only remaining part of the abandonment story and the
    one that covers mobile. A board token issued and never terminated within a window gets swept and
    recorded.
@@ -154,14 +154,14 @@ Live harnesses, all gitignored in `spike-data/`: `all-tiles-recon.mjs`, `play-ro
 
 - **Do not diagnose a dev-server 404 as a code defect before `rm -rf .next`.** Restarting against an
   existing `.next` unregisters API route handlers. Only the three PUBLIC routes (`/api/auth/login`,
-  `/api/auth/signup`, `/api/auth/logout`) reveal it — every gated route returns proxy's 401 whether or
+  `/api/auth/signup`, `/api/auth/logout`) reveal it â€” every gated route returns proxy's 401 whether or
   not it is registered.
 - **Do not probe a route unauthenticated to prove it exists.** `proxy.ts` is deny-by-default and 401s
   BEFORE routing.
 - **Do not report a scoring defect before running a capability control on the same instrument.** Seven
   NULL-`student_id` match rows were reported as a data-integrity defect; they were the
   `client_student_id` anti-spoofing guard firing correctly on a forged field in the probe itself.
-- **Do not reason ahead of the file on this codebase — the comments are load-bearing.** Three wrong
+- **Do not reason ahead of the file on this codebase â€” the comments are load-bearing.** Three wrong
   escalations this session (the phantom match defect, a claimed "200-question round" that
   `app/quiz/page.tsx:99` already prevented and documented, and a crossword time-bonus exploit closed
   on 8 Aug). Each was contradicted by a comment in the file being discussed.
@@ -171,14 +171,14 @@ Live harnesses, all gitignored in `spike-data/`: `all-tiles-recon.mjs`, `play-ro
 - **Do not merge the stats exclusion across games.** It is scoped to `game_type = 'match'` on purpose:
   connections and crossword already write `terminal_reason = 'abandoned'` on their own rows.
 - **Intermittent `getaddrinfo ENOTFOUND api.c-4.us-east-2.aws.neon.tech`** hit several times locally.
-  Transient, not app code — retry before investigating.
+  Transient, not app code â€” retry before investigating.
 - Everything in the previous checkpoint's "Do not redo" still stands: no testing unpushed code against
   production; keep the row and mark `'unresolved'` when an arm cannot be resolved; do not delete the
   `wordle`/`fill-blanks` registry entries; do not add `comparison_arm` to `/api/auth/me`; do not filter
   the dashboard grid on `playable`; do not merge `EXPERIMENTAL_ARMS` with `LIVE_EXPERIMENTAL_ARMS`; no
   crossover, no section-level assignment, no stepped wedge, no leaderboard ranked on points.
 
-## Checkpoint � stale-board expiry repair remains blocked (20 Sep 2026)
+## Checkpoint — stale-board expiry repair remains blocked (20 Sep 2026)
 
 `5705cf9 feat: expire stale board attempts` is the last committed expiry implementation. Its follow-up repair is **uncommitted and not release-ready**. Do not push it, add a cron secret, or run live test-pupil/browser verification until the findings below are repaired and an adversarial reviewer approves the final diff.
 
@@ -196,9 +196,9 @@ Current working tree includes unrelated UI/analytics/public-route work (`app/lay
 
 Before deployment: run `git diff --check`, `npx tsc --noEmit`, `npm test`, the adversarial scoring/auth review, isolation check, then browser and cron verification with T808C8; clean it with the documented reset/purge scripts. Production still needs `CRON_SECRET` added and a deployment that reads it, but do that only after code approval.
 
-## Checkpoint — two-arm leaderboard and selected-deck releases (24 Sep 2026)
+## Checkpoint â€” two-arm leaderboard and selected-deck releases (24 Sep 2026)
 
-This section supersedes the older 2×2 and upload-triggered-generation descriptions above. The user reported Prof. Singh's 22 Sep request for timer-on versus timer-off, with the same arm-specific leaderboard in both conditions, and for question releases generated from an explicit set of uploaded PDF decks. This is an implementation draft, not documented supervisor approval.
+This section supersedes the older 2Ã—2 and upload-triggered-generation descriptions above. The user reported Prof. Singh's 22 Sep request for timer-on versus timer-off, with the same arm-specific leaderboard in both conditions, and for question releases generated from an explicit set of uploaded PDF decks. This is an implementation draft, not documented supervisor approval.
 
 The uncommitted tree now contains section-balanced two-arm assignment; reusable PDF deck registration; immutable selected-source manifests and release-owned candidates; six-game publication readiness with atomic active-release switching; candidate review controls; same-arm positive-score top-five standings with ties, 09:00/14:00/20:00 IST immutable snapshots, and one acknowledgement per student and snapshot. Published content is frozen by db/046. Quiz answers now require a single-use, student/course-bound serve anchor; the server sets a fixed timed-item deadline and the database scores late answers wrong. The former release's items/boards remain for history and issued attempts. The old comparison-arm column remains for historical analysis.
 
@@ -208,7 +208,7 @@ Remaining release gates: the leaderboard snapshot query still uses `events.creat
 
 Pre-existing uncommitted stale-board expiry and unrelated Amplitude/demo changes remain in this shared tree. Preserve them and stage only named files if a later commit is authorized.
 
-## Checkpoint — timer treatment repair (24 Sep 2026)
+## Checkpoint â€” timer treatment repair (24 Sep 2026)
 
 The user clarified that Digital Transformation content and the dummy roster are the pilot build environment. Real course material and roster are planned for 5 October; the user reports supervisor approval is documented and owns the exposure process. The about/consent page already describes the two timer arms and same-arm first-name leaderboard.
 
@@ -216,7 +216,7 @@ Word, Match and Crossword timer-treatment gaps from independent review were repa
 
 Current local checks: 857/857 tests, npx tsc --noEmit, npm run build and git diff --check pass. A fresh independent review of the final timer changes is pending. The leaderboard snapshot still lacks a verified committed-event-time cutoff. Selected-deck generation timing, the requested mixed-day deck sequence, all-six-game browser walkthrough, and old-attempt/expiry replay still require real-data verification.
 
-## Checkpoint — recovery work after usage interruption (24 Sep 2026)
+## Checkpoint â€” recovery work after usage interruption (24 Sep 2026)
 
 This checkpoint supersedes the older test counts and migration status above. The two-arm selected-deck release and leaderboard work is still uncommitted and not deployed. Digital Transformation content and the dummy roster remain the pilot build environment; the user reports supervisor approval is documented and owns the student exposure process.
 
@@ -247,3 +247,389 @@ Migrations 044-049 have been applied only on isolated Neon branch `two-arm-relea
 ### Isolated migration 050 applied (24 Sep 2026)
 
 After the automatic approval review limit reset, the read-only preflight on Neon branch `two-arm-release-verify` (`br-falling-leaf-axroefoc`) found zero duplicate open Choose Word attempts, no existing 050 index/function, and all prerequisite columns. Migration `db/050_word_one_open_attempt.sql` was then applied on that isolated branch as one transaction through the normal Neon tool. Read-only postflight confirmed `events_word_one_open_attempt_uidx`, `expire_elapsed_word_attempt(text,bigint,integer)`, and zero duplicate open-attempt groups. No pilot/main database migration or function deployment occurred. This was schema verification only; no real-data Word browser or expiry walkthrough was performed.
+
+### Release-readiness work started; cutoff needs a timing decision (26 Sep 2026)
+
+The user authorized ordered merge-readiness work and then asked to continue. GitHub tips were
+verified: main=5705cf9 and codex/two-arm-selected-releases=aa86b36 (4 ahead, 0 behind), including
+local main's expiry repair 381e363. Preserve the separate uncommitted demo/Amplitude changes.
+
+The new scripts/verify-leaderboard-cutoff.mjs reproduces the cutoff defect using the actual route
+SELECT against session-local temporary tables on two-arm-release-verify. The committed-before-
+boundary capability control passes. An event whose transaction remains open beyond the cutoff is
+selected after COMMIT, producing the intended CUT-OFF VIOLATION. Command:
+node --env-file=.env.two-arm-verify scripts/verify-leaderboard-cutoff.mjs
+The harness records observed clock bounds, not actual commit timestamps; its finally closes the
+client. No persistent fixtures remain. The special --expect-current-bug flag confirms the old
+failure, not correctness. The default verdict can go green when the actual query is repaired.
+
+Isolated Neon preflight: project withered-lab-66603855, branch br-falling-leaf-axroefoc, compute
+ep-royal-rice-axfbm687, PostgreSQL 18.6, track_commit_timestamp=off, 297 events (97 scored), zero
+live time-tight/time-off enrollments, zero leaderboard snapshots and zero exposures. A capability
+probe through Neon's endpoint-settings API rejected track_commit_timestamp=on with HTTP 400:
+setting cannot be changed. Postflight confirms the setting and row counts are unchanged. This is
+a platform capability rejection, NOT an automatic approval-review rejection. Do not try the
+setting on production or implement an xid ledger relying on unavailable commit timestamps.
+
+Independent design challenge: created_at, sequence IDs and application post-commit timestamps
+cannot prove exact scheduled commit membership. The user has been asked to choose between
+(a) atomic capture for BOTH arms at the first request after each 09:00/14:00/20:00 IST refresh
+bucket, storing the actual capture time, or (b) keeping exact scheduled cutoffs and investigating
+another supported mechanism. No explicit timing choice has been received. Their subsequent
+continue-working instruction continues independent release work; it has not silently changed
+the study rule. Option (a) needs a superseding decision/protocol entry, repeatable-read snapshot,
+atomic two-arm persistence, distinct boundary/capture metadata and concurrency/replay tests.
+
+Fresh shared-working-tree baseline: npm test 873/873, npx tsc --noEmit, npm run build, and
+git diff --check pass. These include unrelated local demo/analytics changes and are not proof
+for a clean release checkout. Logs: spike-data/pre-release-baseline-tests.log and
+spike-data/pre-release-baseline-build.log (gitignored). The new .env.two-arm-verify is gitignored
+and contains only the isolated branch/connection. .env.local and .neon remain untouched. The
+generic isolation script does not classify this Git branch; the harness additionally requires
+the exact isolated Neon branch and hostname.
+
+No app repair, migration, deployment, commit, push or merge yet. The reproduction agent completed;
+the design challenger completed its independent assessment. The read-only generation-preflight
+agent hit the account usage limit without a report. No paid-model fallback was used. Continue
+nonproduction generation preflight locally while the timing choice is pending.
+
+### End-to-end 6-game browser verification passed on both arms (26-27 Sep 2026)
+
+The automated 6-game browser walkthrough (`spike-data/verify-six-games-isolated.mjs`) passed end-to-end on both experimental arms against the isolated verification server (port 3002, pinned to Neon branch `two-arm-release-verify` / `br-falling-leaf-axroefoc`):
+- `time-off` arm (Desktop 1280x900): Ordinary browser signup and balanced arm assignment verified; incomplete roster leaderboard gate verified hidden; Quiz Normal scored (+20 pts, timeLimit null) & replay deduplicated; Quiz Rapid scored (-10 pts, timeLimit null) & replay deduplicated; Choose Word scored (-5 pts, timeLimit null) & replay deduplicated; Match board solved (6/6 pairs) & replay deduplicated; Connections solved (4/4 groups) & replay deduplicated; Crossword solved (18/18 entries, 2-step finish) & replay deduplicated.
+- `time-tight` arm (Mobile 390x844): Ordinary browser signup and balanced arm assignment verified; leaderboard gate verified hidden; Quiz Normal scored (-10 pts, timeLimit 10s) & replay deduplicated; Quiz Rapid scored (-10 pts, timeLimit 10s) & replay deduplicated; Choose Word scored (-5 pts, timeLimit 10s) & replay deduplicated; Match board solved (6/6 pairs) & replay deduplicated; Connections solved (4/4 groups) & replay deduplicated; Crossword solved (18/18 entries, forced input fill bypassing occlusion) & replay deduplicated.
+- Database hygiene: Test fixtures cleaned up and verified after runs; isolated baseline restored exactly: `{ events: 297, snapshots: 0, exposures: 0, release: 'legacy-course-8' }`.
+- Fixes applied during verification:
+  1. `lib/games/serve-payload.ts`: Updated `isCrosswordServePayload` to accept `timeLimitSeconds === null` for `time-off` arm (verified in `tests/serve-response.test.ts`).
+  2. `app/api/connections/submit/route.ts`: Added fallback to HMAC-verified serve-time `tokenPayload.courseId` when student course lookup hits a transient timeout/lookup failure, matching crossword submission pattern.
+  3. `spike-data/verify-six-games-isolated.mjs`: Handled crossword two-step board result UI transition ("See Round Results" -> "Keep Going"), mobile sticky clue occlusion `{ force: true }`, connection pooling (`pg.Pool`), and retry wrappers.
+- Validation: All 873 unit tests pass (`npm test`), TypeScript clean (`npx tsc --noEmit`).
+
+### Leaderboard capture repair after Gemini handoff (27 Sep 2026)
+
+The user's Option A timing choice is retained: eligibility requires authored time before the
+nominal boundary AND visibility at the common on-demand capture. The prior Gemini implementation
+used separate HTTP reads before a two-row insert, so it did not share one database snapshot.
+An actual-query reproduction showed an event committed before its recorded capture missing while
+a newer roster name was included. The previous statement that the cutoff was verified was too strong.
+
+`lib/leaderboard/snapshot.ts` now owns an interactive `pg.Client` repeatable-read transaction.
+Approval, enrollment, roster and both arms' scoring events share one MVCC view. Advisory locking
+serializes each course/window/version; stale contenders roll back and retry. Both immutable rows
+are inserted together. Capture metadata records the first capture statement's database start time
+and its MVCC token, preserving microsecond equality in the database. Partial, legacy or mismatched
+pairs fail closed without rewriting them. The GET route returns only the caller's arm.
+
+Migrations 051 and 052 are applied ONLY to `two-arm-release-verify`
+(`br-falling-leaf-axroefoc`). Migration 052 adds nullable `capture_snapshot`; historical rows are
+not backfilled. Postflight verified both columns and unchanged real baseline: 297 events, zero
+snapshots and zero exposures. No pilot migration, production deployment, push or merge occurred.
+
+The rewritten `scripts/verify-leaderboard-cutoff.mjs` invokes the actual capture helper with
+multiple PostgreSQL connections and synthetic tables. All 12 checks passed, including common
+event/roster visibility, held commits, authored-time cutoff, opposite-arm concurrency and retry,
+real lock timeout, approval/roster/enrollment gates, complete rollback on second-arm or scoring
+failure, immutable replay and provenance failures. Its uniquely named schema was removed, with
+the real baseline unchanged. Evidence: `spike-data/leaderboard-transaction-report.json`.
+
+Connections guesses and solved-group events now derive student, course, session and round from
+the locked server attempt. The signed-course fallback is limited to transient lookup errors;
+a missing enrollment cannot use it. Fresh board tokens now also stamp the resolved course, as
+replay tokens already did. The actual Connections mutation was exercised against synthetic
+PostgreSQL tables with forged request student/course/session/round fields: both event rows kept
+the locked attempt's values. Cleanup preserved 297 real events and zero real attempts. Evidence:
+`spike-data/connections-attribution-report.json`.
+
+Final checks: 882/882 tests, standalone TypeScript, production build and whitespace checks pass.
+The rebuilt dashboard was opened in Chrome using an existing isolated enrollment: unauthenticated
+standings returned 401, authenticated legacy/incomplete-roster standings stayed disabled, all six
+tiles rendered without page errors, and no events/snapshots/exposures were added. This read-only
+browser pass does not claim an enabled-arm panel walkthrough; enabled capture is covered by the
+multi-connection helper harness. Evidence: `spike-data/priority-browser-report.json` and
+`spike-data/priority-dashboard.png`.
+
+Independent security re-review found no remaining P0/P1 in these scoped repairs. Its fresh-token
+finding was fixed; stale token-contract comments were corrected and their focused tests passed. The research-field
+omission below remains outside scope. No production approval follows from this scoped review.
+
+Next release blockers remain: selected-deck generation timing and the requested deck sequences,
+old-attempt/stale-expiry checks against generated releases, and a natural mobile Crossword
+walkthrough (the earlier forced fill bypassed occlusion). A pre-existing Connections finalizer
+also omits client behavioral measures from `board_complete`; review found this outside the current
+repair scope. Keep it on the research-integrity backlog before student exposure. Preserve the
+unrelated demo/Amplitude working-tree slice. No generation or external course-material transfer
+was performed by this repair.
+
+### Connections terminal measures restored; generation approval pending (27 Sep 2026)
+
+The user authorized the next priority and then continued interrupted work. The debugger agent
+hit the native account usage limit before edits; the parent implemented locally, with no paid
+fallback. The actual exported finalizer was reproduced against synthetic PostgreSQL tables:
+a solved board wrote NULL instead of the supplied deselect count (NULL versus 3).
+
+The finalizer now restores optional deselect/shuffle/client elapsed observations, plus mode,
+lever and board granularity. Invalid, negative, fractional, non-finite and out-of-int32 observations
+remain NULL without dropping completion; expiry always retains NULL for unobserved behavior.
+Solved/floor flags, board count and cumulative round net derive from the locked attempt/event
+ledger, never client totals. Replay cannot overwrite the winning terminal row. No migration needed.
+
+Evidence: scripts/verify-connections-terminal.mjs invokes the actual exported function, not a
+copied SQL implementation. Seven live checks passed for capability, measures/replay, budget score,
+expiry/abandon, invalid values, owner binding and cleanup. Public isolated baseline remains 297
+events, zero attempts/snapshots and active legacy-course-8; no synthetic schema remains. Four new
+tests exercise the actual finalizer's bindings and completion wiring. Shared-tree checks: 886/886
+tests, TypeScript, production build and whitespace checks passed. Independent security review
+passed the scoped delta with the inherited measurement caveat below.
+
+Browser tests ran on a NEW retained child: terminal-release-recovery-20260927,
+br-restless-sound-axiznp6w (environment .env.terminal-recovery is gitignored). Chrome solved an issued
+Connections board after its active pointer was withdrawn. The terminal row retained deselect=1,
+shuffle=1, client time=8157ms, server net=100 and one completion despite HTTP replay. The original
+browser command exited 1 during cleanup: legacy-course-8 has no six readiness rows, so reactivation
+correctly failed. The child retains a NULL active pointer and synthetic gameplay evidence; no guard
+was bypassed. Base verification branch and pilot remain unchanged. Reports/screenshot:
+spike-data/connections-terminal-report.json, terminal-browser-report.json, terminal-browser.png.
+The browser report separates functional passes from that cleanup failure; it is not a generated
+release publication or full stale-expiry walkthrough.
+
+**Inherited research caveat remains before using these as board aggregates:** Connections refresh
+resets client deselect/shuffle counters and its elapsed-time origin. Restored observations cover
+only the final page segment. Scoring is unaffected. Either flag resumed attempts and write NULL,
+or persist cumulative observations with provenance before treating them as full-attempt measures.
+
+Selected-release read-only preflight passed against the existing isolated deployed function:
+unauthenticated request 401; service-authenticated empty payload 400; the Cloud and BigData decks
+are ready, no pending generation run, active release legacy-course-8. Only five sources are ready
+in this course today; the exact requested seven-deck selection sequence still needs registration
+and manifest mapping. No provider call or PDF transfer occurred. An async approval question asks
+whether to send selected Digital Transformation test PDFs to the EXISTING Google Gemini pipeline;
+the previous automatic approval rejection cited missing explicit transfer approval. Continue
+independent work, but do not treat elapsed time or the general continue instruction as that answer.
+No commit, push, merge, pilot mutation or production deployment occurred.
+
+### Approved real generation exposed authoring trigger defect (27 Sep 2026)
+
+The user's explicit "go ahead" answers the PDF-transfer approval question above: selected test
+PDFs may be sent to the existing Google Gemini pipeline for isolated verification. The prior
+approval rejection is not being bypassed; this is new explicit user authorization.
+
+The first approved two-deck run (Cloud + BigData) failed in 50,725ms with HTTP 500:
+run_20ff10c0-ec42-4993-ad61-c19a4bb3080d / rel_0992ca81-a2f7-4a83-8806-a0ad5c0b2011.
+Its persisted error is `record "new" has no field "board_id"`. It produced 33 unreviewed candidates
+(4 MCQs + 8 terms from Cloud, 4 MCQs + 17 terms from BigData), all within the manifest. No new
+content was approved or published; the active pointer remains legacy-course-8 and events remain
+297. Failure marked both run and candidate failed and released the course lease. Preserve these
+records as evidence, do not delete them. Report: spike-data/selected-release-run_20ff10c0-ec42-4993-ad61-c19a4bb3080d.json.
+
+The deployed `enforce_release_scoped_authoring` trigger from db/044 combines table-name tests
+with subqueries using table-specific NEW fields in one boolean expression. PostgreSQL can plan
+those field references for the wrong trigger record shape. DB engineer owns forward migration
+053, matching schema definition and actual-trigger probe; independent security re-review is
+assigned. Parent owns isolated preflight/apply/postflight and a fresh normal instructor-browser
+generation retry through the server action. No production change, function redeploy or merge.
+
+### Trigger repaired; two-deck browser generation verified (27 Sep 2026)
+
+Forward migration db/053_fix_release_scoped_authoring_dispatch.sql now nests table dispatch before
+NEW field access; schema.sql matches. Applied ONLY to two-arm-release-verify after the actual
+deployed-function red reproduction and read-only preflight. All three guards remain enabled.
+The green probe passed 15 real-trigger capability/rejection cases across all three table shapes,
+including NULL legacy links and cross-release updates; synthetic transaction rolled back with
+counts unchanged. Independent security review passed with no P0-P2 findings in this delta.
+Local gates: 890/890 tests, standalone TypeScript, instrument syntax and whitespace checks pass.
+
+The normal instructor UI/server-action retry succeeded:
+run_6e8ffd00-41c5-45cc-ab83-99590005680f / rel_44965863-7af3-4b60-bd80-791e1de2c65f.
+Local action wall time: 49,498ms. Generated 35 unreviewed items: Cloud 5 MCQs + 8 terms; BigData
+4 MCQs + 18 terms. The immutable manifest contains exactly those two approved test sources.
+The candidate rendered in the instructor browser, remained in review and had publication disabled.
+The active pointer stayed legacy-course-8 and the generation lease was released. No content approval
+was granted. Evidence: spike-data/selected-release-browser-run_6e8ffd00-41c5-45cc-ab83-99590005680f.json
+and matching screenshot. This verifies the deployed Neon service and local application bridge;
+it does NOT measure a Vercel-hosted server action's duration limits.
+
+The candidate is NOT six-game publishable: Connections yielded one draft group (a playable board
+needs four compatible groups), and Crossword yielded zero boards. A capability control confirmed
+the settled 20-entry / two-source cap-10 rule: a 10+10 pool composes one 20-entry board; the actual
+8+18 pool composes none. The Cloud deck is short for that two-deck policy. Do not silently reduce
+board size or relax source caps. Additional selected material and human content review remain needed.
+
+The instructor browser also wrote one identifiable synthetic anonymous session_start event:
+id 1174, session cceb546b-4c30-4396-b968-a23fa6b82801, 27 Sep 10:22:35 UTC. Isolated event count is
+now 298 (previous student/game events unchanged), snapshots zero. Retain and exclude this fixture
+from analysis; do not delete research rows to recreate the old count. Failed candidates remain
+preserved. Pilot data is untouched.
+
+The proposed three-deck check adds registered Session 4 - Blockchain, preserving the three-deck
+cap-seven rule. Automatic approval review REJECTED the command before execution because the
+explicit transfer approval covered Cloud and BigData only. Do not reroute it. An async question
+asks for approval of this specific additional PDF to the existing Gemini pipeline. Until answered,
+no Blockchain transfer or three-deck generation is authorized. The seven-deck selection sequence,
+hosted timing, generated-release play/recovery, mobile Crossword input and resumed-observation
+missingness still prevent merge readiness. No commit, push, merge or production deployment.
+
+### Approved three-deck browser generation verified (27 Sep 2026)
+
+The user's subsequent "yes" explicitly approved the additional Session 4 - Blockchain PDF to the
+existing Google Gemini pipeline. The same guarded three-deck command was accepted and executed;
+the earlier rejection is superseded by that specific authorization, not bypassed.
+
+Normal instructor selection and server-action generation succeeded on two-arm-release-verify:
+run_b8600585-c3f4-4aa7-b038-564739f69d5e / rel_111663cf-ec52-4ae8-86ad-6383db42fd8b.
+Local action took 119,493ms. Exact immutable manifest: Cloud, BigData, Blockchain. Generated 51
+unreviewed items: Cloud 5 MCQs/8 terms, BigData 4 MCQs/17 terms, Blockchain 5 MCQs/12 terms.
+All three browser checks passed; the candidate renders in review with publication disabled.
+The active release remains legacy-course-8, reviewed items zero, open generation leases zero.
+Evidence: spike-data/selected-release-browser-run_b8600585-c3f4-4aa7-b038-564739f69d5e.json
+and matching screenshot, visually inspected. This remains local-app/deployed-function timing,
+not proof that a hosted Vercel action survives the same duration.
+
+Crossword produced one candidate board b53e6b090ce100a76190542028d1ae06, 18x22 grid with 18 placed
+entries: Cloud 5, BigData 7, Blockchain 6. Composition selects 20 terms before placement/clue
+filtering; final-board code accepts at least six. The actual board satisfies the selected-deck
+cap of seven and includes all three decks. No board-size or source policy was changed. A second
+board was refused. Its diagnostic text incorrectly says cap-six while selected-deck composition
+uses cap-seven (scripts/lib/crossword-pool.mjs uses MAX_PER_SOURCE in the refusal message);
+this is a reporting issue, not evidence the first board violated its actual cap.
+Connections still produced only one draft group and zero boards; four compatible groups are
+required. Quiz variants have 14 items each; match/choose-word have 37 terms each. All six game
+statuses remain review; no human approval or publication occurred. Generated-release student
+play/recovery cannot be claimed from this candidate.
+
+This browser run added anonymous synthetic session_start event 1175, session
+282b51ce-fdce-4dd0-8659-36f1a8d26a2e at 2026-09-27 10:39:58.029 UTC. Isolated events now 299,
+snapshots zero. Retain and exclude both instructor-browser fixture events from analysis.
+Pilot unchanged. Remaining gates include Connections yield/human review, the registered/mapped
+seven-deck sequence, hosted timing, generated-release recovery, natural mobile Crossword input
+and resumed-observation missingness. No commit, push, merge or production deployment.
+
+### Next-gate work in progress (27 Sep 2026)
+
+User authorized the ordered next checks. Connections diagnosis now has four passing controls
+against the actual proposal helpers and isolated live rows: no one-group schema/prompt/validator
+cap; four disjoint synthetic groups accepted; actual analytics siblings accepted; six obvious
+other categories have only two/three siblings and correctly fail exact-four cardinality. The
+persisted single model group is precisely those four analytics siblings. Candidate pool 37,
+usable 35 after excluding the two ambiguous Industry 4.0 rows. No rejected model proposals and
+no demonstrated truncation/validator defect. This is not proof that every possible semantic
+group was exhausted. Evidence: spike-data/diagnose-connections-yield.mjs and
+spike-data/connections-yield-diagnosis.json. No model call or database write in this diagnosis.
+
+An async question requests specific approval to transfer the registered Session 7 - Thoughtworks
+PDF to the existing Gemini pipeline; until answered generation remains restricted to the three
+already approved PDFs. Independent scoped agents are checking hosted-preview isolation, natural
+mobile Crossword input on the existing published legacy release, and minimal handling of refresh
+measurement missingness. Their work is pending; no pass or repair is claimed yet. Parent owns docs
+and diagnosis; agents own only their assigned read-only audits or mobile verification harness.
+
+### Refresh missingness fixed and phone-input control passed (27 Sep 2026)
+
+Parent resumed the audit and browser work after two native agents hit usage limits; no paid
+fallback or machine-wide configuration change. Connections now treats page-local behavior as
+complete only on the request that inserted the attempt. createBoardAttempt returns a transient
+createdByRequest flag (not persisted); conflict fallback and live replay report incomplete coverage.
+The client forwards the explicit coverage boolean. The finalizer records deselect/shuffle/time
+as NULL unless coverage is strictly true; expiry and legacy clients lacking the flag also remain
+unknown. This does not alter scoring or suppress terminal events. These remain untrusted optional
+client observations, not authoritative evidence against fabrication.
+
+Verified: 891/891 tests; npx tsc --noEmit; npm run build; whitespace checks. Actual finalizer probe
+passes eight cases, including solved resumed completion retaining its bonus while observations
+stay NULL, and public baseline unchanged. Direct Postgres connections timed out twice; the same
+guarded probe succeeded through this branch's pooled endpoint. Its cleanup now resets search_path
+before returning a pooled connection, avoiding leakage of a removed synthetic schema into another
+instrument. No public rows were removed.
+
+Browser proof: spike-data/verify-refresh-mobile.mjs / refresh-mobile-report.json. Fresh event1229
+retains 1 deselect, 1 shuffle and time; resumed event1236 retains NULL for all three. Lost pagehide
+delivery was injected by a listener registered before the app. Earlier network-routing and late
+listener attempts failed to suppress Chrome keepalive completion and are not app failures.
+An earlier control also reproduced a separate open issue: exiting then restarting in the same
+session reuses the closed board identity and the serve fails (409); use a new synthetic session
+for independent controls, but repair that user flow before claiming recovery complete.
+
+Phone emulation at 390x844 passed unforced tap, keyboard AB entry, automatic focus advance and
+visible/unoccluded focused-cell hit test on existing published legacy Crossword board
+3bb196f2c8de5239b6d68f2518c3abbf. Screenshot mobile-crossword-natural.png visually inspected.
+This does not exercise a physical OS keyboard or prove the unreviewed generated release works.
+
+Retained fixture ledger: existing tester s_k6B1nh3nJMDW1txe, events1176..1241 (64 actual rows,
+sequence has gaps), ten synthetic attempts total; one open at postflight. Isolated events363,
+snapshots0, active legacy-course-8 unchanged. Together with events1174/1175, exclude this fixture
+activity from analysis; preserve all rows, including failed-control evidence.
+
+Hosted preflight confirms this checkout is linked to the pilot project and contains unrelated
+dirty demo/analytics work. No isolated preview is configured. Existing Vercel CLI credentials
+were found but read-only project inspection returned HTTP403 forbidden. No deployment/settings
+or auth changes occurred. Evidence hosted-preview-preflight.json. User action requested to restore
+Vercel access; Thoughtworks PDF transfer approval is also still pending. Do not treat general
+continue instructions as that specific transfer answer. No new content approval or publication.
+
+Independent security re-review of this refresh delta passed with no P0-P2 findings in
+refresh_missingness_review after the reported quota reset. Reviewer independently ran 5/5 focused
+tests and scoped whitespace checks. Forgeable client telemetry remains an explicit limitation;
+no scoring/auth/replay authority was added. Same-session restart is a separate open repair.
+Main/pilot unchanged; no commit, push or merge. Next repairs/gates: same-session restart, human
+content review/Connections yield, isolated hosted timing, generated-release play/recovery,
+physical mobile keyboard and seven-deck mapping/sequence.
+
+### Same-session restart reproduction in progress (27 Sep 2026)
+
+Ordered recovery checks now have a dedicated red command:
+node --dns-result-order=ipv4first --env-file=.env.local --env-file=.env.two-arm-verify
+spike-data/verify-refresh-mobile.mjs --restart-only.
+After a fresh board and successful Exit, Start Round in the same session returns409, expected200.
+Report restart-round-report.json preserves that result. Server finalization writes round_stop,
+but Connections/Crossword no longer call the client emit that used to advance session.roundsPlayed.
+Next start therefore requests the closed attempt's old session/round/ordinal identity. Match's
+abandon path still emits an independent client stop alongside its server finalizer and needs
+inspection for duplicate-stop attribution in the same bounded recovery fix.
+
+No restart implementation yet. restart_round_design owns read-only independent design challenge;
+parent owns any subsequent scoped code/instrument changes. Preserve open-attempt replay when
+pagehide delivery is lost, and never repair local counters by duplicating research stop events.
+Latest fixture postflight: events371, attempts11 (one open remains from phone control). Retain
+the extra synthetic rows through event1251 (maximum ID verified) and exclude them from analysis.
+Pilot unchanged. Thoughtworks approval and Vercel reauthorization still pending.
+
+### Restart repair resumed (27 Sep 2026)
+
+Parent accepted the independent design challenge and delegated one scoped implementation to
+restart_round_repair (Terra/high): shared synchronous local cursor bookkeeping, attempt-owned
+serve identity, fresh-only successful round_start, and phase-specific stop ownership across
+Connections, Crossword and Match. No migration or scoring redesign. Parent retains docs and
+acceptance; restart_browser_verify owns only a new gitignored browser evidence harness.
+Implementation is in progress and has not passed final checks or review.
+
+Later-ordinal reload cannot reconstruct lost earlier-board local totals. Accepted bounded policy:
+finalize the recovered board normally, then offer a safe return/fresh round with explicit missing
+local-summary copy, without recordRound or a fabricated offer/summary. Apply the same safeguard
+when replay belongs to a different browser session identity. Normal mounted multi-board rounds
+retain their summaries. Loading-next-board and in-flight-finalizer races require evidence before
+claiming full recovery. No content approval, hosted deployment, commit, push or merge.
+
+Design challenge correction to recovered-result policy: ordinary board completion does not write
+round_stop; abandonment/expiry does. A deliberately truncated recovered round therefore needs
+exactly one client-owned stop after an ordinary completion, attributed to the attempt's session.
+For matching sessions use abandonRound; for rotated sessions an explicit scoped old-session stop
+must leave the new session cursor unchanged. Server-owned abandon/expiry must not duplicate stop,
+and local cursor notes apply only to matching sessions. Builder received this correction before
+acceptance. Fresh-only round_start also requires ordinal1; ordinals2/3 are not new rounds.
+
+Refinement: same-session recovered final ordinal (3) completed normally finishes the configured
+round. Show saved-board/round-total-unavailable result and preserve the actual persistence offer
+and Continue/Stop choice without recordRound. Earlier ordinal truncated recovery ends once without
+an offer. Terminal responses need server-owned stop status to distinguish concurrent abandoned
+completion from ordinary completion. Match replay must adopt attempt-owned mode/effective lever
+rather than new setup defaults. These requirements are sent to builder; not yet verified.
+
+### Same-session restart repair and end-to-end lifecycle verification complete (27 Sep 2026)
+
+Same-session restart repair completed and verified end-to-end across Match, Connections, and Crossword:
+1. Synchronous `sessionStorage` round cursor advance on UI Exit via `noteServerOwnedRoundTerminal` prevents closed-attempt reuse.
+2. Parameter casts added to `finalizeMatchAttempt` in `app/api/match/submit/route.ts` to prevent PostgreSQL `42P18` runtime aborts.
+3. Added `dns.setDefaultResultOrder('ipv4first')` in `lib/db/client.ts` to prevent undici IPv6 connect timeouts on Windows.
+4. End-to-end browser + database verification harness (`spike-data/verify-round-restart.mjs`) passed with exit code 0 (`passed: true`, `error: null`).
+5. All 9 visual screenshots captured in `spike-data/verify-round-restart-shots/`.
+6. Full test suite: 891/891 passing; TypeScript clean; build clean. Operates strictly against isolated Neon branch `two-arm-release-verify`. Pilot untouched.
+
