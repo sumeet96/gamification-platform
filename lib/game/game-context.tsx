@@ -55,9 +55,9 @@ interface GameState {
   // (a board/question fetch failure, a navigation away mid-round, an unrecoverable
   // submit error, an explicit give-up). See the comment on the implementation
   // below and on 'round_stop' in lib/log/logEvent.ts for why this exists.
-  abandonRound: (round: number, ctx: { game_type?: string | null; mode?: string | null; lever?: string | null }) => void
+  abandonRound: (round: number, ctx: { game_type?: string | null; mode?: string | null; lever?: string | null; session_id?: string }) => void
   resetSession: () => void
-  emit: (e: Omit<GameEvent, 'session_id' | 'client_student_id'>) => void
+  emit: (e: Omit<GameEvent, 'session_id' | 'client_student_id'> & { session_id?: string }) => void
 }
 
 const GameContext = createContext<GameState | null>(null)
@@ -163,7 +163,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
     }
   }, [sessionId, config, session, lastRound])
 
-  const emit = (e: Omit<GameEvent, 'session_id' | 'client_student_id'>) => {
+  const emit = (e: Omit<GameEvent, 'session_id' | 'client_student_id'> & { session_id?: string }) => {
     // FIX (docs/PROJECT_MAP.md:573): an abandoned round never reaches recordRound,
     // so roundsPlayed alone under-counts and the next round's roundNo
     // (session.roundsPlayed + 1, computed in app/quiz/page.tsx) reuses the number
@@ -172,15 +172,18 @@ export function GameProvider({ children }: { children: ReactNode }) {
     // on a completed-then-declined round) -- folding it into roundsPlayed here means
     // the *next* roundNo computed anywhere always comes out past it, without touching
     // the quiz-page call sites that emit round_stop.
+    const targetSessionId = e.session_id || sessionId
     if (e.event_type === 'round_stop' && typeof e.round === 'number') {
       const stoppedRound = e.round
-      setSession((s) => {
+      if (!e.session_id || e.session_id === sessionId) {
+        setSession((s) => {
         const next = stoppedRound > s.roundsPlayed ? { ...s, roundsPlayed: stoppedRound } : s
         sessionRef.current = next
         return next
       })
+      }
     }
-    if (sessionId) logEvent({ session_id: sessionId, client_student_id: studentId ?? undefined, ...e })
+    if (targetSessionId) logEvent({ session_id: targetSessionId, client_student_id: studentId ?? undefined, ...e })
   }
 
   const announceRoundOffer = (round: number, ctx: { game_type?: string | null; mode?: string | null; lever?: string | null }) => {
@@ -213,7 +216,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
   // stopRound()) so the two cases remain distinguishable in the data purely
   // by whether a round_offer for that round number preceded the round_stop --
   // the entire point of the 1 Aug 2026 round_offer work.
-  const abandonRound = (round: number, ctx: { game_type?: string | null; mode?: string | null; lever?: string | null }) => {
+  const abandonRound = (round: number, ctx: { game_type?: string | null; mode?: string | null; lever?: string | null; session_id?: string }) => {
     if (abandonedRoundRef.current === round) return
     abandonedRoundRef.current = round
     emit({ event_type: 'round_stop', round, ...ctx })

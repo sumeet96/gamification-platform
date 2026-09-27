@@ -3986,3 +3986,22 @@ Connections, and Crossword:
 4. Lost-pagehide recovery: reloads without duplicate `round_start`, keeps attempt identity, and closes cleanly on exit.
 All nine screenshot artifacts captured in `spike-data/verify-round-restart-shots/`.
 Full test suite: 891/891 passing. Standalone TypeScript and production build clean. Pilot database untouched.
+
+## 69. Later-ordinal recovery lifecycle and persisted Match mode adoption (28 Sep 2026)
+
+Following Astra/Sol P1 review on commit `51bb443`, two lifecycle blockers were identified and repaired:
+1. Later-ordinal and rotated-session recovery:
+   - When a mid-round browser reload or pagehide loss occurred on later ordinals with an incomplete client summary, the client formerly redirected directly to `/` without emitting `round_stop` or advancing the round cursor, triggering 409 conflict upon subsequent start attempts in the same session.
+   - Repaired in `app/games/match/page.tsx`, `app/games/connections/page.tsx`, and `app/games/crossword/page.tsx`:
+     - Earlier ordinals emit `round_stop` (scoped to `board.attemptSessionId`), advance the round cursor via `noteServerOwnedRoundTerminal(roundNo)` if in attempt session, and navigate cleanly.
+     - Final ordinal transitions to `roundResult` to preserve the persistence offer (`announceRoundOffer`, "Keep Going", "Exit") while strictly avoiding fabricated `recordRound` aggregates.
+     - `lib/game/game-context.tsx`: `emit` and `abandonRound` now accept optional `session_id`; `setSession` protects `roundsPlayed` against out-of-band rotated replays so only the active session cursor advances.
+2. Match replay mode & lever adoption:
+   - `app/api/match/board/route.ts` returns attempt-persisted `mode` on replay and creation.
+   - `app/games/match/page.tsx` adopts `mode` and `lever` directly from `fetchBoard` into active config and `modeChoice`, guaranteeing lockstep agreement between client state and database attempt records.
+3. Scope & environment hygiene:
+   - Removed global `dns.setDefaultResultOrder('ipv4first')` from `lib/db/client.ts` to keep runtime environment configuration unpolluted.
+4. Verification:
+   - `spike-data/merge-recovery-review.mjs` verified clean replay, cursor advancement, and mode adoption (`passed: true`, `error: null`).
+   - `spike-data/verify-round-restart.mjs` verified clean end-to-end restart across Match, Connections, and Crossword.
+   - Full test suite passes (886/886), `npx tsc --noEmit` exits 0, Turbopack build succeeds cleanly.

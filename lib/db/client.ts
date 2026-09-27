@@ -1,7 +1,4 @@
-import dns from 'node:dns'
 import { neon, type NeonQueryFunction } from '@neondatabase/serverless'
-
-try { dns.setDefaultResultOrder('ipv4first') } catch {}
 
 // Server-only Neon client. Returns null when DATABASE_URL isn't set, so the app
 // runs fully without a database (events no-op, questions fall back to the seed bank).

@@ -525,6 +525,9 @@ export default function CrosswordGame() {
   }
 
   function keepGoing() {
+    if (board && board.attemptSessionId === sessionId) {
+      noteServerOwnedRoundTerminal(roundNo)
+    }
     registerContinue()
     beginRound()
   }
@@ -533,7 +536,11 @@ export default function CrosswordGame() {
     emit({
       event_type: 'round_stop', game_type: CROSSWORD_GAME_ID,
       mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever, round: roundNo,
+      session_id: board?.attemptSessionId,
     })
+    if (board && board.attemptSessionId === sessionId) {
+      noteServerOwnedRoundTerminal(roundNo)
+    }
     router.push('/')
   }
 
@@ -571,35 +578,33 @@ export default function CrosswordGame() {
   }
 
   function finishRound() {
-    if (roundSummaryIncomplete) {
-      router.push('/')
-      return
+    if (!roundSummaryIncomplete) {
+      const summary: RoundSummary = {
+        net: roundTotals.net,
+        potential: roundTotals.potential,
+        correct: roundTotals.entriesCorrect,
+        wrong: roundTotals.entriesWrong,
+        answered: roundTotals.entriesCorrect + roundTotals.entriesWrong,
+        // No adaptive difficulty concept here (crossword never ranks/ramps a
+        // per-entry difficulty, see registry.ts's crossword entry) -- pinned to
+        // the constant config carries, same placeholder Connections uses.
+        peakDifficulty: CROSSWORD_CONFIG.fixedDifficulty,
+        // Set from the board's completion time (time-lever slice, 8 Aug 2026) --
+        // see applyCompleteResult, which sets roundTotals.bestTimeMs only on a
+        // successful board (gridSucceeded), same "only a real success can set a
+        // race time" gate match's/word's own bestTimeMs tracking uses.
+        bestTimeMs: roundTotals.bestTimeMs,
+        lever: CROSSWORD_CONFIG.lever,
+        mode: CROSSWORD_CONFIG.mode,
+        round: roundNo,
+      }
+      recordRound(summary)
     }
-    const summary: RoundSummary = {
-      net: roundTotals.net,
-      potential: roundTotals.potential,
-      correct: roundTotals.entriesCorrect,
-      wrong: roundTotals.entriesWrong,
-      answered: roundTotals.entriesCorrect + roundTotals.entriesWrong,
-      // No adaptive difficulty concept here (crossword never ranks/ramps a
-      // per-entry difficulty, see registry.ts's crossword entry) -- pinned to
-      // the constant config carries, same placeholder Connections uses.
-      peakDifficulty: CROSSWORD_CONFIG.fixedDifficulty,
-      // Set from the board's completion time (time-lever slice, 8 Aug 2026) --
-      // see applyCompleteResult, which sets roundTotals.bestTimeMs only on a
-      // successful board (gridSucceeded), same "only a real success can set a
-      // race time" gate match's/word's own bestTimeMs tracking uses.
-      bestTimeMs: roundTotals.bestTimeMs,
-      lever: CROSSWORD_CONFIG.lever,
-      mode: CROSSWORD_CONFIG.mode,
-      round: roundNo,
-    }
-    recordRound(summary)
     setPhase('roundResult')
   }
 
   useEffect(() => {
-    if (phase !== 'roundResult' || roundSummaryIncomplete) return
+    if (phase !== 'roundResult') return
     announceRoundOffer(roundNo, { game_type: CROSSWORD_GAME_ID, mode: CROSSWORD_CONFIG.mode, lever: CROSSWORD_CONFIG.lever })
   }, [phase, roundNo, announceRoundOffer])
 

@@ -250,9 +250,9 @@ export default function ConnectionsGame() {
   }
 
   function keepGoing() {
-    // registerContinue() reads `round: session.roundsPlayed` itself, which by
-    // now is current (finishRound below calls recordRound before this screen
-    // can render) -- no need for the local-counter workaround this used to need.
+    if (board && board.attemptSessionId === sessionId) {
+      noteServerOwnedRoundTerminal(roundNo)
+    }
     registerContinue()
     beginRound()
   }
@@ -261,7 +261,11 @@ export default function ConnectionsGame() {
     emit({
       event_type: 'round_stop', game_type: CONNECTIONS_GAME_ID,
       mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever, round: roundNo,
+      session_id: board?.attemptSessionId,
     })
+    if (board && board.attemptSessionId === sessionId) {
+      noteServerOwnedRoundTerminal(roundNo)
+    }
     router.push('/')
   }
 
@@ -299,35 +303,33 @@ export default function ConnectionsGame() {
   }
 
   function finishRound() {
-    if (roundSummaryIncomplete) {
-      router.push('/')
-      return
+    if (!roundSummaryIncomplete) {
+      // recordRound is what makes session.roundsPlayed advance -- must run
+      // before this round's results render, or the next beginRound()/
+      // registerContinue() call reads a stale count and reuses this round's
+      // number (the exact defect this fix closes).
+      const summary: RoundSummary = {
+        net: roundTotals.net,
+        potential: roundTotals.potential,
+        correct: roundTotals.groupsSolved,
+        wrong: roundTotals.mistakes,
+        answered: roundTotals.groupsSolved + roundTotals.mistakes,
+        // No difficulty concept for this game (registry: no difficulty tiebreak
+        // yet) -- pinned to the constant config carries, same placeholder
+        // initialLeverState uses for the 'none' lever.
+        peakDifficulty: CONNECTIONS_CONFIG.fixedDifficulty,
+        bestTimeMs: null, // no time lever, nothing to race
+        lever: CONNECTIONS_CONFIG.lever,
+        mode: CONNECTIONS_CONFIG.mode,
+        round: roundNo,
+      }
+      recordRound(summary)
     }
-    // recordRound is what makes session.roundsPlayed advance -- must run
-    // before this round's results render, or the next beginRound()/
-    // registerContinue() call reads a stale count and reuses this round's
-    // number (the exact defect this fix closes).
-    const summary: RoundSummary = {
-      net: roundTotals.net,
-      potential: roundTotals.potential,
-      correct: roundTotals.groupsSolved,
-      wrong: roundTotals.mistakes,
-      answered: roundTotals.groupsSolved + roundTotals.mistakes,
-      // No difficulty concept for this game (registry: no difficulty tiebreak
-      // yet) -- pinned to the constant config carries, same placeholder
-      // initialLeverState uses for the 'none' lever.
-      peakDifficulty: CONNECTIONS_CONFIG.fixedDifficulty,
-      bestTimeMs: null, // no time lever, nothing to race
-      lever: CONNECTIONS_CONFIG.lever,
-      mode: CONNECTIONS_CONFIG.mode,
-      round: roundNo,
-    }
-    recordRound(summary)
     setPhase('roundResult')
   }
 
   useEffect(() => {
-    if (phase !== 'roundResult' || roundSummaryIncomplete) return
+    if (phase !== 'roundResult') return
     announceRoundOffer(roundNo, { game_type: CONNECTIONS_GAME_ID, mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever })
   }, [phase, roundNo, announceRoundOffer])
 
@@ -518,15 +520,27 @@ export default function ConnectionsGame() {
   }, [phase, board, solvedGroups.length, mistakes])
 
   function nextBoard() {
+    const isFinalBoard = roundTotals.boardsPlayed >= BOARDS_PER_ROUND || (board?.boardOrdinal ?? 0) >= BOARDS_PER_ROUND
+    if (isFinalBoard) {
+      finishRound()
+      return
+    }
     if (roundSummaryIncomplete) {
+      emit({
+        event_type: 'round_stop',
+        game_type: CONNECTIONS_GAME_ID,
+        mode: CONNECTIONS_CONFIG.mode,
+        lever: CONNECTIONS_CONFIG.lever,
+        round: roundNo,
+        session_id: board?.attemptSessionId,
+      })
+      if (board && board.attemptSessionId === sessionId) {
+        noteServerOwnedRoundTerminal(roundNo)
+      }
       router.push('/')
       return
     }
-    if (roundTotals.boardsPlayed >= BOARDS_PER_ROUND) {
-      finishRound()
-    } else {
-      void fetchBoard(roundNo, (board?.boardOrdinal ?? roundTotals.boardsPlayed) + 1)
-    }
+    void fetchBoard(roundNo, (board?.boardOrdinal ?? roundTotals.boardsPlayed) + 1)
   }
 
   // ---- Tile interaction ----------------------------------------------------
@@ -917,7 +931,7 @@ export default function ConnectionsGame() {
             >
               <div className="relative bg-gradient-to-r from-blue-600 to-cyan-600 rounded-lg px-6 py-3">
                 <p className="font-black text-white text-center">
-                  {roundTotals.boardsPlayed >= BOARDS_PER_ROUND ? 'See Round Results' : 'Next Board'}
+                  {roundTotals.boardsPlayed >= BOARDS_PER_ROUND || (board?.boardOrdinal ?? 0) >= BOARDS_PER_ROUND ? 'See Round Results' : 'Next Board'}
                 </p>
               </div>
             </button>

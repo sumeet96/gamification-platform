@@ -181,6 +181,7 @@ export async function GET(req: Request) {
       placements,
       remainingTimeSeconds: clock[0]?.remaining_seconds ?? null,
       lever: currentAttempt.lever,
+      mode: currentAttempt.mode ?? mode ?? 'normal',
       difficultyHonored: currentAttempt.difficultyLevel !== null,
       attemptSessionId: currentAttempt.sessionId,
       clientRound: currentAttempt.clientRound,
@@ -322,5 +323,5 @@ export async function GET(req: Request) {
   // reasoning as word: the page must default a missing field to false, and
   // that default must be indistinguishable from "the route forgot to send it"
   // only until the route actually starts sending it.
-  return Response.json({ ok: true, clues, terms, boardToken, progressVersion: attempt.currentProgressVersion, placements: Object.fromEntries(attempt.scoringSnapshot.gameType === 'match' ? attempt.scoringSnapshot.pairs.map((pair) => [pair.itemId, null]) : []), remainingTimeSeconds: attempt.timeLimit, lever: attempt.lever, difficultyHonored: attempt.difficultyLevel !== null, attemptSessionId: attempt.sessionId, clientRound: attempt.clientRound, boardOrdinal: attempt.boardOrdinal, createdByRequest: attempt.createdByRequest })
+  return Response.json({ ok: true, clues, terms, boardToken, progressVersion: attempt.currentProgressVersion, placements: Object.fromEntries(attempt.scoringSnapshot.gameType === 'match' ? attempt.scoringSnapshot.pairs.map((pair) => [pair.itemId, null]) : []), remainingTimeSeconds: attempt.timeLimit, lever: attempt.lever, mode: attempt.mode ?? mode ?? 'normal', difficultyHonored: attempt.difficultyLevel !== null, attemptSessionId: attempt.sessionId, clientRound: attempt.clientRound, boardOrdinal: attempt.boardOrdinal, createdByRequest: attempt.createdByRequest })
 }

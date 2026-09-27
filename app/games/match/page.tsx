@@ -180,7 +180,7 @@ export default function MatchGame() {
       const res = await fetch(`/api/match/board?${params.toString()}`)
       const data = await res.json() as {
         ok?: unknown; error?: unknown; retryable?: unknown
-        clues?: unknown; terms?: unknown; boardToken?: unknown; difficultyHonored?: unknown; progressVersion?: unknown; placements?: unknown; remainingTimeSeconds?: unknown; lever?: unknown
+        clues?: unknown; terms?: unknown; boardToken?: unknown; difficultyHonored?: unknown; progressVersion?: unknown; placements?: unknown; remainingTimeSeconds?: unknown; lever?: unknown; mode?: unknown
         attemptSessionId?: unknown; clientRound?: unknown; boardOrdinal?: unknown; createdByRequest?: unknown
       }
       const responseKind = classifyServeResponse(
@@ -226,6 +226,17 @@ export default function MatchGame() {
         throw new Error('match board response missing server countdown')
       }
       if (data.lever === 'none' && data.remainingTimeSeconds !== null) throw new Error('match timer-off board carried a countdown')
+      const servedMode: Mode = data.mode === 'rapid' ? 'rapid' : 'normal'
+      const servedLever = data.lever as 'time' | 'none'
+      const adoptedConfig: GameConfig = {
+        mode: servedMode,
+        lever: servedLever,
+        fixedDifficulty: FIXED_DIFFICULTY,
+        ownerGameId: MATCH_GAME_ID,
+        timeDose: armTimeDose,
+      }
+      setConfig(adoptedConfig)
+      setModeChoice(servedMode)
       const servedRound = data.clientRound as number
       const servedBoardOrdinal = data.boardOrdinal as number
       const recoveredWithoutAggregates = data.attemptSessionId !== sessionId
@@ -262,8 +273,8 @@ export default function MatchGame() {
       boardStartRef.current = Date.now()
       if (data.createdByRequest === true && servedBoardOrdinal === 1 && data.attemptSessionId === sessionId) {
         emit({
-          event_type: 'round_start', game_type: MATCH_GAME_ID, mode: cfg.mode, lever: cfg.lever,
-          round: servedRound, difficulty_level: resolveLever(cfg, state, 'board').difficulty,
+          event_type: 'round_start', game_type: MATCH_GAME_ID, mode: adoptedConfig.mode, lever: adoptedConfig.lever,
+          round: servedRound, difficulty_level: resolveLever(adoptedConfig, state, 'board').difficulty,
         })
       }
       setPhase('playing')
@@ -302,13 +313,26 @@ export default function MatchGame() {
 
   function keepGoing() {
     if (!config) return
+    if (board && board.attemptSessionId === sessionId) {
+      noteServerOwnedRoundTerminal(roundNo)
+    }
     registerContinue()
     beginRound(config)
   }
 
   function stopRound() {
     if (!config) return
-    emit({ event_type: 'round_stop', game_type: MATCH_GAME_ID, mode: config.mode, lever: config.lever, round: roundNo })
+    emit({
+      event_type: 'round_stop',
+      game_type: MATCH_GAME_ID,
+      mode: config.mode,
+      lever: config.lever,
+      round: roundNo,
+      session_id: board?.attemptSessionId,
+    })
+    if (board && board.attemptSessionId === sessionId) {
+      noteServerOwnedRoundTerminal(roundNo)
+    }
     router.push('/')
   }
 
@@ -383,23 +407,21 @@ export default function MatchGame() {
 
   function finishRound() {
     if (!config) return
-    if (roundSummaryIncomplete) {
-      router.push('/')
-      return
+    if (!roundSummaryIncomplete) {
+      const summary: RoundSummary = {
+        net: roundTotals.net,
+        potential: roundTotals.potential,
+        correct: roundTotals.correctPairs,
+        wrong: roundTotals.totalPairs - roundTotals.correctPairs,
+        answered: roundTotals.totalPairs,
+        peakDifficulty: roundTotals.peakDifficulty,
+        bestTimeMs: roundTotals.bestTimeMs,
+        lever: config.lever,
+        mode: config.mode,
+        round: roundNo,
+      }
+      recordRound(summary)
     }
-    const summary: RoundSummary = {
-      net: roundTotals.net,
-      potential: roundTotals.potential,
-      correct: roundTotals.correctPairs,
-      wrong: roundTotals.totalPairs - roundTotals.correctPairs,
-      answered: roundTotals.totalPairs,
-      peakDifficulty: roundTotals.peakDifficulty,
-      bestTimeMs: roundTotals.bestTimeMs,
-      lever: config.lever,
-      mode: config.mode,
-      round: roundNo,
-    }
-    recordRound(summary)
     setPhase('roundResult')
   }
 
@@ -408,7 +430,7 @@ export default function MatchGame() {
   // (lib/game/game-context.tsx) makes this fire once per round even though
   // this effect is allowed to re-run.
   useEffect(() => {
-    if (phase !== 'roundResult' || !config || roundSummaryIncomplete) return
+    if (phase !== 'roundResult' || !config) return
     announceRoundOffer(roundNo, { game_type: MATCH_GAME_ID, mode: config.mode, lever: config.lever })
   }, [phase, roundNo, config, announceRoundOffer])
 
@@ -655,15 +677,27 @@ export default function MatchGame() {
 
   function nextBoard() {
     if (!config) return
+    const isFinalBoard = roundTotals.boardsPlayed >= BOARDS_PER_ROUND || (board?.boardOrdinal ?? 0) >= BOARDS_PER_ROUND
+    if (isFinalBoard) {
+      finishRound()
+      return
+    }
     if (roundSummaryIncomplete) {
+      emit({
+        event_type: 'round_stop',
+        game_type: MATCH_GAME_ID,
+        mode: config.mode,
+        lever: config.lever,
+        round: roundNo,
+        session_id: board?.attemptSessionId,
+      })
+      if (board && board.attemptSessionId === sessionId) {
+        noteServerOwnedRoundTerminal(roundNo)
+      }
       router.push('/')
       return
     }
-    if (roundTotals.boardsPlayed >= BOARDS_PER_ROUND) {
-      finishRound()
-    } else {
-      void fetchBoard(config, leverState, roundNo, (board?.boardOrdinal ?? roundTotals.boardsPlayed) + 1)
-    }
+    void fetchBoard(config, leverState, roundNo, (board?.boardOrdinal ?? roundTotals.boardsPlayed) + 1)
   }
 
   // ---- Placement (click-to-select, click-to-place; swaps, never duplicates) --
@@ -1083,7 +1117,7 @@ export default function MatchGame() {
             >
               <div className="relative bg-gradient-to-r from-blue-600 to-cyan-600 rounded-lg px-6 py-3">
                 <p className="font-black text-white text-center">
-                  {roundTotals.boardsPlayed >= BOARDS_PER_ROUND ? 'See Round Results' : 'Next Board'}
+                  {roundTotals.boardsPlayed >= BOARDS_PER_ROUND || (board?.boardOrdinal ?? 0) >= BOARDS_PER_ROUND ? 'See Round Results' : 'Next Board'}
                 </p>
               </div>
             </button>

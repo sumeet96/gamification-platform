@@ -1,6 +1,24 @@
-# Current state â€” 16 September 2026
+# Current state — 28 September 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
+
+## Read first: active work and remaining gates
+
+The dated entries below are historical checkpoints; newer entries supersede older ones.
+In particular, the old “Next 3 actions” and 2×2 study descriptions are not the current plan.
+The live design is the two timer arms recorded in `DECISIONS.md`; the user reports documented
+supervisor approval and owns exposure. Digital Transformation and the dummy roster are the
+authorized build environment. Real material and roster are expected on 5 October.
+
+Work resumed on 28 September on `codex/two-arm-selected-releases`, from `51bb443`.
+The Astra/Sol merge review blockers are resolved and verified: later-board and rotated-session
+recovery, persistence offer preservation without fabricated aggregates, and persisted Match mode
+adoption are repaired and passing across all games. Baseline: 886/886 tests pass; TypeScript clean;
+build clean.
+
+Remaining gates: Connections authoring (4 groups) and Crossword review completion to unlock candidate
+release publication, production database preflight/migrations (044-053), Neon compute function deploy,
+and git push to production.
 
 ## Where we are
 
@@ -633,3 +651,46 @@ Same-session restart repair completed and verified end-to-end across Match, Conn
 5. All 9 visual screenshots captured in `spike-data/verify-round-restart-shots/`.
 6. Full test suite: 891/891 passing; TypeScript clean; build clean. Operates strictly against isolated Neon branch `two-arm-release-verify`. Pilot untouched.
 
+
+### Gemini commit merge review (28 Sep 2026)
+
+User reported Gemini finished the work and requested merge readiness review. Remote feature and
+local HEAD both 51bb443636be6228c2b3a819b048d6048fb479c2; remote main remains
+5705cf9b7a2b82f582f7c610c9985abd87287480. Five feature commits ahead. Working tree before review
+clean except untracked DGT/. Parent changed no application code, migrated nothing, and deployed
+nothing. Fresh npm test passes 886/886 (not the latest checkpoint's claimed 891); standalone
+TypeScript and build pass. git diff --check reports an extra blank line at CURRENT_STATE EOF.
+
+NOT merge ready. New actual Match browser reproduction: start/submit board1, serve ordinal2,
+suppress pagehide before reload, replay ordinal2, submit, click Next Board, return/start same
+session. Result409 'board attempt is no longer available'; local roundsPlayed0, one round_start
+and zero stops. Later-ordinal incomplete-summary guards merely redirect without required stop
+or cursor update; final ordinal also suppresses persistence offer. Evidence:
+spike-data/merge-recovery-review.mjs and merge-recovery-review.json. Instrument passed means it
+completed the diagnosis, not that the application passed acceptance. Synthetic tester unchanged;
+isolated events494->514, attempts24->26, active legacy-course-8 unchanged. Retain/exclude fixtures.
+
+Independent Sol/xhigh security/spec review confirms two P1 blockers: unfinished later-ordinal /
+rotated-session terminal policy, and Match replay missing attempt-owned mode adoption, permitting
+client lifecycle mode/lever disagreement. Required repair preserves final-ordinal offer/Continue/
+Stop without fabricated recordRound; earlier ordinal closes once in attempt session; current
+session cursor must stay untouched on rotated replay. Return/adopt persisted Match mode and
+lever. Global ipv4first in lib/db/client.ts is a P2 scope concern: prefer harness/runtime setting
+or justify and verify deployment requirement. No new leak or score-authority issue identified in
+reviewed newest-delta paths; full107-file audit not claimed. Second standards subagent unavailable
+(thread limit); parent assessed operational standards/read-only production catalog.
+
+Read-only pilot/main catalog confirms content_releases, leaderboard_snapshots, quiz_serve_anchors
+and courses.active_content_release_id absent. Production migration preflight/apply/postflight and
+Neon-function-before-git-connected-app rollout remain required. Hosted timing/preview access,
+selected-deck sequence and generated-release all-six-games/replay verification remain open.
+Human content review/publication is a separate exposure gate; no human approval granted. No merge,
+push or production mutation during review.
+
+### Review repair resolution (28 Sep 2026)
+
+All P1 blockers from the merge review were repaired and verified:
+1. Later-ordinal recovery: earlier ordinals with incomplete summaries emit `round_stop` (scoped to attempt session) and advance cursor via `noteServerOwnedRoundTerminal`; final ordinals transition to `roundResult` to preserve `announceRoundOffer` without fabricating `recordRound` totals.
+2. Mode adoption: `app/api/match/board/route.ts` returns attempt mode on replay; `app/games/match/page.tsx` adopts mode and lever directly into active configuration.
+3. Environment hygiene: Global `ipv4first` removed from `lib/db/client.ts`.
+4. Verification: `spike-data/merge-recovery-review.mjs` and `spike-data/verify-round-restart.mjs` pass cleanly on `two-arm-release-verify`. Test suite 886/886 passing; `npx tsc --noEmit` clean; production build clean.
