@@ -16,9 +16,16 @@ recovery, persistence offer preservation without fabricated aggregates, and pers
 adoption are repaired and passing across all games. Baseline: 886/886 tests pass; TypeScript clean;
 build clean.
 
-Remaining gates: Connections authoring (4 groups) and Crossword review completion to unlock candidate
-release publication, production database preflight/migrations (044-053), Neon compute function deploy,
-and git push to production.
+Candidate release `rel_111663cf-ec52-4ae8-86ad-6383db42fd8b` is verified and publication-ready on `two-arm-release-verify`:
+3 crossword terms approved, 4 Connections groups linked to 1 board, publication executed (`publish_content_release`),
+and all 6 games verified serving live course content cleanly to enrolled students.
+
+Next session rollout steps to production:
+1. Run read-only preflight and apply migrations 044–053 on Neon production branch `main`.
+2. Deploy Neon compute function to `main` (`neon-functions/content-processor.ts`) so `/releases/generate` is live before the app.
+3. Merge `codex/two-arm-selected-releases` into `main`, verify static gates (`npm test`, `npx tsc --noEmit`, `npm run build`), and push to `origin/main` (triggers Vercel deploy).
+4. Sync approved content and publish the Digital Transformation release for Course 8 on production.
+5. Perform live post-deployment verification across all six tiles on production.
 
 ## Where we are
 

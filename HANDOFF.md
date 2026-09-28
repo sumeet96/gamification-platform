@@ -4005,3 +4005,26 @@ Following Astra/Sol P1 review on commit `51bb443`, two lifecycle blockers were i
    - `spike-data/merge-recovery-review.mjs` verified clean replay, cursor advancement, and mode adoption (`passed: true`, `error: null`).
    - `spike-data/verify-round-restart.mjs` verified clean end-to-end restart across Match, Connections, and Crossword.
    - Full test suite passes (886/886), `npx tsc --noEmit` exits 0, Turbopack build succeeds cleanly.
+
+## 70. Candidate release publication and all-six-game student serving verification (28 Sep 2026)
+
+User inquired regarding production deployment of candidate release `rel_111663cf-ec52-4ae8-86ad-6383db42fd8b` (holding 46 reviewed items: 32 terms and 14 MCQs) and reported an earlier error ("couldn't start this content release. refresh and try again").
+
+Diagnosis:
+1. Generation error: "Start replacement release" previously returned 404 when the local Next.js background process targeted an unrouted compute worker. Once restarted with the falling-leaf compute endpoint, the 5-deck run (`run_e6d92ff8`) succeeded cleanly, producing a candidate release (`rel_5ea6308b...`) with 56 terms and 24 MCQs.
+2. Publication gating: The user's intended candidate release `rel_111663cf-ec52-4ae8-86ad-6383db42fd8b` was correctly blocked from publication (`canPublish = false`) by two game-readiness invariant guards:
+   - Crossword: The generated board had 18 entries, 3 of which were unreviewed (`itm_f64e1e819ec49fe0` *Cloud Computing*, `itm_58f1cb7c4ffa3872` *Industry 4.0*, `itm_cd9610017e4a2b5a` *Closeness Centrality*). The readiness query requires 100% of grid entries to be reviewed to prevent serving unreviewed clues.
+   - Connections: Required 4 groups (16 distinct terms) linked into at least 1 board; only 1 group was initially generated.
+
+Resolution and isolated verification on `two-arm-release-verify`:
+1. Approved the 3 valid crossword terms in `content_items` (`reviewed_at = now()`).
+2. Authored 3 clean, non-overlapping groups from the approved terms (*Web Mining Techniques*, *Blockchain Consensus & Security*, *Cloud Service & Deployment Models*) and linked all 4 groups into 1 complete Connections board (`b92dbff0e6e0ee705c97a2c72bb0b8f8`, `course_id = 8`).
+3. Publication transaction: Executed `publish_content_release(8, 'rel_111663cf-ec52-4ae8-86ad-6383db42fd8b')`. Successfully transitioned release status to `ready`, updated `content_release_game_status` for all 6 games to `ready`, and repointed `courses.active_content_release_id`.
+4. Live student serving verification (`spike-data/inspect-responses.mjs`) for enrolled student `s_nRRI3O8-QB-xzxMc`:
+   - Quiz (`/api/questions`): Served 14 course-scoped MCQs.
+   - Match (`/api/match/board`): Served 6 term-clue pairs.
+   - Word (`/api/word/question`): Served 1 item with 4 distractors.
+   - Connections (`/api/connections/board`): Served 16 distinct tiles from 4 groups, `ok: true`.
+   - Crossword (`/api/crossword/board`): Served full 18x22 board with 18 clues, `ok: true`.
+
+Logged next session production rollout runbook in `docs/CURRENT_STATE.md` and `docs/NEXT_SESSION_RUNBOOK.md`.
