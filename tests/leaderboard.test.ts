@@ -52,10 +52,11 @@ test('Match quit and timer expiry each cost 20 standing points despite partial p
   assert.equal(scores.get('s1'), -40)
 })
 
-test('Crossword excludes only the fraction-scaled timer bonus', () => {
+test('Crossword retains pointsDelta including time bonus on the leaderboard', () => {
   const scores = scoreLeaderboardEvents([event({ gameType: 'crossword', eventType: 'board_complete',
     pointsDelta: 40, entriesCorrect: 10, entriesWrong: 5, entriesNotAttempted: 5,
     timeLimit: 60, serverTimeTakenMs: 30_000, maxTimeBonus: 20 })])
+  assert.equal(scores.get('s1'), 40)
 })
 
 test('Anti-farming: Connections contributes only the first solve of a board per student', () => {
@@ -81,7 +82,7 @@ test('Anti-farming: Connections contributes only the first solve of a board per 
 
 test('Anti-farming: Crossword contributes only the first completion of a grid per student', () => {
   const scores = scoreLeaderboardEvents([
-    // First completion of 'cw1': +30
+    // First completion of 'cw1': +40 (keeps full pointsDelta)
     event({ gameType: 'crossword', eventType: 'board_complete', boardId: 'cw1',
       pointsDelta: 40, entriesCorrect: 10, entriesWrong: 5, entriesNotAttempted: 5,
       timeLimit: 60, serverTimeTakenMs: 30_000, maxTimeBonus: 20 }),
@@ -90,7 +91,7 @@ test('Anti-farming: Crossword contributes only the first completion of a grid pe
       pointsDelta: 40, entriesCorrect: 10, entriesWrong: 5, entriesNotAttempted: 5,
       timeLimit: 60, serverTimeTakenMs: 30_000, maxTimeBonus: 20 }),
   ])
-  assert.equal(scores.get('s1'), 30)
+  assert.equal(scores.get('s1'), 40)
 })
 
 test('Anti-farming: Choose-Word contributes only the first answer per term', () => {

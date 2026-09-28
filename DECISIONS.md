@@ -687,5 +687,6 @@ claim that the newly installed tooling has already loaded or run.
 
 **Prominent update timestamps and timers rendered on the dashboard.** The standings header in `app/dashboard/leaderboard-panel.tsx` explicitly and prominently displays both the last updated snapshot time (`Updated: <time>`) and the next scheduled boundary time (`Next update: <time>`) styled with Clock and Timer icons, high-contrast text, and distinct negative score styling (`text-rose-300`).
 
+## Crossword's timer bonus included in leaderboard standings for time-tight candidates (28 Sep 2026)
 
-
+**Supersedes the crossword timer bonus exclusion in the 23 Sep ruling.** The user explicitly directed that crossword's earned time bonus be included in leaderboard standings for `time-tight` candidates. Because leaderboard views are strictly isolated per experimental arm (`time-tight` students compete only against other `time-tight` students in their own bucket), the time bonus is not arm-confounded within the standing group. Replays of the same crossword grid still contribute 0 to prevent farming. `LEADERBOARD_SCORING_VERSION` is bumped to `v5` to preserve historical snapshots (`v1`, `v2`, `v3`, `v4`).

@@ -1,9 +1,7 @@
-import { timeBonusFor } from '../games/crossword.ts'
-
 // Study rule: quitting Match costs the same leaderboard points as timing out
 // its six-pair board. Ordinary Match game scoring and pair events stay intact.
 export const MATCH_ABANDON_LEADERBOARD_PENALTY = -20
-export const LEADERBOARD_SCORING_VERSION = 'v4'
+export const LEADERBOARD_SCORING_VERSION = 'v5'
 
 export interface LeaderboardScoreEvent {
   eventId?: string | number | null
@@ -76,16 +74,6 @@ export function scoreLeaderboardEvents(events: readonly LeaderboardScoreEvent[])
         contribution = 0
       } else {
         firstCrosswordBoard.add(boardKey)
-        const entries = (event.entriesCorrect ?? 0) + (event.entriesWrong ?? 0) + (event.entriesNotAttempted ?? 0)
-        if (entries <= 0 || event.maxTimeBonus === null) {
-          throw new Error('Crossword completion lacks an immutable scoring snapshot')
-        }
-        const rawBonus = timeBonusFor(
-          event.serverTimeTakenMs ?? Number.POSITIVE_INFINITY,
-          (event.timeLimit ?? 0) * 1000,
-          event.maxTimeBonus
-        )
-        contribution -= Math.round(rawBonus * (event.entriesCorrect ?? 0) / entries)
       }
     } else if (event.gameType === 'match') {
       if (event.terminalReason === 'abandoned') {
