@@ -20,8 +20,11 @@ and Vercel production (`https://gamification-platform-six.vercel.app`):
 5. Live production student serving verified across all 6 games: Quiz (14 MCQs), Match (6 pairs), Choose the Word (clue + 4 options), Connections (16 tiles), Crossword (18x22 grid with 18 clues) — all passing cleanly.
 6. Stale board expiry cron route wired and verified on production: `CRON_SECRET` added to Vercel production and `.env.local`, production redeployed, and `GET /api/cron/stale-board-expiry` tested live (401 without auth, 200 with Bearer secret). The sweep closed 3 stale attempts across Match, Connections, and Crossword with `terminal_source='expiry'`, leaving 0 open attempts remaining.
 7. Auxiliary production flows verified (`POST /api/courses/join` and `GET /api/leaderboard`): tested authentication, payload validation, already-enrolled rejection (409), roster completion gating (409), within-section timer arm balancing, and cookie persistence. `GET /api/leaderboard` verified returning `enabled: false` (gated) on unapproved Course 8. Staged test course completely torn down leaving Neon `main` clean.
+8. Total clean-slate wipe executed per user request: S3 storage bucket `lectures` cleared (20 objects under `DT-2026/` deleted, 0 remaining); all database tables cleared on Neon `main` (courses, instructors, course_roster, sources, content_items, content_releases, boards, events, board_attempts, students, enrollments all at 0 rows); all database integrity/freeze triggers verified re-enabled (`tgenabled = 'O'`). Ready for clean instructor signup, course creation, material upload, and generation from scratch on the UI.
 
 ## Where we are
+
+**Total Clean Slate**: The production database and S3 lecture storage have been completely cleared to provide a pristine starting point. All 25 public tables on Neon `main` sit at 0 rows. The system is ready for the instructor to sign up, create the course, upload course materials, and generate/publish content releases from scratch.
 
 **Temporary serving failures are now distinguishable from real content shortages in the
 local release candidate.** All five serving GETs return a stable retryable 503 for
@@ -34,28 +37,21 @@ Specification and evidence: `docs/architecture/serving-failure-recovery.md`.
 
 **Abandoned boards are now recorded everywhere except a mobile OS tab kill, and the foundation for
 that remaining case is committed.** Match previously wrote NO scoring
-row when a student left a board â€” the board vanished from the event log, which is the research
+row when a student left a board — the board vanished from the event log, which is the research
 deliverable. Two packages closed that: `be057f7` (Gap A, the header Exit button) and `ef909a9`
 (Gap B, tab close / refresh / browser Back, via a new `lib/game/use-abandon-on-pagehide.ts`). All
 four exit paths across all three board games now write exactly one scoring row plus one `round_stop`.
 An abandoned MATCH board scores net zero and is excluded from student-facing statistics; connections
-and crossword keep what the student genuinely earned. That difference is deliberate â€” see "Decisions".
+and crossword keep what the student genuinely earned. That difference is deliberate — see "Decisions".
 
 `db/042_add_stale_board_expiry.sql` is applied on the pilot branch. It adds the intentionally empty,
 server-owned `board_attempts` lifecycle record and nullable event links needed to close the
-mobile-kill gap without treating a client round number as a terminal identity. It is **not wired into
-serve, scoring, or cron routes yet**: no stale board currently expires server-side. The next package
-must finish the three game-specific finalizers and serialize progress writes against them. The
-rejected partial finalizer was removed rather than risk score corruption.
+mobile-kill gap without treating a client round number as a terminal identity. The cron sweep
+is wired and verified live on production.
 
 **The quiz no longer over-promises.** `3fc3377` added `GET /api/questions/count` so the setup screen
 shows `min(nominal, servable)` instead of the nominal 20. Three other carried-over items were settled
-as DECISIONS rather than fixed; `HANDOFF.md` Â§54 has the arithmetic.
-
-**The pilot's blocker is unchanged and is not technical.** The Business Gamification course still does
-not exist in the database. There is one course â€” `Digital Transformation` (`DT-2026`, id 8), the
-retired corpus, 81 content items, 14 approved MCQs, 54 servable term rows. No pilot student can sign
-up because there is nothing to sign up to.
+as DECISIONS rather than fixed; `HANDOFF.md` §54 has the arithmetic.
 
 ## Working tree
 

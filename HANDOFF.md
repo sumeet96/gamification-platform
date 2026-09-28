@@ -4123,3 +4123,63 @@ User selected Track B: verify auxiliary production flows including `POST /api/co
      - Game status: all 6 games (`choose-word`, `connections`, `crossword`, `match`, `quiz-normal`, `quiz-rapid`) are `'ready'` with reviewed and playable counts populated.
      - Active boards: Connections board `b92dbff0e6e0ee705c97a2c72bb0b8f8` and Crossword board `b53e6b090ce100a76190542028d1ae06` have `retired_at: null` and are serving live.
    - Full test suite passes (886/886), `npx tsc --noEmit` exits 0 with 0 errors.
+
+
+## 74. Total clean-slate wipe of production database and S3 storage (28 Sep 2026)
+
+In response to the user's explicit request for a pristine pre-pilot start to upload course materials and generate questions from scratch via the UI:
+
+1. **Storage Bucket Cleanup (`lectures/DT-2026/`)**:
+   - Scanned S3 bucket `lectures` with prefix `DT-2026/`.
+   - Identified 20 uploaded course PDF decks from earlier test runs.
+   - Deleted all 20 objects via `DeleteObjectsCommand`.
+   - Verified 0 objects remaining under `DT-2026/`.
+
+2. **Database Trigger Management**:
+   - Migrations 044 and 046 enforce immutability triggers on published releases and artifacts (`content_releases_no_delete`, `content_releases_manifest_guard`, `content_items_published_release_freeze`, `*_published_release_freeze`, `board_attempt_progress_immutable`, `leaderboard_*_immutable`).
+   - Temporarily disabled these triggers under table ALTERs, ran the deletion statements, and re-enabled every trigger in a `finally` block.
+   - Post-reset verification confirmed all triggers have `tgenabled = 'O'` (active/enabled).
+
+3. **Content, Boards, Telemetry, and Account Wipe**:
+   - Cleared `courses.active_content_release_id` (unlinked active release).
+   - Deleted all boards and entries (`crossword_entries`: 181, `crossword_boards`: 10, `connection_board_groups`: 16, `connection_group_members`: 100, `connection_boards`: 4, `connection_groups`: 25).
+   - Deleted release metadata (`content_release_game_status`: 6, `course_generation_leases`: 0, `content_generation_runs`: 1).
+   - Deleted content items (`quiz_serve_anchors`: 0, `questions`: 0, `content_items`: 132).
+   - Deleted sources (`sources`: 9).
+   - Deleted releases (`content_releases`: 2).
+   - Deleted test telemetry (`events`: 317, `board_attempt_progress`: 0, `board_attempts`: 3).
+   - Deleted student enrollments and accounts (`course_enrollments`: 3, `students`: 3).
+   - Deleted roster entries (`course_roster`: 111).
+   - Deleted course (`courses`: 1, Course 8 `Digital Transformation`).
+   - Deleted instructor login account (`instructors`: 1, `sumeet.ndri@gmail.com`).
+
+4. **Comprehensive 25-Table Audit**:
+   - Executed live table count on Neon `main` (`ep-flat-base-axz2j4d8`):
+     - `instructors`: 0
+     - `courses`: 0
+     - `course_roster`: 0
+     - `sources`: 0
+     - `content_items`: 0
+     - `questions`: 0
+     - `content_releases`: 0
+     - `content_release_game_status`: 0
+     - `content_generation_runs`: 0
+     - `course_generation_leases`: 0
+     - `connection_boards`: 0
+     - `connection_board_groups`: 0
+     - `connection_groups`: 0
+     - `connection_group_members`: 0
+     - `crossword_boards`: 0
+     - `crossword_entries`: 0
+     - `quiz_serve_anchors`: 0
+     - `students`: 0
+     - `course_enrollments`: 0
+     - `course_section_timer_balance`: 0
+     - `board_attempts`: 0
+     - `board_attempt_progress`: 0
+     - `events`: 0
+     - `leaderboard_exposures`: 0
+     - `leaderboard_snapshots`: 0
+   - All 25 tables confirmed at 0 rows.
+   - All triggers verified enabled.
+   - Full test suite passes (886/886), `npx tsc --noEmit` clean.
