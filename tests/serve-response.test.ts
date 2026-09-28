@@ -133,7 +133,7 @@ test('all five serving routes preserve typed course failures and explicit infras
 
 test('word retry is same-round recovery and board games retain explicit abandonment', () => {
   const root = fileURLToPath(new URL('../', import.meta.url))
-  const word = readFileSync(root + 'app/games/word/page.tsx', 'utf8')
+  const word = readFileSync(root + 'app/games/word/page.tsx', 'utf8').replace(/\r\n/g, '\n')
   const temporaryBranch = word.slice(word.indexOf("if (responseKind === 'temporary')"), word.indexOf("setQuestionError(\n", word.indexOf("if (responseKind === 'temporary')") + 1))
   assert.match(temporaryBranch, /setPhase\('loadError'\)/)
   assert.doesNotMatch(temporaryBranch, /abandonRound|beginRound|registerContinue/)
