@@ -109,9 +109,9 @@ export const DIFFICULTY_MAX = 5
 export const START_DIFFICULTY = 2 // adaptive mode starts here
 export const FIXED_DIFFICULTY = 3 // default difficulty for time mode
 
-export const TIME_BASE = 10 // seconds, first question in time mode
-export const TIME_MIN = 5
-export const TIME_STEP = 2 // seconds shaved per consecutive correct
+export const TIME_BASE = 20 // seconds, constant per question in time mode (20s constant timer)
+export const TIME_MIN = 20
+export const TIME_STEP = 0 // constant timer per question for MCQ (no streak decay)
 
 // Board-grained timing (FIX 4, A1 rework): six clue/term placements cannot be
 // timed like one MCQ -- TIME_BASE (10s) made every match board time out, so

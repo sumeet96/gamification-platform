@@ -70,15 +70,24 @@ test('adaptive lever: difficulty actually changes at least once', () => {
   assert.ok(seen.size > 1, `expected difficulty to vary, saw only ${[...seen]}`)
 })
 
-test('time lever: timeLimit actually changes at least once', () => {
+test('time lever: timeLimit actually changes at least once for board profile', () => {
   const config: GameConfig = { mode: 'normal', lever: 'time', fixedDifficulty: 3, ownerGameId: 'test' }
   let state = initialLeverState(config)
   const seen = new Set<number>()
   for (const correct of ANSWERS) {
-    seen.add(resolveLever(config, state).timeLimit)
+    seen.add(resolveLever(config, state, 'board').timeLimit)
     state = advanceLeverState(config, state, correct)
   }
   assert.ok(seen.size > 1, `expected timeLimit to vary, saw only ${[...seen]}`)
+})
+
+test('time lever: item profile has a constant timer of 20 seconds', () => {
+  const config: GameConfig = { mode: 'normal', lever: 'time', fixedDifficulty: 3, ownerGameId: 'test' }
+  let state = initialLeverState(config)
+  for (const correct of ANSWERS) {
+    assert.equal(resolveLever(config, state, 'item').timeLimit, 20)
+    state = advanceLeverState(config, state, correct)
+  }
 })
 
 // Change 3: the adaptive ramp now moves only after two CONSECUTIVE

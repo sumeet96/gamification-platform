@@ -11,8 +11,8 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const read = (rel: string) => readFileSync(root + rel, 'utf8')
 
 test('word serve timing is fixed from the enrolled arm, independent of round history', () => {
-  assert.deepEqual(resolveWordServeTiming('time-tight'), { lever: 'time', timeLimit: 10 })
-  assert.deepEqual(resolveWordServeTiming('time-generous'), { lever: 'time', timeLimit: 20 })
+  assert.deepEqual(resolveWordServeTiming('time-tight'), { lever: 'time', timeLimit: 20 })
+  assert.deepEqual(resolveWordServeTiming('time-generous'), { lever: 'time', timeLimit: 40 })
   assert.deepEqual(resolveWordServeTiming('time-off'), { lever: 'none', timeLimit: null })
   assert.deepEqual(resolveWordServeTiming(null), { lever: 'none', timeLimit: null })
 })

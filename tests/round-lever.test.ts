@@ -22,8 +22,8 @@ import { resolveRoundTimeLimit } from '../lib/game/round-lever.ts'
 import { TIGHT_TIME_DOSE, GENEROUS_TIME_DOSE } from '../lib/game/engine.ts'
 
 test('an empty history is streak 0, i.e. the base window', () => {
-  assert.equal(resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, [], 'item'), 10)
-  assert.equal(resolveRoundTimeLimit('time', GENEROUS_TIME_DOSE, [], 'item'), 20)
+  assert.equal(resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, [], 'item'), 20)
+  assert.equal(resolveRoundTimeLimit('time', GENEROUS_TIME_DOSE, [], 'item'), 40)
 })
 
 test('the generous arm is exactly 2x the tight arm at every streak (item)', () => {
@@ -47,18 +47,18 @@ test('the generous arm is exactly 2x the tight arm at every streak (board)', () 
 })
 
 test('a wrong answer resets the streak, so the window returns to base', () => {
-  const afterThreeCorrect = resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, [true, true, true], 'item')
-  const afterAWrongOne = resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, [true, true, true, false], 'item')
-  assert.equal(afterThreeCorrect, 5, 'three correct floors the item window')
-  assert.equal(afterAWrongOne, 10, 'a wrong answer returns to the base window')
+  const afterThreeCorrect = resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, [true, true, true], 'board')
+  const afterAWrongOne = resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, [true, true, true, false], 'board')
+  assert.equal(afterThreeCorrect, 45, 'three correct floors the board window')
+  assert.equal(afterAWrongOne, 90, 'a wrong answer returns to the base window')
 })
 
 test('history order matters — advanceLeverState is order-sensitive', () => {
   // Same multiset of answers, different order: the trailing run is what counts.
-  const trailingCorrect = resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, [false, true, true], 'item')
-  const trailingWrong = resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, [true, true, false], 'item')
+  const trailingCorrect = resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, [false, true, true], 'board')
+  const trailingWrong = resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, [true, true, false], 'board')
   assert.notEqual(trailingCorrect, trailingWrong)
-  assert.equal(trailingWrong, 10, 'a trailing wrong answer means streak 0')
+  assert.equal(trailingWrong, 90, 'a trailing wrong answer means streak 0')
 })
 
 test('an unassigned student never gets a generous window through the dose argument', () => {
@@ -75,6 +75,6 @@ test('an unassigned student never gets a generous window through the dose argume
 
 test('a long correct streak cannot drive the window below the dosed floor', () => {
   const many = Array.from({ length: 40 }, () => true)
-  assert.equal(resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, many, 'item'), 5)
-  assert.equal(resolveRoundTimeLimit('time', GENEROUS_TIME_DOSE, many, 'item'), 10)
+  assert.equal(resolveRoundTimeLimit('time', TIGHT_TIME_DOSE, many, 'board'), 45)
+  assert.equal(resolveRoundTimeLimit('time', GENEROUS_TIME_DOSE, many, 'board'), 90)
 })
