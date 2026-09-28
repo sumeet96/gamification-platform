@@ -139,6 +139,18 @@ export async function GET(req: Request) {
     const saved = progress?.gameType === 'crossword' ? progress : null
     const checkBudgetTotal = snapshot.points.softCheckBudget + snapshot.points.hardCheckBudget
     const boardToken = issueBoardToken(openAttempt.servedItemIds, student.id, false, snapshot.boardId, 'crossword', Math.floor(openAttempt.openedAt.getTime() / 1000), courseId, openAttempt.id, openAttempt.currentTokenNonce)
+    const priorCompletions = (await sql`
+      select 1 from events
+      where student_id = ${student.id}
+        and course_id = ${courseId}
+        and board_id = ${snapshot.boardId}
+        and game_type = 'crossword'
+        and event_type = 'board_complete'
+        and points_delta > 0
+        and (board_attempt_id is null or board_attempt_id <> ${openAttempt.id})
+      limit 1
+    `) as Array<{ '?column?': number }>
+    const isPracticeMode = priorCompletions.length > 0
     return Response.json({
       ok: true, boardId: snapshot.boardId, width: snapshot.width, height: snapshot.height,
       entries: snapshot.entries.map((entry) => ({ contentItemId: entry.contentItemId, clue: entry.clue, x: entry.x, y: entry.y, direction: entry.direction, length: entry.answer.length, ordinal: entry.ordinal })),
@@ -146,7 +158,7 @@ export async function GET(req: Request) {
       checksRemaining: Math.max(0, checkBudgetTotal - (saved?.checksUsed ?? 0)),
       grid: saved?.cells ?? {}, progressVersion: openAttempt.currentProgressVersion,
       attemptSessionId: openAttempt.sessionId, clientRound: openAttempt.clientRound,
-      boardOrdinal: openAttempt.boardOrdinal, createdByRequest: false,
+      boardOrdinal: openAttempt.boardOrdinal, createdByRequest: false, isPracticeMode,
     })
   }
   let allBoardRows: Array<{ id: string; subject: string; width: number; height: number }>
@@ -383,6 +395,19 @@ export async function GET(req: Request) {
   // corner numbers and the Across/Down clue lists (both driven by this one
   // field client-side) can never disagree with each other or with what was
   // stored.
+  const priorCompletions = (await sql`
+    select 1 from events
+    where student_id = ${student.id}
+      and course_id = ${courseId}
+      and board_id = ${selection.boardId}
+      and game_type = 'crossword'
+      and event_type = 'board_complete'
+      and points_delta > 0
+      and (board_attempt_id is null or board_attempt_id <> ${attempt.id})
+    limit 1
+  `) as Array<{ '?column?': number }>
+  const isPracticeMode = priorCompletions.length > 0
+
   return Response.json({
     ok: true,
     boardId: selection.boardId,
@@ -418,5 +443,6 @@ export async function GET(req: Request) {
     clientRound: attempt.clientRound,
     boardOrdinal: attempt.boardOrdinal,
     createdByRequest: attempt.createdByRequest,
+    isPracticeMode,
   })
 }

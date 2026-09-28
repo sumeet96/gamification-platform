@@ -197,7 +197,7 @@ export type ResolveQuizServeAnchorResult =
 
 export async function resolveQuizServeAnchor(
   sql: Sql,
-  params: { nonce: string; studentId: string; courseId: string }
+  params: { nonce: string; studentId: string; courseId?: string }
 ): Promise<ResolveQuizServeAnchorResult> {
   try {
     const rows = (await sql`
@@ -212,7 +212,7 @@ export async function resolveQuizServeAnchor(
        and ci.content_release_id = a.content_release_id
       where a.nonce = ${params.nonce}
         and a.student_id = ${params.studentId}
-        and a.course_id = ${params.courseId}::bigint
+        and (${params.courseId ?? null}::bigint is null or a.course_id = ${params.courseId}::bigint)
       limit 1
     `) as Array<{
       content_item_id: string

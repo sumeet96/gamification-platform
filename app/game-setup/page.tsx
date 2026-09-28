@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { ChevronLeft, Zap, Timer } from 'lucide-react'
+import { ChevronLeft, Zap, Timer, Sparkles } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
 import { useExperimentalArm } from '@/lib/game/use-experimental-arm'
 import { FIXED_DIFFICULTY, POINTS_CORRECT, PENALTY_WRONG, roundLength, QUIZ_OWNER_ID, type Mode } from '@/lib/game/engine'
@@ -95,13 +95,27 @@ function SetupInner() {
         <div className="mb-8 rounded-2xl bg-slate-800/50 border border-slate-700/50 p-6">
           <p className="text-slate-400 text-sm uppercase font-semibold tracking-wider mb-3">Your Challenge Lever</p>
           <div className="flex items-center gap-3">
-            <div className="rounded-lg bg-orange-500/20 p-3">
-              <Timer className="w-6 h-6 text-orange-400" />
-            </div>
-            <div>
-              <p className="text-white font-black text-xl">Time Pressure</p>
-              <p className="text-slate-400 text-sm">Less time per question as you improve</p>
-            </div>
+            {lever === 'time' ? (
+              <>
+                <div className="rounded-lg bg-orange-500/20 p-3">
+                  <Timer className="w-6 h-6 text-orange-400" />
+                </div>
+                <div>
+                  <p className="text-white font-black text-xl">Time Pressure</p>
+                  <p className="text-slate-400 text-sm">Fixed countdown timer per question (15 seconds)</p>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="rounded-lg bg-sky-500/20 p-3">
+                  <Sparkles className="w-6 h-6 text-sky-400" />
+                </div>
+                <div>
+                  <p className="text-white font-black text-xl">Untimed Challenge</p>
+                  <p className="text-slate-400 text-sm">No countdown timer — take your time to answer accurately</p>
+                </div>
+              </>
+            )}
           </div>
         </div>
 
@@ -118,8 +132,17 @@ function SetupInner() {
               <p className="text-slate-300 text-sm font-semibold">Wrong answer: <span className="text-red-300">−{PENALTY_WRONG}</span> <span className="text-slate-500 font-normal">(negative marking)</span></p>
             </div>
             <div className="flex items-center gap-3">
-              <div className="rounded-full bg-purple-500/20 p-2 flex-shrink-0"><div className="w-2 h-2 bg-purple-400 rounded-full" /></div>
-              <p className="text-slate-300 text-sm font-semibold">Answer fast — the clock tightens as you improve</p>
+              {lever === 'time' ? (
+                <>
+                  <div className="rounded-full bg-orange-500/20 p-2 flex-shrink-0"><div className="w-2 h-2 bg-orange-400 rounded-full" /></div>
+                  <p className="text-slate-300 text-sm font-semibold">Answer before the timer expires — each question has a fixed time limit</p>
+                </>
+              ) : (
+                <>
+                  <div className="rounded-full bg-sky-500/20 p-2 flex-shrink-0"><div className="w-2 h-2 bg-sky-400 rounded-full" /></div>
+                  <p className="text-slate-300 text-sm font-semibold">No time limit — focus on accuracy</p>
+                </>
+              )}
             </div>
           </div>
         </div>

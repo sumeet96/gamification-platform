@@ -4183,3 +4183,40 @@ In response to the user's explicit request for a pristine pre-pilot start to upl
    - All 25 tables confirmed at 0 rows.
    - All triggers verified enabled.
    - Full test suite passes (886/886), `npx tsc --noEmit` clean.
+
+## 75. Anti-farming enforcement, Quiz timer copy alignment, and 2-hour even-hour leaderboard cadence (28 Sep 2026)
+
+Addresses user requests to seal points-farming loopholes across games, correct outdated Quiz timer UX copy, switch leaderboard refresh frequency to every 2 hours on even hours with an overnight quiet window, and display "Next update at <time>" in the student dashboard.
+
+1. **Anti-Farming Exploits Sealed Across Games**:
+   - **Connections (`lib/leaderboard/score.ts`, `app/api/connections/board/route.ts`, `app/games/connections/page.tsx`)**:
+     - Standings scoring enforces `firstSolvedBoardSet`: only the first full solve of each distinct board contributes points to the student's leaderboard standing. Re-solving the same board yields net 0 leaderboard delta.
+     - Game client and API re-serve: upon board completion, the next board request serves a different candidate board rather than immediately re-serving the solved board.
+   - **Crossword (`lib/leaderboard/score.ts`)**:
+     - Enforces `firstCrosswordBoardSet`: only the first completed solve of a grid contributes points to standings.
+   - **Choose the Word (`lib/leaderboard/score.ts`)**:
+     - Enforces `firstChooseWordItemSet`: only the first answer per term contributes to standings.
+   - **Match (`lib/leaderboard/score.ts`)**:
+     - Enforces distinct pair sets (`firstMatchPairSet`) and single clean-board bonus (`firstMatchBoardSet`). Repeatedly matching the same term pairs on subsequent boards awards 0 new standing points.
+   - Preserves research event log: while leaderboard standings count only first solves/first items, raw gameplay events and in-game scores remain recorded in `events` for analytical provenance.
+
+2. **Quiz Timer Copy Alignment (`app/quiz/page.tsx`)**:
+   - Replaced outdated instructions stating that timer duration decreases as the player answers correctly (an artifact of the earlier adaptive difficulty model).
+   - Under the two-arm timer protocol (`time-tight` vs `time-off`), the per-item time limit is fixed by the server; the copy now accurately describes the fixed countdown.
+
+3. **Leaderboard 2-Hour Refresh Schedule on Even Hours (`lib/leaderboard/boundary.ts`)**:
+   - Updated `REFRESH_HOURS = [8, 10, 12, 14, 16, 18, 20, 22] as const` (08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, and 22:00 IST).
+   - Quiet window: 22:00 to 08:00 IST (10 hours, covering 12:00 midnight to 7:00 AM IST with zero snapshot updates).
+   - Standings remain pinned to the 22:00 IST snapshot during the night; subsequent attempts roll over to 08:00 AM IST.
+   - `nextLeaderboardBoundary` automatically returns 08:00 AM IST tomorrow during quiet hours, sleeping client polling.
+
+4. **Student UI Display: "Next update at <time>" (`app/dashboard/leaderboard-panel.tsx`)**:
+   - Standings header displays both `Updated {boundary}` and `Next update at {nextUpdateText}`.
+   - Exported `formatNextUpdate` from `lib/leaderboard/boundary.ts` to format Asia/Kolkata times (`en-IN` locale) and append `tomorrow` when crossing midnight into the next calendar day.
+
+5. **Automated Verification**:
+   - Updated and added unit tests in `tests/leaderboard.test.ts` for anti-farming deduplication, even-hour boundary math, night quiet periods, and UI time formatting.
+   - 12/12 leaderboard unit tests passing.
+   - 891/891 full test suite passing (`npm test`).
+   - Standalone TypeScript clean (`npx tsc --noEmit`).
+

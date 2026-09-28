@@ -83,6 +83,7 @@ interface BoardData {
   boardId: string; width: number; height: number; entries: EntryData[]; boardToken: string
   timeLimitSeconds: number | null // null for the timer-off arm
   attemptSessionId: string; clientRound: number; boardOrdinal: number
+  isPracticeMode?: boolean
 }
 
 // HIGH 1 FIX (9 Aug 2026 adversarial review): board/route.ts's GET response
@@ -112,6 +113,7 @@ interface BoardFetchResponse {
   clientRound: number
   boardOrdinal: number
   createdByRequest: boolean
+  isPracticeMode?: boolean
   error?: string
 }
 
@@ -177,6 +179,7 @@ interface CompleteResponse {
   error?: string
   duplicate?: boolean
   roundStopped?: boolean
+  previouslyCompleted?: boolean
 }
 
 type Phase = 'setup' | 'loading' | 'playing' | 'boardResult' | 'roundResult'
@@ -424,6 +427,7 @@ export default function CrosswordGame() {
         boardId: data.boardId, width: data.width, height: data.height, entries, boardToken: data.boardToken,
         timeLimitSeconds: typeof data.timeLimitSeconds === 'number' ? data.timeLimitSeconds : null,
         attemptSessionId: data.attemptSessionId, clientRound: data.clientRound, boardOrdinal: data.boardOrdinal,
+        isPracticeMode: Boolean(data.isPracticeMode),
       })
       setGrid(data.grid && typeof data.grid === 'object' ? data.grid : {})
       setProgressVersion(typeof data.progressVersion === 'number' ? data.progressVersion : 0)
@@ -1214,6 +1218,15 @@ export default function CrosswordGame() {
 
         {phase === 'playing' && (
           <>
+            {board.isPracticeMode && (
+              <div className="mb-4 rounded-xl bg-sky-950/40 border border-sky-500/40 px-4 py-2.5 flex items-center justify-between text-sky-200 text-xs font-semibold">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-sky-400" />
+                  <span>Practice Mode: You have already completed this grid (+0 leaderboard pts)</span>
+                </div>
+                <span className="text-sky-300 font-bold uppercase tracking-wider text-[10px] bg-sky-500/20 px-2 py-0.5 rounded">Practice</span>
+              </div>
+            )}
             {checkError && (
               <div className="mb-4 rounded-xl bg-red-600/20 border border-red-500/40 p-3 text-center text-red-200 text-sm font-semibold">
                 {checkError}
@@ -1475,6 +1488,12 @@ export default function CrosswordGame() {
               )}
               {lastScored && (
                 <div className="rounded-xl bg-slate-800/50 border border-slate-700/50 p-6">
+                  {(lastScored.previouslyCompleted || board.isPracticeMode) && (
+                    <div className="mb-4 rounded-lg bg-sky-950/40 border border-sky-500/40 p-3 text-center">
+                      <p className="text-sky-200 font-bold text-sm">Practice Mode — Grid Already Completed</p>
+                      <p className="text-sky-400/80 text-xs mt-1">This replay was logged for practice, but awards +0 leaderboard points.</p>
+                    </div>
+                  )}
                   <div className="flex items-center gap-2 mb-4">
                     {lastScored.perfect
                       ? <Sparkles className="w-5 h-5 text-fuchsia-400" />
@@ -1504,7 +1523,12 @@ export default function CrosswordGame() {
                     )}
                     <div className="flex items-center justify-between border-t border-slate-700/50 pt-2 mt-2">
                       <span className="text-white font-black">Net</span>
-                      <span className={`font-black text-xl ${(lastScored.net ?? 0) < 0 ? 'text-red-300' : 'text-violet-300'}`}>{lastScored.net}</span>
+                      <span className={`font-black text-xl ${(lastScored.net ?? 0) < 0 ? 'text-red-300' : 'text-violet-300'}`}>
+                        {lastScored.net}
+                        {(lastScored.previouslyCompleted || board.isPracticeMode) && (
+                          <span className="text-xs text-sky-400 font-normal ml-2">(+0 Practice)</span>
+                        )}
+                      </span>
                     </div>
                   </div>
                 </div>

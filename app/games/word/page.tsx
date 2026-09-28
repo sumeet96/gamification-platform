@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import {
-  ChevronLeft, Check, X, Clock, Brain, Trophy, Zap, ArrowRight, Sparkles, Type, Lightbulb, AlertTriangle,
+  ChevronLeft, Check, X, Clock, Brain, Trophy, Zap, ArrowRight, Sparkles, Type, Lightbulb, AlertTriangle, Loader2,
 } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
 import { visibleSecondsAfterServe } from '@/lib/game/serve-timer'
@@ -80,6 +80,7 @@ export default function WordGame() {
   const [feedback, setFeedback] = useState<Feedback>('none')
   const [correctText, setCorrectText] = useState<string | null>(null)
   const [lastDelta, setLastDelta] = useState(0)
+  const [previouslyMastered, setPreviouslyMastered] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [roundTotals, setRoundTotals] = useState<RoundTotals>({
     net: 0, potential: 0, correct: 0, wrong: 0, answered: 0, peakDifficulty: FIXED_DIFFICULTY, bestTimeMs: null,
@@ -274,6 +275,7 @@ export default function WordGame() {
       setFeedback('none')
       setCorrectText(null)
       setLastDelta(0)
+      setPreviouslyMastered(false)
       // time_limit is only meaningful (and only logged) for the time lever --
       // same logging convention as quiz.
       limitRef.current = serverTimeLimit
@@ -307,6 +309,7 @@ export default function WordGame() {
     setRoundTotals({ net: 0, potential: 0, correct: 0, wrong: 0, answered: 0, peakDifficulty: startDiff, bestTimeMs: null })
     roundNetRef.current = 0
     appliedItemIdsRef.current = new Set()
+    setPreviouslyMastered(false)
     setLeverState(startState)
     emit({ event_type: 'round_start', game_type: WORD_GAME_ID, mode: cfg.mode, lever: cfg.lever, round: nextRoundNo, difficulty_level: startDiff })
     void fetchQuestion(cfg, startState, nextRoundNo, 0)
@@ -519,6 +522,7 @@ export default function WordGame() {
       // it from the response, never from anything held client-side.
       setCorrectText(result.correctText)
       setLastDelta(result.pointsDelta)
+      setPreviouslyMastered(Boolean((data as { previouslyMastered?: boolean }).previouslyMastered))
       setFeedback(result.correct ? 'correct' : 'wrong')
       // FIX 2: a successful retry from 'timedOut' must actually leave that
       // screen -- this branch previously set feedback/roundTotals/leverState
@@ -928,17 +932,21 @@ export default function WordGame() {
               if (isCorrect) cls = 'bg-emerald-600/20 border-emerald-500/40 text-emerald-200'
               else if (isSelected) cls = 'bg-red-600/20 border-red-500/40 text-red-200'
               else cls = 'bg-slate-800/30 border-slate-700/30 opacity-50 text-slate-400'
+            } else if (submitting) {
+              if (isSelected) cls = 'bg-blue-600/20 border-blue-500/60 ring-2 ring-blue-500/40 text-blue-100 shadow-md'
+              else cls = 'bg-slate-800/30 border-slate-700/30 opacity-60 text-slate-400'
             }
             return (
               <button
                 key={i}
                 onClick={() => handleAnswer(i)}
                 disabled={feedback !== 'none' || submitting}
-                className={`w-full rounded-xl border p-4 transition-all duration-300 ${cls} ${feedback === 'none' ? 'cursor-pointer hover:shadow-lg' : 'cursor-default'}`}
+                className={`w-full rounded-xl border p-4 transition-all duration-200 ${cls} ${feedback === 'none' && !submitting ? 'cursor-pointer hover:shadow-lg' : 'cursor-default'}`}
               >
                 <div className="flex items-center gap-4">
-                  <div className="flex-shrink-0 w-10 h-10 rounded-lg bg-slate-700/30 flex items-center justify-center font-black">{String.fromCharCode(65 + i)}</div>
+                  <div className={`flex-shrink-0 w-10 h-10 rounded-lg flex items-center justify-center font-black ${submitting && isSelected && feedback === 'none' ? 'bg-blue-500/30 text-blue-200' : 'bg-slate-700/30'}`}>{String.fromCharCode(65 + i)}</div>
                   <span className="flex-1 text-left text-lg font-semibold">{option}</span>
+                  {feedback === 'none' && submitting && isSelected && <Loader2 className="w-5 h-5 text-blue-400 animate-spin flex-shrink-0" />}
                   {feedback !== 'none' && isCorrect && <Check className="w-6 h-6 text-emerald-400 flex-shrink-0" />}
                   {feedback !== 'none' && isSelected && !isCorrect && <X className="w-6 h-6 text-red-400 flex-shrink-0" />}
                 </div>
@@ -953,7 +961,7 @@ export default function WordGame() {
             <div className={`rounded-xl p-4 border text-center ${feedback === 'correct' ? 'bg-emerald-600/20 border-emerald-500/40' : 'bg-red-600/20 border-red-500/40'}`}>
               <p className={`font-black text-lg ${feedback === 'correct' ? 'text-emerald-300' : 'text-red-300'}`}>
                 {feedback === 'correct'
-                  ? `🎉 Correct! +${lastDelta}`
+                  ? (previouslyMastered ? '🎉 Correct! (+0 pts — Already Mastered)' : `🎉 Correct! +${lastDelta}`)
                   : (pickedIndex === null ? `⏱ Time up! ${lastDelta < 0 ? `−${Math.abs(lastDelta)}` : lastDelta}` : `❌ Wrong ${lastDelta < 0 ? `−${Math.abs(lastDelta)}` : lastDelta}`)}
               </p>
             </div>

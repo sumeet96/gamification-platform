@@ -38,8 +38,9 @@ interface ClueItem { itemId: string; clue: string }
 interface BoardData {
   clues: ClueItem[]; terms: string[]; boardToken: string; progressVersion: number; timeLimited: boolean
   attemptSessionId: string; clientRound: number; boardOrdinal: number
+  isPracticeMode?: boolean
 }
-interface PairResult { itemId: string; correct: boolean; submitted: string | null; term: string }
+interface PairResult { itemId: string; correct: boolean; submitted: string | null; term: string; previouslyMatched?: boolean }
 // FIX 10: a bank tile's identity is this synthetic `id`, assigned once at
 // fetch time -- NOT the term string. Two content_items rows can legitimately
 // share a term string (now that boards can be re-served with overlapping
@@ -182,6 +183,7 @@ export default function MatchGame() {
         ok?: unknown; error?: unknown; retryable?: unknown
         clues?: unknown; terms?: unknown; boardToken?: unknown; difficultyHonored?: unknown; progressVersion?: unknown; placements?: unknown; remainingTimeSeconds?: unknown; lever?: unknown; mode?: unknown
         attemptSessionId?: unknown; clientRound?: unknown; boardOrdinal?: unknown; createdByRequest?: unknown
+        isPracticeMode?: unknown
       }
       const responseKind = classifyServeResponse(
         res.status,
@@ -244,7 +246,8 @@ export default function MatchGame() {
       setRoundSummaryIncomplete(recoveredWithoutAggregates)
       setRoundNo(servedRound)
       setBoard({ clues, terms, boardToken, progressVersion, timeLimited: data.lever === 'time',
-        attemptSessionId: data.attemptSessionId as string, clientRound: servedRound, boardOrdinal: servedBoardOrdinal })
+        attemptSessionId: data.attemptSessionId as string, clientRound: servedRound, boardOrdinal: servedBoardOrdinal,
+        isPracticeMode: Boolean(data.isPracticeMode) })
       progressVersionRef.current = progressVersion
       placementQueueRef.current = Promise.resolve()
       placementSyncErrorRef.current = false
@@ -997,6 +1000,14 @@ export default function MatchGame() {
 
         <p className="text-slate-400 text-xs uppercase font-semibold mb-6">{boardsLabel}</p>
 
+        {board?.isPracticeMode && (
+          <div className="mb-6 rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 text-center">
+            <p className="text-amber-200 text-xs font-semibold">
+              Practice Mode: You have already mastered all pairs on this board (+0 leaderboard pts)
+            </p>
+          </div>
+        )}
+
         {(phase === 'playing' || phase === 'revealing' || phase === 'boardResult') && (
           <div className="mb-8 space-y-3">
             {board.clues.map((c, i) => {
@@ -1025,7 +1036,12 @@ export default function MatchGame() {
                   </button>
                   {revealed && pairResult && (
                     <div className="flex items-center justify-between mt-2">
-                      <span className="text-xs text-slate-400">Correct: {pairResult.term}</span>
+                      <span className="text-xs text-slate-400">
+                        Correct: {pairResult.term}
+                        {pairResult.previouslyMatched && (
+                          <span className="ml-2 text-amber-300 font-semibold">(Mastered: +0)</span>
+                        )}
+                      </span>
                       {pairResult.correct
                         ? <Check className="w-5 h-5 text-emerald-400" />
                         : <X className="w-5 h-5 text-red-400" />}
@@ -1095,11 +1111,21 @@ export default function MatchGame() {
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-slate-400">Accrual ({scored.correctCount}/{scored.total} × +{MATCH_POINTS.perPair})</span>
-                  <span className="text-emerald-300 font-bold">+{scored.accrual}</span>
+                  <span className="text-emerald-300 font-bold">
+                    +{scored.accrual}
+                    {scored.pairs.some((p) => p.previouslyMatched) && (
+                      <span className="ml-1 text-xs text-amber-300">(Replay: +0)</span>
+                    )}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-slate-400">Clean-board bonus</span>
-                  <span className="text-sky-300 font-bold">+{scored.bonus}</span>
+                  <span className="text-sky-300 font-bold">
+                    +{scored.bonus}
+                    {scored.perfect && scored.bonus === 0 && (
+                      <span className="ml-1 text-xs text-amber-300">(Replay: +0)</span>
+                    )}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-slate-400">Floor penalty</span>

@@ -87,7 +87,13 @@ export async function POST(req: Request) {
   const student = await getCurrentStudent()
   if (!student) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
 
-  const course = await resolveCurrentStudentCourseId()
+  const [course, resolved] = await Promise.all([
+    resolveCurrentStudentCourseId(),
+    resolveQuizServeAnchor(sql, {
+      nonce: serveNonce,
+      studentId: student.id,
+    }),
+  ])
   if (!course.ok) {
     if (course.reason === 'error') return serviceUnavailable()
     if (course.reason === 'no-session') {
@@ -96,14 +102,13 @@ export async function POST(req: Request) {
     return Response.json({ ok: false, error: 'no active course' }, { status: 409 })
   }
 
-  const resolved = await resolveQuizServeAnchor(sql, {
-    nonce: serveNonce,
-    studentId: student.id,
-    courseId: course.courseId,
-  })
   if (resolved.outcome === 'error') return serviceUnavailable()
   if (resolved.outcome === 'not-found') {
     return Response.json({ ok: false, error: 'invalid serve_nonce' }, { status: 409 })
+  }
+
+  if (course.courseId !== resolved.anchor.courseId) {
+    return Response.json({ ok: false, error: 'no active course' }, { status: 409 })
   }
 
   // game_type comes only from the DB marker. This also preserves an already
@@ -115,12 +120,25 @@ export async function POST(req: Request) {
     return Response.json({ ok: false, error: 'invalid serve marker' }, { status: 500 })
   }
 
+  const priorSolves = (await sql`
+    select id
+    from events
+    where student_id = ${student.id}
+      and course_id = ${course.courseId}
+      and content_item_id = ${resolved.anchor.itemId}
+      and (game_type = 'quiz-normal' or game_type = 'quiz-rapid' or game_type = 'quiz')
+      and event_type = 'question_answered'
+      and is_correct = true
+    limit 1
+  `) as Array<{ id: number }>
+  const previouslyAnswered = priorSolves.length > 0
+
   const committed = await commitQuizAnswer(sql, {
     nonce: serveNonce,
     studentId: student.id,
     courseId: course.courseId,
     selected,
-    correctPoints: game.points.correct,
+    correctPoints: previouslyAnswered ? 0 : game.points.correct,
     wrongPoints: game.points.wrong,
   })
 
@@ -145,5 +163,6 @@ export async function POST(req: Request) {
     correctIndex: committed.correctIndex,
     pointsDelta: committed.pointsDelta,
     netAfter: committed.netAfter,
+    previouslyAnswered,
   })
 }

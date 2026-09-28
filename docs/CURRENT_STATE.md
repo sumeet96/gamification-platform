@@ -21,6 +21,9 @@ and Vercel production (`https://gamification-platform-six.vercel.app`):
 6. Stale board expiry cron route wired and verified on production: `CRON_SECRET` added to Vercel production and `.env.local`, production redeployed, and `GET /api/cron/stale-board-expiry` tested live (401 without auth, 200 with Bearer secret). The sweep closed 3 stale attempts across Match, Connections, and Crossword with `terminal_source='expiry'`, leaving 0 open attempts remaining.
 7. Auxiliary production flows verified (`POST /api/courses/join` and `GET /api/leaderboard`): tested authentication, payload validation, already-enrolled rejection (409), roster completion gating (409), within-section timer arm balancing, and cookie persistence. `GET /api/leaderboard` verified returning `enabled: false` (gated) on unapproved Course 8. Staged test course completely torn down leaving Neon `main` clean.
 8. Total clean-slate wipe executed per user request: S3 storage bucket `lectures` cleared (20 objects under `DT-2026/` deleted, 0 remaining); all database tables cleared on Neon `main` (courses, instructors, course_roster, sources, content_items, content_releases, boards, events, board_attempts, students, enrollments all at 0 rows); all database integrity/freeze triggers verified re-enabled (`tgenabled = 'O'`). Ready for clean instructor signup, course creation, material upload, and generation from scratch on the UI.
+9. Anti-farming and UI consistency fixes: Sealed infinite repeat point accrual across board games (Connections, Crossword, Match, Choose the Word) and Quiz by enforcing single first-event/first-completion leaderboard scoring per board/item, re-serving boards on completion, and correcting outdated copy regarding time decrement in Quiz.
+10. Leaderboard refresh frequency configured to even hours every 2 hours (08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, 22:00 IST) with overnight quiet period (22:00 to 08:00 IST, covering midnight to 7 AM): `REFRESH_HOURS = [8, 10, 12, 14, 16, 18, 20, 22]`. Dashboard UI explicitly displays "Next update at <time>" alongside the last updated timestamp. Full test suite passes at 891/891 tests.
+
 
 ## Where we are
 
@@ -76,17 +79,21 @@ again the moment one does:** run `npx neonctl deploy` BEFORE `git push`.
 
 ## In progress right now
 
-**Application work is paused at a safe stale-board-expiry foundation.** The serving-failure package went
-design challenge â†’ implementation â†’ browser verification â†’ adversarial review â†’ fixes â†’
-second review â†’ full gates. Final gates are 806/806 tests, clean standalone TypeScript,
-clean production build and clean diff check. The completed reviewer found no answer-key,
-scoring-authority, course-scope or token/marker weakening. A separate Sol security agent
-hit the account usage limit and produced no review; do not claim one from it.
-
-Migration 042's static contracts and the board-token extension passed targeted tests; the full suite
-passed **806/806**, and standalone TypeScript passed. A post-apply pilot-Neon verification confirmed
-0 attempt rows, nullable event links, and all six required indexes valid and ready. There is no browser
-validation for this incomplete package.
+**The working tree contains verified uncommitted changes for anti-farming protections, Quiz UI timer copy, and even-hour leaderboard cadence.**
+- **Anti-Farming Protections**:
+  - Connections, Crossword, Choose the Word, and Match leaderboard contributions count only the first solve/answer of distinct boards/items per student (`lib/leaderboard/score.ts`).
+  - Completed boards trigger re-serving of alternate candidate boards rather than repeating the same board.
+- **Quiz UI Copy Alignment**:
+  - Quiz copy in `app/quiz/page.tsx` corrected to reflect the server-fixed timer rather than dynamic speedups.
+- **Leaderboard Even-Hour Refresh Cadence**:
+  - Refreshes every 2 hours on even hours: `08:00`, `10:00`, `12:00`, `14:00`, `16:00`, `18:00`, `20:00`, and `22:00` IST (`REFRESH_HOURS = [8, 10, 12, 14, 16, 18, 20, 22]`).
+  - Overnight quiet window: 22:00 to 08:00 IST (10 hours, covering 12:00 midnight to 7:00 AM IST with zero snapshot updates).
+  - Standings header in `app/dashboard/leaderboard-panel.tsx` explicitly displays `Next update at <time>` (`10:00 am IST`, or `8:00 am IST tomorrow` across midnight).
+- **Verification Gates**:
+  - Full suite passes: **891/891 tests** (`npm test`).
+  - TypeScript clean: `npx tsc --noEmit` exits with 0 errors.
+- **Production Clean Slate**: Neon `main` database sits at 0 rows across all 25 public tables, and S3 `lectures/DT-2026/` is cleared, ready for fresh instructor course setup and content ingestion from the UI.
+- **Deployment Reminder**: `neon-functions/content-processor.ts` is in the modified working tree. When committing/deploying, execute `npx neonctl deploy` before pushing to `main`.
 
 ### Operational recipes that cost real time to learn â€” reuse, do not rediscover
 

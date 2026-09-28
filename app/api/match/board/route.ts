@@ -171,6 +171,18 @@ export async function GET(req: Request) {
     if (currentAttempt.currentProgressVersion > 0 && (!saved || saved.gameType !== 'match')) return serviceUnavailable()
     const placements = saved?.gameType === 'match' ? saved.placements : Object.fromEntries(snapshot.pairs.map((pair) => [pair.itemId, null]))
     const clock = await sql`select case when deadline_at is null then null else greatest(0, ceil(extract(epoch from (deadline_at - now())))::int) end as remaining_seconds from board_attempts where id=${currentAttempt.id}` as Array<{ remaining_seconds: number | null }>
+    const priorMastered = (await sql`
+      select distinct content_item_id
+      from events
+      where student_id = ${student.id}
+        and course_id = ${courseId}
+        and game_type = 'match'
+        and event_type = 'question_answered'
+        and is_correct = true
+        and board_attempt_id <> ${currentAttempt.id}
+        and content_item_id = any(${snapshot.pairs.map((p) => p.itemId)})
+    `) as Array<{ content_item_id: string }>
+    const isPracticeMode = priorMastered.length === snapshot.pairs.length
     const boardToken = issueBoardToken(currentAttempt.servedItemIds, student.id, currentAttempt.difficultyLevel !== null, undefined, 'match', Math.floor(currentAttempt.openedAt.getTime() / 1000), undefined, currentAttempt.id, currentAttempt.currentTokenNonce)
     return Response.json({
       ok: true,
@@ -187,6 +199,7 @@ export async function GET(req: Request) {
       clientRound: currentAttempt.clientRound,
       boardOrdinal: currentAttempt.boardOrdinal,
       createdByRequest: false,
+      isPracticeMode,
     })
   }
 
@@ -323,5 +336,18 @@ export async function GET(req: Request) {
   // reasoning as word: the page must default a missing field to false, and
   // that default must be indistinguishable from "the route forgot to send it"
   // only until the route actually starts sending it.
-  return Response.json({ ok: true, clues, terms, boardToken, progressVersion: attempt.currentProgressVersion, placements: Object.fromEntries(attempt.scoringSnapshot.gameType === 'match' ? attempt.scoringSnapshot.pairs.map((pair) => [pair.itemId, null]) : []), remainingTimeSeconds: attempt.timeLimit, lever: attempt.lever, mode: attempt.mode ?? mode ?? 'normal', difficultyHonored: attempt.difficultyLevel !== null, attemptSessionId: attempt.sessionId, clientRound: attempt.clientRound, boardOrdinal: attempt.boardOrdinal, createdByRequest: attempt.createdByRequest })
+  const priorMastered = (await sql`
+    select distinct content_item_id
+    from events
+    where student_id = ${student.id}
+      and course_id = ${courseId}
+      and game_type = 'match'
+      and event_type = 'question_answered'
+      and is_correct = true
+      and board_attempt_id <> ${attempt.id}
+      and content_item_id = any(${selection.rows.map((r) => r.id)})
+  `) as Array<{ content_item_id: string }>
+  const isPracticeMode = priorMastered.length === selection.rows.length
+
+  return Response.json({ ok: true, clues, terms, boardToken, progressVersion: attempt.currentProgressVersion, placements: Object.fromEntries(attempt.scoringSnapshot.gameType === 'match' ? attempt.scoringSnapshot.pairs.map((pair) => [pair.itemId, null]) : []), remainingTimeSeconds: attempt.timeLimit, lever: attempt.lever, mode: attempt.mode ?? mode ?? 'normal', difficultyHonored: attempt.difficultyLevel !== null, attemptSessionId: attempt.sessionId, clientRound: attempt.clientRound, boardOrdinal: attempt.boardOrdinal, createdByRequest: attempt.createdByRequest, isPracticeMode })
 }

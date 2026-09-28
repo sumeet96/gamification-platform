@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { ChevronLeft, Check, X, Clock, Brain } from 'lucide-react'
+import { ChevronLeft, Check, X, Clock, Brain, Loader2 } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
 import { QUESTIONS, pickQuestion, type Question } from '@/lib/game/questions'
 import {
@@ -97,6 +97,7 @@ export default function Quiz() {
   // verbatim in the feedback banner rather than re-derived client-side, since the
   // registry (lib/games/registry.ts) is the only source of truth for scoring now.
   const [lastDelta, setLastDelta] = useState(0)
+  const [previouslyAnswered, setPreviouslyAnswered] = useState(false)
   // True between firing the /api/answer request and getting its response, so a
   // second click (or the timeout timer) can't double-submit.
   const [submitting, setSubmitting] = useState(false)
@@ -240,6 +241,7 @@ export default function Quiz() {
       setFeedback('none')
       setCorrectIndex(null)
       setLastDelta(0)
+      setPreviouslyAnswered(false)
       setTimeLeft(firstServe.visibleSeconds ?? servedStartLimit)
       qStartRef.current = Date.now()
       emit({ event_type: 'round_start', game_type: quizGameId(config.mode), mode: config.mode, lever: config.lever, round: roundNo, difficulty_level: startDiff })
@@ -316,6 +318,7 @@ export default function Quiz() {
       setLeverState((prev) => advanceLeverState(config, prev, correct))
       setCorrectIndex(typeof data.correctIndex === 'number' ? data.correctIndex : null)
       setLastDelta(delta)
+      setPreviouslyAnswered(Boolean(data.previouslyAnswered))
       setFeedback(correct ? 'correct' : 'wrong')
     } catch (err) {
       console.error('quiz: /api/answer request failed', err)
@@ -405,6 +408,7 @@ export default function Quiz() {
     setFeedback('none')
     setCorrectIndex(null)
     setLastDelta(0)
+    setPreviouslyAnswered(false)
     setTimeLeft(served.visibleSeconds ?? servedTimeLimit)
     qStartRef.current = Date.now()
     setNextLoading(false)
@@ -535,17 +539,21 @@ export default function Quiz() {
               if (isCorrect) cls = 'bg-emerald-600/20 border-emerald-500/40 text-emerald-200'
               else if (isSelected) cls = 'bg-red-600/20 border-red-500/40 text-red-200'
               else cls = 'bg-slate-800/30 border-slate-700/30 opacity-50 text-slate-400'
+            } else if (submitting) {
+              if (isSelected) cls = 'bg-blue-600/20 border-blue-500/60 ring-2 ring-blue-500/40 text-blue-100 shadow-md'
+              else cls = 'bg-slate-800/30 border-slate-700/30 opacity-60 text-slate-400'
             }
             return (
               <button
                 key={i}
                 onClick={() => handleAnswer(i)}
                 disabled={feedback !== 'none' || submitting}
-                className={`w-full rounded-xl border p-4 transition-all duration-300 ${cls} ${feedback === 'none' ? 'cursor-pointer hover:shadow-lg' : 'cursor-default'}`}
+                className={`w-full rounded-xl border p-4 transition-all duration-200 ${cls} ${feedback === 'none' && !submitting ? 'cursor-pointer hover:shadow-lg' : 'cursor-default'}`}
               >
                 <div className="flex items-center gap-4">
-                  <div className="flex-shrink-0 w-10 h-10 rounded-lg bg-slate-700/30 flex items-center justify-center font-black">{String.fromCharCode(65 + i)}</div>
+                  <div className={`flex-shrink-0 w-10 h-10 rounded-lg flex items-center justify-center font-black ${submitting && isSelected && feedback === 'none' ? 'bg-blue-500/30 text-blue-200' : 'bg-slate-700/30'}`}>{String.fromCharCode(65 + i)}</div>
                   <span className="flex-1 text-left text-lg font-semibold">{option}</span>
+                  {feedback === 'none' && submitting && isSelected && <Loader2 className="w-5 h-5 text-blue-400 animate-spin flex-shrink-0" />}
                   {feedback !== 'none' && isCorrect && <Check className="w-6 h-6 text-emerald-400 flex-shrink-0" />}
                   {feedback !== 'none' && isSelected && !isCorrect && <X className="w-6 h-6 text-red-400 flex-shrink-0" />}
                 </div>
@@ -562,7 +570,7 @@ export default function Quiz() {
                 {/* lastDelta is what /api/answer actually recorded -- rendered verbatim
                     rather than re-derived from an imported constant (package Q1). */}
                 {feedback === 'correct'
-                  ? `🎉 Correct! +${lastDelta}`
+                  ? (previouslyAnswered ? '🎉 Correct! (+0 pts — Already Answered)' : `🎉 Correct! +${lastDelta}`)
                   : (picked === -1 ? `⏱ Time up! ${lastDelta < 0 ? `−${Math.abs(lastDelta)}` : lastDelta}` : `❌ Wrong ${lastDelta < 0 ? `−${Math.abs(lastDelta)}` : lastDelta}`)}
               </p>
             </div>

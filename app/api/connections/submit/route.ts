@@ -75,6 +75,9 @@ async function replayConnectionsCompletion(
   sql: NonNullable<ReturnType<typeof getSql>>,
   attemptId: string,
   points: ConnectionsAttemptScoringSnapshot['points'],
+  studentId: string,
+  courseId: string,
+  boardId: string,
 ) {
   const rows = (await sql`
     select groups_solved, mistakes_made, terminal_reason
@@ -86,7 +89,27 @@ async function replayConnectionsCompletion(
   if (!stored || !stored.terminal_reason || !(TERMINAL_REASONS as readonly string[]).includes(stored.terminal_reason)) return null
   const groupsSolved = stored.groups_solved ?? 0
   const mistakes = stored.mistakes_made ?? 0
-  return { groupsSolved, mistakes, ...scoreBoard(groupsSolved, mistakes, points, stored.terminal_reason as TerminalReason) }
+  const scored = scoreBoard(groupsSolved, mistakes, points, stored.terminal_reason as TerminalReason)
+  const priorSolves = (await sql`
+    select 1 from events
+    where student_id = ${studentId}
+      and course_id = ${courseId}
+      and board_id = ${boardId}
+      and game_type = 'connections'
+      and event_type = 'board_complete'
+      and terminal_reason = 'solved'
+      and (board_attempt_id is null or board_attempt_id <> ${attemptId})
+    limit 1
+  `) as Array<{ '?column?': number }>
+  const previouslySolved = priorSolves.length > 0
+  if (previouslySolved) {
+    scored.net = 0
+    scored.accrual = 0
+    scored.bonus = 0
+    scored.mistakeCost = 0
+    scored.floor = 0
+  }
+  return { groupsSolved, mistakes, previouslySolved, ...scored }
 }
 
 // Claim, score and close one attempt in a single statement. The claim is the
@@ -277,7 +300,7 @@ export async function POST(req: Request) {
   const points = snapshot.points
   if (attempt.state !== 'open') {
     if (kind !== 'complete') return Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
-    const replay = await replayConnectionsCompletion(sql, attempt.id, points)
+    const replay = await replayConnectionsCompletion(sql, attempt.id, points, student.id, courseId, tokenPayload.boardId)
     return replay
       ? Response.json({ ok: true, duplicate: true, roundStopped: attempt.roundStopEventId !== null, ...replay })
       : Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
@@ -332,7 +355,19 @@ export async function POST(req: Request) {
     // only value for the JSON response (the client shows it as feedback);
     // it is never written to the DB row's points_delta column, which is
     // always null for this event type.
-    const pointsDelta = evaluation.correct ? points.perGroup : 0
+    const priorSolves = (await sql`
+      select 1 from events
+      where student_id = ${student.id}
+        and course_id = ${courseId}
+        and board_id = ${tokenPayload.boardId}
+        and game_type = 'connections'
+        and event_type = 'board_complete'
+        and terminal_reason = 'solved'
+        and (board_attempt_id is null or board_attempt_id <> ${attempt.id})
+      limit 1
+    `) as Array<{ '?column?': number }>
+    const previouslySolved = priorSolves.length > 0
+    const pointsDelta = evaluation.correct && !previouslySolved ? points.perGroup : 0
     // one_away is a first-class boolean column (db/011, amended in place
     // before that migration was ever applied) -- it does NOT ride inside
     // submitted_text. submitted_text keeps its documented purpose (db/007:
@@ -382,7 +417,7 @@ export async function POST(req: Request) {
       select g.id from guessed g join advanced a on a.id=g.board_attempt_id
     `, [attempt.id, student.id, courseId, tokenPayload.nonce, hash, submittedText,
       evaluation.correct, evaluation.forced, evaluation.oneAway, !evaluation.correct,
-      timeTakenMs, evaluation.groupOrdinal ?? null, points.perGroup, progressVersion.value]) as unknown as Promise<Array<{ id: unknown }>>
+      timeTakenMs, evaluation.groupOrdinal ?? null, previouslySolved ? 0 : points.perGroup, progressVersion.value]) as unknown as Promise<Array<{ id: unknown }>>
     let inserted: Array<{ id: unknown }>
     try {
       inserted = await insertGuessEvent()
@@ -553,8 +588,27 @@ export async function POST(req: Request) {
           points,
           stored[0].terminal_reason as TerminalReason
         )
+        const priorSolves = (await sql`
+          select 1 from events
+          where student_id = ${student.id}
+            and course_id = ${courseId}
+            and board_id = ${tokenPayload.boardId}
+            and game_type = 'connections'
+            and event_type = 'board_complete'
+            and terminal_reason = 'solved'
+            and (board_attempt_id is null or board_attempt_id <> ${attempt.id})
+          limit 1
+        `) as Array<{ '?column?': number }>
+        const previouslySolved = priorSolves.length > 0
+        if (previouslySolved) {
+          storedScored.net = 0
+          storedScored.accrual = 0
+          storedScored.bonus = 0
+          storedScored.mistakeCost = 0
+          storedScored.floor = 0
+        }
         return Response.json(
-          { ok: false, error: 'already completed', duplicate: true, roundStopped: attempt.roundStopEventId !== null, groupsSolved: storedGroupsSolved, mistakes: storedMistakes, ...storedScored },
+          { ok: false, error: 'already completed', duplicate: true, roundStopped: attempt.roundStopEventId !== null, groupsSolved: storedGroupsSolved, mistakes: storedMistakes, previouslySolved, ...storedScored },
           { status: 409 }
         )
       }
@@ -570,5 +624,35 @@ export async function POST(req: Request) {
     return Response.json({ ok: false, error: 'failed to record board completion' }, { status: 500 })
   }
 
-  return Response.json({ ok: true, roundStopped: commit.roundStopped === true, groupsSolved, mistakes, ...scored })
+  const priorSolves = (await sql`
+    select 1 from events
+    where student_id = ${student.id}
+      and course_id = ${courseId}
+      and board_id = ${tokenPayload.boardId}
+      and game_type = 'connections'
+      and event_type = 'board_complete'
+      and terminal_reason = 'solved'
+      and (board_attempt_id is null or board_attempt_id <> ${attempt.id})
+    limit 1
+  `) as Array<{ '?column?': number }>
+  const previouslySolved = priorSolves.length > 0
+
+  if (previouslySolved) {
+    try {
+      await sql`
+        update events
+        set points_delta = 0
+        where board_attempt_id = ${attempt.id} and game_type = 'connections'
+      `
+    } catch (err) {
+      console.error('connections/submit: zeroing replay events failed', err)
+    }
+    scored.net = 0
+    scored.accrual = 0
+    scored.bonus = 0
+    scored.mistakeCost = 0
+    scored.floor = 0
+  }
+
+  return Response.json({ ok: true, roundStopped: commit.roundStopped === true, groupsSolved, mistakes, previouslySolved, ...scored })
 }

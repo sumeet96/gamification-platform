@@ -1142,7 +1142,26 @@ export async function POST(req: Request) {
           points.maxTimeBonus
         )
         const storedScored = scoreBoard(storedGrading, storedChecksUsed, entryCount, points, storedTimeBonus)
-        const exactNet = stored[0].points_delta ?? storedScored.net
+        const priorCompletions = (await sql`
+          select 1 from events
+          where student_id = ${student.id}
+            and course_id = ${attemptCourseId}
+            and board_id = ${tokenPayload.boardId}
+            and game_type = 'crossword'
+            and event_type = 'board_complete'
+            and points_delta > 0
+            and (board_attempt_id is null or board_attempt_id <> ${attempt.id})
+          limit 1
+        `) as Array<{ '?column?': number }>
+        const previouslyCompleted = priorCompletions.length > 0
+        if (previouslyCompleted) {
+          storedScored.net = 0
+          storedScored.accrual = 0
+          storedScored.bonus = 0
+          storedScored.checkBonus = 0
+          storedScored.timeBonus = 0
+        }
+        const exactNet = previouslyCompleted ? 0 : (stored[0].points_delta ?? storedScored.net)
         const reveal = stored[0].terminal_reason === 'solved' && isFullySolved(
           stored[0].entries_correct ?? -1, stored[0].entries_wrong ?? -1,
           stored[0].entries_not_attempted ?? -1, entryCount,
@@ -1161,6 +1180,7 @@ export async function POST(req: Request) {
             entriesCorrect: stored[0].entries_correct ?? 0,
             entriesWrong: stored[0].entries_wrong ?? 0,
             entriesNotAttempted: stored[0].entries_not_attempted ?? 0,
+            previouslyCompleted,
             ...storedScored,
             net: exactNet,
             ...(reveal ? { reveal } : {}),
@@ -1180,6 +1200,36 @@ export async function POST(req: Request) {
     return Response.json({ ok: false, error: 'failed to record board completion' }, { status: 500 })
   }
 
+  const priorCompletions = (await sql`
+    select 1 from events
+    where student_id = ${student.id}
+      and course_id = ${attemptCourseId}
+      and board_id = ${tokenPayload.boardId}
+      and game_type = 'crossword'
+      and event_type = 'board_complete'
+      and points_delta > 0
+      and (board_attempt_id is null or board_attempt_id <> ${attempt.id})
+    limit 1
+  `) as Array<{ '?column?': number }>
+  const previouslyCompleted = priorCompletions.length > 0
+
+  if (previouslyCompleted) {
+    try {
+      await sql`
+        update events
+        set points_delta = 0
+        where board_attempt_id = ${attempt.id} and game_type = 'crossword' and event_type = 'board_complete'
+      `
+    } catch (err) {
+      console.error('crossword/submit: zeroing replay events failed', err)
+    }
+    scored.net = 0
+    scored.accrual = 0
+    scored.bonus = 0
+    scored.checkBonus = 0
+    scored.timeBonus = 0
+  }
+
   // 'inserted': the board is genuinely being completed for the first time.
   // Only a server-graded full solve receives the answer key, entry by entry.
   const reveal = terminalReason === 'solved' ? board.entries.map((e) => ({
@@ -1188,8 +1238,15 @@ export async function POST(req: Request) {
     status: grading.statuses.get(e.contentItemId)!,
   })) : undefined
 
-  return Response.json({ ok: true, roundStopped: commit.roundStopped === true, checksUsed,
-    entriesCorrect: grading.correct, entriesWrong: grading.wrong,
+  return Response.json({
+    ok: true,
+    roundStopped: commit.roundStopped === true,
+    checksUsed,
+    entriesCorrect: grading.correct,
+    entriesWrong: grading.wrong,
     entriesNotAttempted: grading.notAttempted,
-    ...scored, ...(reveal ? { reveal } : {}) })
+    previouslyCompleted,
+    ...scored,
+    ...(reveal ? { reveal } : {}),
+  })
 }

@@ -58,6 +58,7 @@ interface Tile { contentItemId: string; text: string }
 interface BoardData {
   tiles: Tile[]; boardToken: string; boardId: string; progressVersion: number; observationsComplete: boolean
   attemptSessionId: string; clientRound: number; boardOrdinal: number
+  isPracticeMode?: boolean
 }
 interface SolvedGroup { groupId: string; groupOrdinal: number; label: string; tileIds: string[] }
 
@@ -90,6 +91,7 @@ interface CompleteResponse {
   perfect?: boolean
   duplicate?: boolean
   roundStopped?: boolean
+  previouslySolved?: boolean
 }
 
 type Phase = 'setup' | 'loading' | 'playing' | 'boardResult' | 'roundResult'
@@ -172,6 +174,7 @@ export default function ConnectionsGame() {
         tiles?: unknown; boardToken?: unknown; boardId?: unknown; progressVersion?: unknown
         solvedGroups?: unknown; mistakes?: unknown
         observationsComplete?: unknown; attemptSessionId?: unknown; clientRound?: unknown; boardOrdinal?: unknown; createdByRequest?: unknown
+        isPracticeMode?: unknown
       }
       const responseKind = classifyServeResponse(
         res.status,
@@ -201,7 +204,8 @@ export default function ConnectionsGame() {
       tilesByIdRef.current = new Map(tiles.map((t) => [t.contentItemId, t]))
       setBoard({ tiles, boardToken: data.boardToken as string, boardId: data.boardId as string,
         progressVersion: data.progressVersion as number, observationsComplete: data.observationsComplete === true,
-        attemptSessionId: data.attemptSessionId as string, clientRound: servedRound, boardOrdinal: servedBoardOrdinal })
+        attemptSessionId: data.attemptSessionId as string, clientRound: servedRound, boardOrdinal: servedBoardOrdinal,
+        isPracticeMode: Boolean(data.isPracticeMode) })
       setTileOrder(tiles.map((t) => t.contentItemId))
       setSolvedGroups(data.solvedGroups as SolvedGroup[])
       setMistakes(data.mistakes as number)
@@ -738,10 +742,11 @@ export default function ConnectionsGame() {
 
   // Round net INCLUDING the board in progress — see the header comment on why
   // perfectBonus and floorPenalty are excluded until the board actually ends.
-  const liveNet =
-    roundTotals.net +
-    solvedGroups.length * CONNECTIONS_POINTS.perGroup +
-    mistakes * CONNECTIONS_POINTS.mistakePenalty
+  const liveNet = board?.isPracticeMode
+    ? roundTotals.net
+    : roundTotals.net +
+      solvedGroups.length * CONNECTIONS_POINTS.perGroup +
+      mistakes * CONNECTIONS_POINTS.mistakePenalty
 
   return (
     <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
@@ -781,6 +786,15 @@ export default function ConnectionsGame() {
 
         {phase === 'playing' && (
           <>
+            {board?.isPracticeMode && (
+              <div className="mb-4 rounded-xl bg-sky-950/40 border border-sky-500/40 px-4 py-2.5 flex items-center justify-between text-sky-200 text-xs font-semibold">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-sky-400" />
+                  <span>Practice Mode: You have already solved this board (+0 leaderboard pts)</span>
+                </div>
+                <span className="text-sky-300 font-bold uppercase tracking-wider text-[10px] bg-sky-500/20 px-2 py-0.5 rounded">Practice</span>
+              </div>
+            )}
             {oneAwayFlash && (
               <div className="mb-4 rounded-xl bg-amber-600/20 border border-amber-500/40 p-3 text-center text-amber-200 text-sm font-black animate-pulse">
                 One away…
@@ -892,6 +906,12 @@ export default function ConnectionsGame() {
             )}
             {lastScored && (
               <div className="rounded-xl bg-slate-800/50 border border-slate-700/50 p-6">
+                {(lastScored.previouslySolved || board?.isPracticeMode) && (
+                  <div className="mb-4 rounded-lg bg-sky-950/40 border border-sky-500/40 p-3 text-center">
+                    <p className="text-sky-200 font-bold text-sm">Practice Mode — Board Already Solved</p>
+                    <p className="text-sky-400/80 text-xs mt-1">This replay was logged for practice, but awards +0 leaderboard points.</p>
+                  </div>
+                )}
                 <div className="flex items-center gap-2 mb-4">
                   {lastScored.perfect
                     ? <Sparkles className="w-5 h-5 text-fuchsia-400" />
@@ -919,7 +939,12 @@ export default function ConnectionsGame() {
                   </div>
                   <div className="flex items-center justify-between border-t border-slate-700/50 pt-2 mt-2">
                     <span className="text-white font-black">Net</span>
-                    <span className={`font-black text-xl ${(lastScored.net ?? 0) < 0 ? 'text-red-300' : 'text-violet-300'}`}>{lastScored.net}</span>
+                    <span className={`font-black text-xl ${(lastScored.net ?? 0) < 0 ? 'text-red-300' : 'text-violet-300'}`}>
+                      {lastScored.net}
+                      {(lastScored.previouslySolved || board?.isPracticeMode) && (
+                        <span className="text-xs text-sky-400 font-normal ml-2">(+0 Practice)</span>
+                      )}
+                    </span>
                   </div>
                 </div>
               </div>

@@ -118,10 +118,22 @@ export async function GET(req: Request) {
         tileIds: group.members.map((member) => member.contentItemId) }))
     const mistakes = progressRows.filter((row) => row.event_type === 'guess_submitted' && row.is_correct === false).length
     const boardToken = issueBoardToken(openAttempt.servedItemIds, student.id, false, snapshot.boardId, 'connections', Math.floor(openAttempt.openedAt.getTime() / 1000), courseId, openAttempt.id, openAttempt.currentTokenNonce)
+    const priorSolves = (await sql`
+      select 1 from events
+      where student_id = ${student.id}
+        and course_id = ${courseId}
+        and board_id = ${snapshot.boardId}
+        and game_type = 'connections'
+        and event_type = 'board_complete'
+        and terminal_reason = 'solved'
+        and (board_attempt_id is null or board_attempt_id <> ${openAttempt.id})
+      limit 1
+    `) as Array<{ '?column?': number }>
+    const isPracticeMode = priorSolves.length > 0
     return Response.json({ ok: true, tiles, boardToken, difficultyHonored: false, boardId: snapshot.boardId,
       progressVersion: openAttempt.currentProgressVersion, solvedGroups, mistakes, observationsComplete: false,
       attemptSessionId: openAttempt.sessionId, clientRound: openAttempt.clientRound,
-      boardOrdinal: openAttempt.boardOrdinal, createdByRequest: false })
+      boardOrdinal: openAttempt.boardOrdinal, createdByRequest: false, isPracticeMode })
   }
   let allBoards: EligibleConnectionsBoard[]
   try {
@@ -299,6 +311,19 @@ export async function GET(req: Request) {
   // a first-class bigint column (db/011, amended in place before this
   // migration was ever applied) -- it does NOT ride in submitted_text; see
   // db/011's header for why that first draft was rejected.
+  const priorSolves = (await sql`
+    select 1 from events
+    where student_id = ${student.id}
+      and course_id = ${courseId}
+      and board_id = ${snapshot.boardId}
+      and game_type = 'connections'
+      and event_type = 'board_complete'
+      and terminal_reason = 'solved'
+      and (board_attempt_id is null or board_attempt_id <> ${attempt.id})
+    limit 1
+  `) as Array<{ '?column?': number }>
+  const isPracticeMode = priorSolves.length > 0
+
   return Response.json({
     ok: true,
     tiles: servedTiles,
@@ -319,5 +344,6 @@ export async function GET(req: Request) {
     createdByRequest: attempt.createdByRequest,
     solvedGroups: [],
     mistakes: 0,
+    isPracticeMode,
   })
 }

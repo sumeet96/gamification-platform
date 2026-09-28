@@ -1,8 +1,8 @@
 'use client'
 
-import { Trophy } from 'lucide-react'
+import { Trophy, Clock, Timer } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { nextLeaderboardBoundary } from '@/lib/leaderboard/boundary'
+import { formatNextUpdate, nextLeaderboardBoundary } from '@/lib/leaderboard/boundary'
 
 type LeaderboardEntry = {
   rank: number
@@ -48,10 +48,16 @@ function formatBoundary(iso: string | null) {
  */
 export default function LeaderboardPanel() {
   const [data, setData] = useState<Extract<LeaderboardResponse, { ok: true }> | null>(null)
+  const [nextUpdate, setNextUpdate] = useState<string | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
+    function updateNextSchedule() {
+      const next = nextLeaderboardBoundary(new Date())
+      setNextUpdate(formatNextUpdate(next))
+      return next
+    }
     async function refresh() {
       try {
         const response = await fetch('/api/leaderboard', {
@@ -66,10 +72,16 @@ export default function LeaderboardPanel() {
       }
     }
     function schedule() {
-      const delay = Math.max(1000, nextLeaderboardBoundary(new Date()).getTime() - Date.now() + 1000)
+      const next = updateNextSchedule()
+      const delay = Math.max(1000, next.getTime() - Date.now() + 1000)
       timer = setTimeout(() => { void refresh(); schedule() }, delay)
     }
-    const onVisible = () => { if (document.visibilityState === 'visible') void refresh() }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refresh()
+        updateNextSchedule()
+      }
+    }
     void refresh()
     schedule()
     document.addEventListener('visibilitychange', onVisible)
@@ -101,6 +113,7 @@ export default function LeaderboardPanel() {
   if (!data) return null
 
   const boundary = formatBoundary(data.boundaryAt)
+  const nextUpdateText = nextUpdate ?? formatNextUpdate(nextLeaderboardBoundary(new Date()))
 
   return (
     <section aria-labelledby="leaderboard-heading" className="mb-10">
@@ -114,7 +127,20 @@ export default function LeaderboardPanel() {
             Your timer group&apos;s course points across released content.
           </p>
         </div>
-        {boundary && <p className="shrink-0 text-right text-xs text-slate-500">Updated {boundary}</p>}
+        <div className="shrink-0 flex flex-col sm:items-end gap-1.5 text-xs">
+          {boundary && (
+            <div className="inline-flex items-center gap-1.5 rounded-md bg-slate-800/80 px-2.5 py-1 text-slate-300 border border-slate-700/60 shadow-xs">
+              <Clock className="h-3.5 w-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+              <span>Updated: <strong className="font-semibold text-slate-100">{boundary}</strong></span>
+            </div>
+          )}
+          {nextUpdateText && (
+            <div className="inline-flex items-center gap-1.5 rounded-md bg-slate-800/50 px-2.5 py-1 text-slate-300 border border-slate-700/40 shadow-xs">
+              <Timer className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+              <span>Next update: <strong className="font-semibold text-emerald-300">{nextUpdateText}</strong></span>
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="overflow-hidden rounded-xl border border-slate-700/70 bg-slate-900/55">
@@ -133,7 +159,9 @@ export default function LeaderboardPanel() {
                 <span className={`min-w-0 flex-1 truncate font-semibold ${entry.isYou ? 'text-emerald-200' : 'text-slate-200'}`}>
                   {entry.firstName}{entry.isYou ? ' (you)' : ''}
                 </span>
-                <span className="font-black tabular-nums text-amber-200">{entry.points}</span>
+                <span className={`font-black tabular-nums ${entry.points < 0 ? 'text-rose-300' : 'text-amber-200'}`}>
+                  {entry.points}
+                </span>
               </li>
             ))}
           </ol>

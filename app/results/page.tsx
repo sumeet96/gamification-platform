@@ -46,8 +46,10 @@ export default function Results() {
   const accuracy = lastRound.answered > 0 ? Math.round((lastRound.correct / lastRound.answered) * 100) : 0
   const peakLabel = lastRound.lever === 'time'
     ? (lastRound.bestTimeMs != null ? `${(lastRound.bestTimeMs / 1000).toFixed(1)}s` : '—')
-    : `Lv ${lastRound.peakDifficulty}`
-  const peakSub = lastRound.lever === 'time' ? 'fastest answer' : 'peak difficulty'
+    : lastRound.lever === 'none'
+      ? 'Untimed'
+      : `Lv ${lastRound.peakDifficulty}`
+  const peakSub = lastRound.lever === 'time' ? 'fastest answer' : lastRound.lever === 'none' ? 'standard pace' : 'peak difficulty'
 
   const keepGoing = () => { registerContinue(); router.push('/quiz') }
   const stop = () => {
@@ -114,7 +116,7 @@ export default function Results() {
               <p className="text-slate-500 text-xs mt-1">this round</p>
             </div>
             <div className="rounded-lg bg-slate-800/50 border border-slate-700/50 p-4 text-center">
-              <p className="text-slate-400 text-xs uppercase font-semibold mb-2">{lastRound.lever === 'time' ? 'Best Time' : 'Reached'}</p>
+              <p className="text-slate-400 text-xs uppercase font-semibold mb-2">{lastRound.lever === 'time' ? 'Best Time' : lastRound.lever === 'none' ? 'Pace' : 'Reached'}</p>
               <p className="text-2xl font-black text-blue-300">{peakLabel}</p>
               <p className="text-slate-500 text-xs mt-1">{peakSub}</p>
             </div>

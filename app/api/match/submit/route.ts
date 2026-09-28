@@ -84,7 +84,61 @@ export async function finalizeMatchAttempt(sql: Sql, binding: BoardAttemptBindin
     )
     select c.id, c.round_stop_event_id is not null as round_stopped from claimed c join completion on completion.board_attempt_id=c.id left join round_stop on round_stop.board_attempt_id=c.id cross join pair_count
   `, [binding.attemptId,binding.studentId,binding.courseId,binding.nonce,expectedProgressVersion,terminalSource === 'expiry',!forceTimedOut && boardCompleteIsCorrect(terminalReason,scored.correctCount,scored.total),scored.bonus + scored.floor,scored.floor !== 0,terminalReason === 'abandoned',JSON.stringify(pairRows),terminalReason,terminalSource,randomUUID()]) as Array<{ id: string; round_stopped: boolean }>
-  return rows[0] ? { ...scored, roundStopped: rows[0].round_stopped } : null
+  if (!rows[0]) return null
+  let finalScored = scored
+  if (terminalReason === 'submitted' && !forceTimedOut) {
+    const priorRows = await sql.query(
+      `select distinct content_item_id
+         from events
+        where student_id = $1
+          and course_id = $2
+          and game_type = 'match'
+          and event_type = 'question_answered'
+          and is_correct = true
+          and board_attempt_id <> $3
+          and content_item_id = any($4::text[])`,
+      [binding.studentId, binding.courseId, attempt.id, snapshot.pairs.map((p) => p.itemId)],
+    ) as Array<{ content_item_id: string }>
+    const priorSet = new Set(priorRows.map((r) => r.content_item_id))
+
+    if (priorSet.size > 0) {
+      const priorItemIds = [...priorSet]
+      await sql.query(
+        `update events
+            set points_delta = 0
+          where board_attempt_id = $1
+            and event_type = 'question_answered'
+            and content_item_id = any($2::text[])`,
+        [attempt.id, priorItemIds],
+      )
+      const newCorrectCount = scored.pairs.filter((p) => p.correct && !priorSet.has(p.itemId)).length
+      if (newCorrectCount === 0 && scored.bonus > 0) {
+        await sql.query(
+          `update events
+              set points_delta = 0
+            where board_attempt_id = $1
+              and event_type = 'board_complete'
+              and points_delta > 0`,
+          [attempt.id],
+        )
+      }
+      const adjustedAccrual = newCorrectCount * snapshot.points.perPair
+      const adjustedBonus = newCorrectCount > 0 ? scored.bonus : 0
+      const adjustedNet = adjustedAccrual + adjustedBonus + scored.floor
+      const adjustedPairs = scored.pairs.map((p) => ({
+        ...p,
+        previouslyMatched: priorSet.has(p.itemId),
+      }))
+      finalScored = {
+        ...scored,
+        accrual: adjustedAccrual,
+        bonus: adjustedBonus,
+        net: adjustedNet,
+        pairs: adjustedPairs,
+      }
+    }
+  }
+  return { ...finalScored, roundStopped: rows[0].round_stopped }
 }
 
 /** A terminal request may have committed while its response was lost. Closed
@@ -105,10 +159,43 @@ async function replayMatchAttempt(sql: Sql, attempt: BoardAttempt): Promise<Scor
     placements[row.content_item_id] = row.submitted_text
   }
   const terminalReason: MatchTerminalReason = attempt.terminalReason === 'submitted' ? 'submitted' : 'abandoned'
-  if (attempt.terminalSource === 'expiry' && attempt.deadlineAt !== null) {
-    return scoreTimedOutBoard(attempt.scoringSnapshot.pairs, placements, attempt.scoringSnapshot.points)
+  const scored = (attempt.terminalSource === 'expiry' && attempt.deadlineAt !== null)
+    ? scoreTimedOutBoard(attempt.scoringSnapshot.pairs, placements, attempt.scoringSnapshot.points)
+    : scoreBoard(attempt.scoringSnapshot.pairs, placements, attempt.scoringSnapshot.points, terminalReason)
+
+  if (terminalReason === 'submitted' && !(attempt.terminalSource === 'expiry' && attempt.deadlineAt !== null)) {
+    const priorRows = await sql.query(
+      `select distinct content_item_id
+         from events
+        where student_id = $1
+          and course_id = $2
+          and game_type = 'match'
+          and event_type = 'question_answered'
+          and is_correct = true
+          and board_attempt_id <> $3
+          and content_item_id = any($4::text[])`,
+      [attempt.studentId, attempt.courseId, attempt.id, attempt.scoringSnapshot.pairs.map((p) => p.itemId)],
+    ) as Array<{ content_item_id: string }>
+    const priorSet = new Set(priorRows.map((r) => r.content_item_id))
+    if (priorSet.size > 0) {
+      const newCorrectCount = scored.pairs.filter((p) => p.correct && !priorSet.has(p.itemId)).length
+      const adjustedAccrual = newCorrectCount * attempt.scoringSnapshot.points.perPair
+      const adjustedBonus = newCorrectCount > 0 ? scored.bonus : 0
+      const adjustedNet = adjustedAccrual + adjustedBonus + scored.floor
+      const adjustedPairs = scored.pairs.map((p) => ({
+        ...p,
+        previouslyMatched: priorSet.has(p.itemId),
+      }))
+      return {
+        ...scored,
+        accrual: adjustedAccrual,
+        bonus: adjustedBonus,
+        net: adjustedNet,
+        pairs: adjustedPairs,
+      }
+    }
   }
-  return scoreBoard(attempt.scoringSnapshot.pairs, placements, attempt.scoringSnapshot.points, terminalReason)
+  return scored
 }
 
 function terminalMatchResponse(scored: ScoredBoard, terminalReason: MatchTerminalReason) {

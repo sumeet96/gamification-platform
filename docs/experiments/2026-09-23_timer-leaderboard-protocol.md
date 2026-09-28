@@ -26,7 +26,7 @@ bonus window only in the timer-on arm; timer-off boards have a null window,
 hide the clock, and earn no time bonus. Previously issued attempts keep their
 saved timing facts.
 
-The leaderboard refreshes at 09:00, 14:00, and 20:00 IST. It displays only the top
+The leaderboard refreshes every 2 hours on even hours between 08:00 and 22:00 IST (08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, and 22:00 IST), with an overnight quiet period between 22:00 and 08:00 IST (freezing updates between 12:00 midnight and 7:00 AM). The UI indicates the last updated time and next scheduled update ("Next update at <time>"). It displays only the top
 five competition ranks (plus ties at fifth), positive cumulative server-scored points,
 and roster first names. Scores accumulate across content releases. Crossword's timer
 bonus is excluded. Connections contributes only on a fully solved board. Every served
@@ -80,8 +80,9 @@ issued attempts remain available for analysis and completion.
 The pilot Postgres setting `track_commit_timestamp` is locked to off by Neon and cannot be
 enabled. Rather than relying on an external cron scheduler or unenforceable commit timestamps,
 the study adopts Option A (atomic on-demand capture):
-- Snapshots for each 09:00, 14:00, and 20:00 IST window are generated on-demand at the first
-  student request after the boundary.
+- Snapshots for each 2-hour window on even hours (08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, and 22:00 IST)
+  are generated on-demand at the first student request after the boundary. No new snapshots are captured
+  during the overnight quiet period (22:00 to 08:00 IST).
 - Standings for BOTH experimental arms (`time-tight` and `time-off`) are materialized in the
   same repeatable-read transaction using one MVCC snapshot for events, roster and exposure gates.
 - The snapshot persists both `boundary_at` (the scheduled refresh window) and `captured_at`

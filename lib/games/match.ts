@@ -32,6 +32,7 @@ export interface PairResult {
   correct: boolean
   submitted: string | null
   term: string // revealed in the submit response only, i.e. after the board is scored
+  previouslyMatched?: boolean
 }
 
 export interface ScoredBoard {
@@ -44,6 +45,7 @@ export interface ScoredBoard {
   potential: number
   perfect: boolean
   pairs: PairResult[]
+  isPracticeMode?: boolean
 }
 
 /** Why a board ended. Match has no mistake budget (unlike Connections'

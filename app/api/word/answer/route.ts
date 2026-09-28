@@ -191,7 +191,23 @@ export async function POST(req: Request) {
   // reasoning. 'error'/'no-enrollment' downgrade this commit to
   // student_id = null, course_id = null rather than rejecting the request;
   // 'no-session' is unchanged (genuine auth, not an attribution failure).
-  const courseResult = await resolveCurrentStudentCourseId()
+  let item: { term: string; variants: string[]; distractors: string[] } | null = null
+  const [courseResult, itemRows] = await Promise.all([
+    resolveCurrentStudentCourseId(),
+    (async () => {
+      try {
+        return (await sql`
+          select term, variants, distractors
+          from content_items
+          where id = ${itemId} and kind = 'term_definition'
+        `) as Array<{ term: string; variants: unknown; distractors: unknown }>
+      } catch (err) {
+        console.error('word/answer: content_items lookup failed', err)
+        return []
+      }
+    })(),
+  ])
+
   if (!courseResult.ok) {
     const status = courseResult.reason === 'no-session' ? 401 : 503
     return Response.json(
@@ -201,26 +217,13 @@ export async function POST(req: Request) {
   }
   const courseId = courseResult.courseId
 
-  // The answer key, looked up server-side only -- never trusted from the
-  // client, and by the TOKEN's item id (already resolved above), not
-  // anything from the body.
-  let item: { term: string; variants: string[]; distractors: string[] } | null = null
-  try {
-    const rows = (await sql`
-      select term, variants, distractors
-      from content_items
-      where id = ${itemId} and kind = 'term_definition'
-    `) as Array<{ term: string; variants: unknown; distractors: unknown }>
-    if (rows.length > 0) {
-      const r = rows[0]
-      item = {
-        term: r.term,
-        variants: Array.isArray(r.variants) ? (r.variants as string[]) : [],
-        distractors: Array.isArray(r.distractors) ? (r.distractors as string[]) : [],
-      }
+  if (itemRows.length > 0) {
+    const r = itemRows[0]
+    item = {
+      term: r.term,
+      variants: Array.isArray(r.variants) ? (r.variants as string[]) : [],
+      distractors: Array.isArray(r.distractors) ? (r.distractors as string[]) : [],
     }
-  } catch (err) {
-    console.error('word/answer: content_items lookup failed', err)
   }
   if (!item) return Response.json({ ok: false, error: 'unknown item id' }, { status: 404 })
 
@@ -245,6 +248,18 @@ export async function POST(req: Request) {
   const requestedDifficultyLevel = typeof body.difficulty_level === 'number' ? body.difficulty_level : null
   const difficultyLevel = difficultyHonored ? requestedDifficultyLevel : null
 
+  const priorSolves = (await sql`
+    select 1 from events
+    where student_id = ${student.id}
+      and course_id = ${courseId}
+      and content_item_id = ${itemId}
+      and game_type = 'choose-word'
+      and event_type = 'question_answered'
+      and is_correct = true
+    limit 1
+  `) as Array<{ '?column?': number }>
+  const previouslyMastered = priorSolves.length > 0
+
   const mode = typeof body.mode === 'string' ? body.mode : null
   const commit = await commitWordAnswer(sql, {
     nonce: tokenPayload.nonce,
@@ -255,7 +270,7 @@ export async function POST(req: Request) {
     mode,
     difficultyLevel,
     answerCorrect: correct,
-    correctPoints: game.points.correct,
+    correctPoints: previouslyMastered ? 0 : game.points.correct,
     wrongPoints: game.points.wrong,
   })
 
@@ -284,6 +299,7 @@ export async function POST(req: Request) {
         correctText: item.term,
         pointsDelta: commit.pointsDelta,
         netAfter: commit.netAfter,
+        previouslyMastered,
       },
       { status: 409 }
     )
@@ -295,5 +311,6 @@ export async function POST(req: Request) {
     correctText: item.term,
     pointsDelta: commit.pointsDelta,
     netAfter: commit.netAfter,
+    previouslyMastered,
   })
 }

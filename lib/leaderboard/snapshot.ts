@@ -90,6 +90,7 @@ export async function captureLeaderboardSnapshot(client: SnapshotClient, context
           e.id as "eventId", e.student_id as "studentId", e.content_item_id as "contentItemId",
           e.game_type as "gameType", e.event_type as "eventType",
           e.points_delta as "pointsDelta", e.board_attempt_id as "boardAttemptId",
+          coalesce(e.board_id, a.board_id) as "boardId",
           e.terminal_reason as "terminalReason", e.entries_correct as "entriesCorrect",
           e.entries_wrong as "entriesWrong", e.entries_not_attempted as "entriesNotAttempted",
           e.time_limit as "timeLimit", e.server_time_taken_ms as "serverTimeTakenMs",
@@ -117,7 +118,7 @@ export async function captureLeaderboardSnapshot(client: SnapshotClient, context
       `, [courseId])
       const standingsFor = (arm: 'time-tight' | 'time-off') => {
         const scores = scoreLeaderboardEvents(events.filter(row => row.arm === arm))
-        return topFiveWithTies(roster.filter(row => row.arm === arm).map(student => ({
+        return topFiveWithTies(roster.filter(row => row.arm === arm && scores.has(row.studentId)).map(student => ({
           studentId: student.studentId, firstName: student.firstName, points: scores.get(student.studentId) ?? 0,
         })))
       }
