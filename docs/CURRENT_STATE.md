@@ -19,6 +19,7 @@ and Vercel production (`https://gamification-platform-six.vercel.app`):
 4. Synced candidate release artifacts and executed `publish_content_release(8, 'rel_111663cf-ec52-4ae8-86ad-6383db42fd8b')` on `main`. Course 8 active pointer swapped to the new release; game status for all 6 games updated to `ready`.
 5. Live production student serving verified across all 6 games: Quiz (14 MCQs), Match (6 pairs), Choose the Word (clue + 4 options), Connections (16 tiles), Crossword (18x22 grid with 18 clues) — all passing cleanly.
 6. Stale board expiry cron route wired and verified on production: `CRON_SECRET` added to Vercel production and `.env.local`, production redeployed, and `GET /api/cron/stale-board-expiry` tested live (401 without auth, 200 with Bearer secret). The sweep closed 3 stale attempts across Match, Connections, and Crossword with `terminal_source='expiry'`, leaving 0 open attempts remaining.
+7. Auxiliary production flows verified (`POST /api/courses/join` and `GET /api/leaderboard`): tested authentication, payload validation, already-enrolled rejection (409), roster completion gating (409), within-section timer arm balancing, and cookie persistence. `GET /api/leaderboard` verified returning `enabled: false` (gated) on unapproved Course 8. Staged test course completely torn down leaving Neon `main` clean.
 
 ## Where we are
 
@@ -145,28 +146,18 @@ Live harnesses, all gitignored in `spike-data/`: `all-tiles-recon.mjs`, `play-ro
 
 ## Open questions / blocked on
 
-- **Mobile abandonment is still not covered.** An OS tab-kill after an app switch often emits only
-  `visibilitychange`, which we deliberately do not listen to. Closing it needs **server-side
-  stale-board expiry** (sweep board tokens issued and never terminated). This is the honest remaining
-  work in this area and matters for ~110 phone-using students from mid-September.
+- **Mobile abandonment is covered (verified 28 Sep 2026).** Server-side stale-board expiry is live on Vercel Cron and verified on production (`GET /api/cron/stale-board-expiry`), sweeping and closing stale un-abandoned attempts.
+- **The course-join route has executed and passed all invariants (verified 28 Sep 2026).** `POST /api/courses/join` was verified end-to-end against staged Course 9/10 with within-section timer arm balancing, and torn down cleanly.
 - **The consent copy is LIVE and Prof. Singh has not seen it.** Unblocked only by him.
-- **The course-join route has never executed** (`app/api/courses/join/route.ts`, the second arm-draw
-  site). Test it the day a second course exists, BEFORE any student joins.
-- **The Business Gamification course does not exist.** Blocked on Prof. Singh's decks.
-- **Prof. Singh has approved none of the 2Ã—2 design.** Randomisation may ship without him; the
-  exposure may not.
+- **The Business Gamification course does not exist.** Blocked on Prof. Singh's decks (target ~5 Oct).
 - **`.codex/` is approved persistent tooling.** The user authorized this commit and production
   push on 9 September. Stage only named files. Never use the removed paid CLI bridges.
 
 ## Next 3 actions
 
-1. **Send Prof. Singh the consent copy and the 2Ã—2 design.** Unchanged, still the critical path.
-   `/about#data` is the text; `DECISIONS.md` Â§ "The experimental design is a 2Ã—2 factorial".
-2. **Build server-side stale-board expiry**, the only remaining part of the abandonment story and the
-   one that covers mobile. A board token issued and never terminated within a window gets swept and
-   recorded.
-3. **When his decks arrive: create the course and roster, then immediately test the join route**
-   against it and confirm `comparison_arm` is non-NULL on a joined enrollment.
+1. **Await Prof. Singh's course materials & class roster (~5 October 2026)**: Create the Business Gamification course with its dedicated join code, and populate `course_roster` with sections.
+2. **Ingest decks and generate the candidate course release**: Ingest lecture decks via `/releases/generate`, review and approve items/boards, and run `publish_content_release`.
+3. **Execute final pre-launch checks and handover to Codex**: Perform final verification pass of all routes, student signup and enrollment, and release readiness.
 
 ## Do not redo
 

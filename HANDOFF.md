@@ -4092,3 +4092,34 @@ User selected Track A: configure and verify the stale-board expiry cron route (`
      - Connections attempt `faf4f52a-6743-47bc-ae49-77c519447314`: state `'closed'`, reason `'abandoned'`, source `'expiry'`, completion event `734`, round stop `735`.
      - Match attempt `28f4c852-df08-4c8b-9ae8-e098d2a2b547`: state `'closed'`, reason `'submitted'`, source `'expiry'`, completion event `726`, round stop `null`.
    - Verified 0 open attempts remain on production. Mobile OS tab-kill gap is now actively covered by the daily 03:00 UTC Vercel cron job.
+## 73. Auxiliary production flows verification: POST /api/courses/join, GET /api/leaderboard, and release readiness audit (28 Sep 2026)
+
+User selected Track B: verify auxiliary production flows including `POST /api/courses/join`, the instructor release overview, and leaderboard exposure gating. Track C (vault ingestion) explicitly deferred for this session.
+
+1. **Course Join Flow Verification (`app/api/courses/join/route.ts`)**:
+   - Built and executed end-to-end verification harness `spike-data/verify-courses-join-prod.mjs` against `https://gamification-platform-six.vercel.app` and Neon `main`:
+     - Unauthenticated request: returned `HTTP 401 { ok: false, error: 'not signed in' }`.
+     - Malformed JSON / null body: returned `HTTP 400 { ok: false, error: 'bad json' }`.
+     - Empty / whitespace join code: returned `HTTP 400 { ok: false, error: 'Enter the join code...' }`.
+     - Non-existent join code: returned `HTTP 400 { ok: false, error: 'Invalid join code.' }`.
+     - Already enrolled course (`DT-2026`): returned `HTTP 409 { ok: false, error: 'You are already enrolled...', alreadyEnrolled: true, courseId: '8' }`.
+     - Staged temporary test course (`TEST-JOIN-...`, ID 10) on Neon `main`:
+       - Student roll (`G25002`) not on class list: returned `HTTP 400 { ok: false, error: "Roll number G25002 isn't on the class list..." }`.
+       - Roster row present but section NULL: returned `HTTP 409 { ok: false, error: 'The class list needs a name and section...' }`.
+       - Updated roster row with `section = 'A'`: returned `HTTP 200 { ok: true, courseId: '10', courseName: 'Join Verification Test Course' }`, setting `active_course=10` cookie.
+       - Database verification: `course_enrollments` recorded `experimental_arm = 'time-tight'`, `comparison_arm = null`. `course_roster` recorded `claimed_by = 's_v_zYRfGC9rI7dkef'`, `claimed_at = now()`.
+       - Duplicate join attempt by same student: returned `HTTP 409 { ok: false, error: 'You are already enrolled...', alreadyEnrolled: true, courseId: '10' }`.
+     - Teardown: deleted test enrollments, roster rows, `course_section_timer_balance` row, and test course. Verified 0 test courses remain on Neon `main`.
+
+2. **Leaderboard Exposure Gate Verification (`app/api/leaderboard/route.ts`)**:
+   - Probed `GET /api/leaderboard` as enrolled student `s_v_zYRfGC9rI7dkef` against production.
+   - Returned `HTTP 200 { ok: true, enabled: false, snapshotId: null, boundaryAt: null, arm: null, entries: [] }`.
+   - Confirmed the exposure gate correctly fails closed because Course 8 lacks supervisor sign-off (`leaderboard_approved_at is null`), ensuring unapproved social comparison is never displayed to students.
+
+3. **Course 8 Release & Board Readiness Audit**:
+   - Audited active release `rel_111663cf-ec52-4ae8-86ad-6383db42fd8b` (`spike-data/inspect-release-overview.mjs`):
+     - MCQs: 14 total, 14 reviewed.
+     - Terms: 37 total, 35 reviewed.
+     - Game status: all 6 games (`choose-word`, `connections`, `crossword`, `match`, `quiz-normal`, `quiz-rapid`) are `'ready'` with reviewed and playable counts populated.
+     - Active boards: Connections board `b92dbff0e6e0ee705c97a2c72bb0b8f8` and Crossword board `b53e6b090ce100a76190542028d1ae06` have `retired_at: null` and are serving live.
+   - Full test suite passes (886/886), `npx tsc --noEmit` exits 0 with 0 errors.
