@@ -4028,3 +4028,42 @@ Resolution and isolated verification on `two-arm-release-verify`:
    - Crossword (`/api/crossword/board`): Served full 18x22 board with 18 clues, `ok: true`.
 
 Logged next session production rollout runbook in `docs/CURRENT_STATE.md` and `docs/NEXT_SESSION_RUNBOOK.md`.
+
+## 71. Production rollout: migrations 044–053, compute function, Vercel web app, and Course 8 release publication (28 Sep 2026)
+
+The 24-hour production rollout from `codex/two-arm-selected-releases` to Neon production branch `main` and Vercel was executed and verified end-to-end:
+
+1. **Neon `main` database migrations (044–053)**:
+   - Read-only preflight on `ep-flat-base-axz2j4d8` confirmed Postgres 18 and clean pre-044 baseline.
+   - Sequentially applied migrations 044–053 in isolated transactions (`spike-data/apply-migrations-main.mjs`).
+   - Migration 044 backfilled existing Course 8 items into `legacy-course-8` and initialized `course_section_timer_balance`.
+   - Postflight verified all new tables (`content_releases`, `content_generation_runs`, `leaderboard_snapshots`, `quiz_serve_anchors`), columns (`board_attempts.deadline_at`, `leaderboard_snapshots.captured_at`, `leaderboard_snapshots.capture_snapshot`), and functions (`publish_content_release`, `commit_quiz_answer`, `commit_word_answer`, `expire_elapsed_word_attempt`, `enforce_release_scoped_authoring`).
+
+2. **Neon compute function deployment (`neon-functions/content-processor.ts`)**:
+   - Pinned branch in `.neon` to `main` (`br-royal-tooth-ax4t6wic`), backed up `.env.local` to `.env.local.bak`.
+   - Deployed compute function before the web app via `npx neonctl deploy --env .env.local --api-key <key>`.
+   - Verified live endpoint: `POST https://br-royal-tooth-ax4t6wic-contentprocessor.compute.c-4.us-east-2.aws.neon.tech/releases/generate` returned HTTP 401 Unauthorized (previously 404), confirming the route is active and token-authenticated.
+
+3. **Git merge, quality gates, and Vercel production deployment**:
+   - Added untracked course material directory `DGT/` to `.gitignore`.
+   - Normalized CRLF in `tests/serve-response.test.ts` for cross-platform test reliability on Windows.
+   - Merged `codex/two-arm-selected-releases` into `main` (HEAD: `f3d14ef`).
+   - Static quality gates: `npm test` passed 886/886 tests in 3.8s, `npx tsc --noEmit` exited 0, and Next.js Turbopack production build succeeded cleanly across all 36 routes.
+   - Pushed to `origin/main` (`5705cf9..f3d14ef`), triggering the Vercel production deployment.
+
+4. **Candidate release synchronization and publication on `main`**:
+   - Executed `spike-data/sync-release-to-main.mjs` transferring candidate release `rel_111663cf-ec52-4ae8-86ad-6383db42fd8b` (generated from selected sources Cloud, BigData, Blockchain via run `run_b8600585...`) from `two-arm-release-verify` to `main`.
+   - Transferred 51 content items (35 reviewed terms, 14 MCQs, 2 unreviewed), 4 Connections groups, 16 group members, Connections board `b92dbff0...`, Crossword board `b53e6b09...`, and 18 crossword entries.
+   - Executed `publish_content_release(8, 'rel_111663cf-ec52-4ae8-86ad-6383db42fd8b')` on `main`.
+   - Confirmed `courses.active_content_release_id = 'rel_111663cf-ec52-4ae8-86ad-6383db42fd8b'` and all 6 game status rows in `content_release_game_status` transitioned to `'ready'`.
+
+5. **Live student serving verification on production (`https://gamification-platform-six.vercel.app`)**:
+   - Authenticated enrolled student `s_v_zYRfGC9rI7dkef` via production login route (`POST /api/auth/login`).
+   - Verified live serving across all 6 games (`spike-data/verify-all-six-prod-final.mjs`):
+     - Quiz (`/api/questions`): HTTP 200, served 14 course-scoped MCQs from active release.
+     - Match (`/api/match/board`): HTTP 200, served 6 reviewed term-clue pairs with valid board token.
+     - Choose the Word (`/api/word/question`): HTTP 200, served item with 4 options and signed marker.
+     - Connections (`/api/connections/board`): HTTP 200, served 16 tiles from reviewed board `b92dbff0...`.
+     - Crossword (`/api/crossword/board`): HTTP 200, served 18x22 board with 18 reviewed clues from board `b53e6b09...`.
+   - All 6 games verified serving live reviewed course content cleanly on production.
+

@@ -10,22 +10,14 @@ The live design is the two timer arms recorded in `DECISIONS.md`; the user repor
 supervisor approval and owns exposure. Digital Transformation and the dummy roster are the
 authorized build environment. Real material and roster are expected on 5 October.
 
-Work resumed on 28 September on `codex/two-arm-selected-releases`, from `51bb443`.
-The Astra/Sol merge review blockers are resolved and verified: later-board and rotated-session
-recovery, persistence offer preservation without fabricated aggregates, and persisted Match mode
-adoption are repaired and passing across all games. Baseline: 886/886 tests pass; TypeScript clean;
-build clean.
-
-Candidate release `rel_111663cf-ec52-4ae8-86ad-6383db42fd8b` is verified and publication-ready on `two-arm-release-verify`:
-3 crossword terms approved, 4 Connections groups linked to 1 board, publication executed (`publish_content_release`),
-and all 6 games verified serving live course content cleanly to enrolled students.
-
-Next session rollout steps to production:
-1. Run read-only preflight and apply migrations 044–053 on Neon production branch `main`.
-2. Deploy Neon compute function to `main` (`neon-functions/content-processor.ts`) so `/releases/generate` is live before the app.
-3. Merge `codex/two-arm-selected-releases` into `main`, verify static gates (`npm test`, `npx tsc --noEmit`, `npm run build`), and push to `origin/main` (triggers Vercel deploy).
-4. Sync approved content and publish the Digital Transformation release for Course 8 on production.
-5. Perform live post-deployment verification across all six tiles on production.
+Work resumed on 28 September on `codex/two-arm-selected-releases`, merged to `main` at `f3d14ef`.
+The production deployment and course release publication were executed and verified against Neon `main`
+and Vercel production (`https://gamification-platform-six.vercel.app`):
+1. Migrations 044–053 applied cleanly to Neon branch `main` (`ep-flat-base-axz2j4d8`).
+2. Neon compute function (`neon-functions/content-processor.ts`) deployed to `main` before the app, `/releases/generate` verified live (401).
+3. Fast-forward merged `codex/two-arm-selected-releases` into `main`, verified all gates (886/886 tests pass, `tsc` clean, Next.js build clean), and pushed to `origin/main`.
+4. Synced candidate release artifacts and executed `publish_content_release(8, 'rel_111663cf-ec52-4ae8-86ad-6383db42fd8b')` on `main`. Course 8 active pointer swapped to the new release; game status for all 6 games updated to `ready`.
+5. Live production student serving verified across all 6 games: Quiz (14 MCQs), Match (6 pairs), Choose the Word (clue + 4 options), Connections (16 tiles), Crossword (18x22 grid with 18 clues) — all passing cleanly.
 
 ## Where we are
 
