@@ -18,6 +18,7 @@ and Vercel production (`https://gamification-platform-six.vercel.app`):
 3. Fast-forward merged `codex/two-arm-selected-releases` into `main`, verified all gates (886/886 tests pass, `tsc` clean, Next.js build clean), and pushed to `origin/main`.
 4. Synced candidate release artifacts and executed `publish_content_release(8, 'rel_111663cf-ec52-4ae8-86ad-6383db42fd8b')` on `main`. Course 8 active pointer swapped to the new release; game status for all 6 games updated to `ready`.
 5. Live production student serving verified across all 6 games: Quiz (14 MCQs), Match (6 pairs), Choose the Word (clue + 4 options), Connections (16 tiles), Crossword (18x22 grid with 18 clues) — all passing cleanly.
+6. Stale board expiry cron route wired and verified on production: `CRON_SECRET` added to Vercel production and `.env.local`, production redeployed, and `GET /api/cron/stale-board-expiry` tested live (401 without auth, 200 with Bearer secret). The sweep closed 3 stale attempts across Match, Connections, and Crossword with `terminal_source='expiry'`, leaving 0 open attempts remaining.
 
 ## Where we are
 

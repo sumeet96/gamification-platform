@@ -4067,3 +4067,28 @@ The 24-hour production rollout from `codex/two-arm-selected-releases` to Neon pr
      - Crossword (`/api/crossword/board`): HTTP 200, served 18x22 board with 18 reviewed clues from board `b53e6b09...`.
    - All 6 games verified serving live reviewed course content cleanly on production.
 
+## 72. Stale-board expiry cron route configuration and live production verification (28 Sep 2026)
+
+User selected Track A: configure and verify the stale-board expiry cron route (`app/api/cron/stale-board-expiry/route.ts`) and Vercel secret.
+
+1. **Secret Generation & Environment Configuration**:
+   - Generated a cryptographically secure 32-byte hex secret for `CRON_SECRET`.
+   - Added `CRON_SECRET` to Vercel production environment variables via `npx vercel env add CRON_SECRET production --value <secret> --yes`. Verified in `npx vercel env ls` as a Production Secret.
+   - Appended `CRON_SECRET` to local `.env.local` for test/harness consistency.
+
+2. **Production Redeployment & Alias**:
+   - Redeployed the latest production build via `npx vercel redeploy https://gamification-platform-6mzzqf279-sumeet96s-projects.vercel.app --target production`.
+   - Build succeeded in 50s and was aliased to `https://gamification-platform-six.vercel.app`.
+
+3. **Live Endpoint Probing & Auth Verification**:
+   - Without authorization header: `GET /api/cron/stale-board-expiry` returned `HTTP 401 { ok: false, error: 'unauthorized' }`.
+   - With invalid authorization header: returned `HTTP 401 { ok: false, error: 'unauthorized' }`.
+   - With valid `Bearer <CRON_SECRET>`: returned `HTTP 200 { ok: true, examined: 3, closed: 3 }`.
+   - Subsequent execution: returned `HTTP 200 { ok: true, examined: 0, closed: 0 }`, confirming idempotency.
+
+4. **Database Audit on Neon `main`**:
+   - Queried `board_attempts` on `ep-flat-base-axz2j4d8`:
+     - Crossword attempt `e77d5759-2d68-4a6c-b2f4-2d1395110c7f`: state `'closed'`, reason `'abandoned'`, source `'expiry'`, completion event `736`, round stop `737`.
+     - Connections attempt `faf4f52a-6743-47bc-ae49-77c519447314`: state `'closed'`, reason `'abandoned'`, source `'expiry'`, completion event `734`, round stop `735`.
+     - Match attempt `28f4c852-df08-4c8b-9ae8-e098d2a2b547`: state `'closed'`, reason `'submitted'`, source `'expiry'`, completion event `726`, round stop `null`.
+   - Verified 0 open attempts remain on production. Mobile OS tab-kill gap is now actively covered by the daily 03:00 UTC Vercel cron job.
