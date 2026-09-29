@@ -21,7 +21,7 @@ test('the public surface is exactly three pages, three auth routes, and the bear
   // should not be possible to do it without a test turning red and making
   // someone say so out loud.
   assert.deepEqual([...AUTH_PAGES], ['/login', '/signup'])
-  assert.deepEqual([...ALWAYS_PUBLIC_PAGES], ['/about', '/system-flow'])
+  assert.deepEqual([...ALWAYS_PUBLIC_PAGES], ['/about', '/system-flow', '/flow'])
   assert.deepEqual(
     [...PUBLIC_API_ROUTES],
     ['/api/auth/login', '/api/auth/signup', '/api/auth/logout', '/api/cron/stale-board-expiry']

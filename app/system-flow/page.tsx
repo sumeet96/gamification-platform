@@ -128,14 +128,14 @@ const STEP_DETAILS: Record<string, StepDetail> = {
     executiveSummary:
       'The pipeline calls Google Gemini Flash API using rigorously calibrated prompt templates. It extracts 25–30 multiple-choice questions with Bloom cognitive tags, 30 terms with precise definitions, pre-authored Connections boards (4 semantic clusters of 4 terms), and dense Crossword grids.',
     technicalDetails: [
-      'API: Google Gemini API (gemini-1.5-flash / gemini-2.0-flash)',
+      'API: Google Gemini API (gemini-3.8-flash via GEMINI_MODEL)',
       'MCQs: Generates stem, 4 options, 1 correct index, explanation, and Blooms level',
       'Connections: Clusters 16 terms into 4 thematic groups with cross-category distractor checks',
       'Crossword: Combinatorial grid layout solver (18x22) placing intersecting terms into Across/Down coordinates',
       'Choose the Right Word / Match: Mints 1-to-1 terms and definitions with dynamic distractors',
     ],
     costEconomics:
-      '~10,000 input tokens + ~6,000 output tokens per 30-slide deck = <$0.01 (~₹0.80) per deck. Full 10-deck course costs under $0.15 (~₹12).',
+      'Windowed multimodal pipeline (89 iterations of 3 pages across 267 slides) costs ~₹10–12 INR (~$0.12–$0.15 USD) per deck. Complete 10-deck course generation costs ~₹100–120 INR (~₹60–70 with caching).',
     researchSafeguards: [
       'Blooms Taxonomy tagging (remember, understand, apply, analyze) ensures cognitive breadth',
       'Data Sovereignty: course PDFs use cheap open models/Gemini; student data is NEVER sent to LLM endpoints',
@@ -448,7 +448,7 @@ export default function SystemFlowPage() {
         data: {
           step: 4,
           title: '4. AI Multi-Game Minter',
-          subtitle: 'Gemini Flash: MCQs & Boards',
+          subtitle: 'Gemini 3.8 Flash: MCQs & Boards',
           category: 'pipeline',
           icon: 'Sparkles',
         },
@@ -707,7 +707,7 @@ export default function SystemFlowPage() {
         {/* Quick Stat Badges */}
         <div className="hidden lg:flex items-center gap-4 text-xs">
           <div className="px-3 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700/70">
-            <span className="text-slate-400">AI Cost:</span> <strong className="text-emerald-400">&lt;$0.01 / deck</strong>
+            <span className="text-slate-400">AI Cost:</span> <strong className="text-emerald-400">~₹10–12 / deck</strong>
           </div>
           <div className="px-3 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700/70">
             <span className="text-slate-400">Randomization:</span> <strong className="text-sky-400">2-arm balanced</strong>
@@ -721,6 +721,12 @@ export default function SystemFlowPage() {
         </div>
 
         <div className="flex items-center gap-2">
+          <Link
+            href="/flow"
+            className="px-3.5 py-1.5 bg-indigo-950/80 hover:bg-indigo-900/80 text-indigo-300 border border-indigo-500/40 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5"
+          >
+            <Sparkles className="w-3.5 h-3.5" /> User Journeys (/flow)
+          </Link>
           <Link
             href="/dashboard"
             className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5"
