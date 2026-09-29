@@ -27,7 +27,7 @@ export const AUTH_PAGES = ['/login', '/signup'] as const
  * is by definition signed in. Putting it in AUTH_PAGES would bounce them to the
  * dashboard instead — the exact people most entitled to read it.
  */
-export const ALWAYS_PUBLIC_PAGES = ['/about'] as const
+export const ALWAYS_PUBLIC_PAGES = ['/about', '/system-flow'] as const
 
 /**
  * Logout is public on purpose: signing out must always work, including when the
