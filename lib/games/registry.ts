@@ -209,13 +209,22 @@ const WORDLE_POINTS: GuessCountPoints = {
 
 export const GAME_REGISTRY: readonly GameEntry[] = [
   {
+    id: 'quiz',
+    displayName: 'The Quiz',
+    primitive: 'mcq',
+    lever: 'both',
+    adaptGranularity: 'item',
+    points: { kind: 'flat', correct: 20, wrong: -10 },
+    enabled: true,
+  },
+  {
     id: 'quiz-normal',
     displayName: 'Quiz — Normal',
     primitive: 'mcq',
     lever: 'both',
     adaptGranularity: 'item',
     points: { kind: 'flat', correct: 20, wrong: -10 },
-    enabled: true,
+    enabled: false,
   },
   {
     id: 'quiz-rapid',
@@ -224,7 +233,7 @@ export const GAME_REGISTRY: readonly GameEntry[] = [
     lever: 'both',
     adaptGranularity: 'item',
     points: { kind: 'flat', correct: 20, wrong: -10 },
-    enabled: true,
+    enabled: false,
   },
   {
     id: 'match',

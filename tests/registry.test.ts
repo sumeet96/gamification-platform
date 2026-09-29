@@ -136,7 +136,7 @@ test('getGame returns the matching entry for a known id', () => {
 // the dashboard still gates on `enabled` (a source-text test, because the page
 // imports next/* and cannot be loaded under plain node --test).
 
-test('exactly the six built games are enabled; fill-blanks and wordle are not', () => {
+test('exactly the five built games are enabled; fill-blanks, wordle, and legacy quiz modes are not', () => {
   const enabled = GAME_REGISTRY.filter((g) => g.enabled).map((g) => g.id).sort()
   const disabled = GAME_REGISTRY.filter((g) => !g.enabled).map((g) => g.id).sort()
 
@@ -147,16 +147,13 @@ test('exactly the six built games are enabled; fill-blanks and wordle are not', 
     'connections',
     'crossword',
     'match',
-    'quiz-normal',
-    'quiz-rapid',
+    'quiz',
   ])
 
-  // These two are deliberately kept in the registry despite never being built:
-  // GuessCountPoints exists solely for wordle's scoring shape, and LeverSupport's
-  // doc comment cites wordle's 'none' entry as the precedent crossword's 'time'
-  // case generalises from. Deleting them would orphan a type and dangle an
-  // explanation -- see the comment above the tile grid in app/dashboard/page.tsx.
-  assert.deepEqual(disabled, ['fill-blanks', 'wordle'])
+  // fill-blanks and wordle are unbuilt; quiz-normal and quiz-rapid are legacy mode-specific
+  // entries retained for scoring and potential calculation while the dashboard displays
+  // the consolidated 'quiz' tile.
+  assert.deepEqual(disabled, ['fill-blanks', 'quiz-normal', 'quiz-rapid', 'wordle'])
 })
 
 test('the dashboard filters the tile grid on enabled, and on enabled ALONE', () => {

@@ -65,6 +65,7 @@ type MeResponse = MeOk | ApiErr
 // (app/games/match/page.tsx) rather than going through /game-setup, since
 // that page's constants (roundLength, quiz-only points) are quiz-specific.
 const HREF_BY_ID: Record<string, string> = {
+  quiz: '/game-setup',
   'quiz-normal': '/game-setup?mode=normal',
   'quiz-rapid': '/game-setup?mode=rapid',
   match: '/games/match',
@@ -326,7 +327,28 @@ export default async function DashboardPage() {
               // throwing instead would take down the whole dashboard (the spine) for
               // every student over one missing route entry.
               const playable = entry.enabled && Boolean(href)
-              const played = byGameMap.get(entry.id)
+              let played = byGameMap.get(entry.id)
+              if (entry.id === 'quiz') {
+                const normal = byGameMap.get('quiz-normal')
+                const rapid = byGameMap.get('quiz-rapid')
+                const legacy = byGameMap.get('quiz')
+                const items = [normal, rapid, legacy].filter((x): x is NonNullable<typeof x> => Boolean(x))
+                if (items.length > 0) {
+                  const answered = items.reduce((sum, x) => sum + x.answered, 0)
+                  const correct = items.reduce((sum, x) => sum + x.correct, 0)
+                  const hasPlayed = items.some((x) => x.played)
+                  const pctCorrect = answered > 0 ? Math.round((correct / answered) * 100) : null
+                  played = {
+                    gameId: 'quiz',
+                    answered,
+                    correct,
+                    boards: 0,
+                    net: items.reduce((sum, x) => sum + x.net, 0),
+                    played: hasPlayed,
+                    pctCorrect,
+                  }
+                }
+              }
               const blurb = playable ? gameActivityBlurb(entry.id, played) : pointsBlurb(entry)
               return (
                 <GameTile
