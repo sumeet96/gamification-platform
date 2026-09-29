@@ -120,18 +120,7 @@ export async function POST(req: Request) {
     return Response.json({ ok: false, error: 'invalid serve marker' }, { status: 500 })
   }
 
-  const priorSolves = (await sql`
-    select id
-    from events
-    where student_id = ${student.id}
-      and course_id = ${course.courseId}
-      and content_item_id = ${resolved.anchor.itemId}
-      and (game_type = 'quiz-normal' or game_type = 'quiz-rapid' or game_type = 'quiz')
-      and event_type = 'question_answered'
-      and is_correct = true
-    limit 1
-  `) as Array<{ id: number }>
-  const previouslyAnswered = priorSolves.length > 0
+  const previouslyAnswered = Boolean(resolved.anchor.previouslyAnswered)
 
   const committed = await commitQuizAnswer(sql, {
     nonce: serveNonce,

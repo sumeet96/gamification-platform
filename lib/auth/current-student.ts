@@ -282,6 +282,18 @@ export const resolveCurrentStudentCourseId = cache(
   }
 )
 
+/** The signed-in student's full active enrollment: courseId, experimental arm,
+ *  and comparison arm -- read in one single query from resolveActiveEnrollment.
+ *  Prevents multiple sequential queries across route handlers. */
+export const getCurrentStudentEnrollment = cache(
+  async (): Promise<
+    | { ok: true; courseId: string; arm: ExperimentalArm | null; comparisonArm: ComparisonArm | null }
+    | { ok: false; reason: 'no-session' | 'no-enrollment' | 'error' }
+  > => {
+    return resolveActiveEnrollment()
+  }
+)
+
 /** The active course id, resolved WITHOUT React's per-request cache.
  *
  *  Has two callers, both in app/api/crossword/submit/route.ts: the abandon

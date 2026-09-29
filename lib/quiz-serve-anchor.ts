@@ -106,22 +106,17 @@ export async function issueQuizServeAnchor(
   }
 ): Promise<IssueQuizServeAnchorResult> {
   try {
-    // Clear only an expired, never-consumed marker. This is a separate
-    // autocommit statement because the Neon HTTP driver has no transaction;
-    // the one-open partial unique index remains the concurrency authority.
-    await sql`
-      update quiz_serve_anchors
-      set invalidated_at = now()
-      where student_id = ${params.studentId}
-        and course_id = ${params.courseId}::bigint
-        and content_item_id = ${params.itemId}
-        and consumed_event_id is null
-        and invalidated_at is null
-        and expires_at <= now()
-    `
-
     const rows = (await sql`
-      with eligible as materialized (
+      with invalidated as (
+        update quiz_serve_anchors
+        set invalidated_at = now()
+        where student_id = ${params.studentId}
+          and course_id = ${params.courseId}::bigint
+          and content_item_id = ${params.itemId}
+          and consumed_event_id is null
+          and invalidated_at is null
+          and expires_at <= now()
+      ), eligible as materialized (
         select ci.id,
                ci.content_release_id,
                ci.answer,
@@ -188,6 +183,7 @@ export interface QuizServeAnchor {
   gameType: 'quiz-normal' | 'quiz-rapid'
   courseId: string
   contentReleaseId: string
+  previouslyAnswered?: boolean
 }
 
 export type ResolveQuizServeAnchorResult =
@@ -201,27 +197,47 @@ export async function resolveQuizServeAnchor(
 ): Promise<ResolveQuizServeAnchorResult> {
   try {
     const rows = (await sql`
-      select a.content_item_id, a.game_type, a.course_id, a.content_release_id
-      from quiz_serve_anchors a
-      join content_releases cr
-        on cr.id = a.content_release_id
-       and cr.course_id = a.course_id
-       and cr.published_at is not null
-      join content_items ci
-        on ci.id = a.content_item_id
-       and ci.content_release_id = a.content_release_id
-      where a.nonce = ${params.nonce}
-        and a.student_id = ${params.studentId}
-        and (${params.courseId ?? null}::bigint is null or a.course_id = ${params.courseId}::bigint)
-      limit 1
+      with anchor as (
+        select a.content_item_id, a.game_type, a.course_id, a.content_release_id
+        from quiz_serve_anchors a
+        join content_releases cr
+          on cr.id = a.content_release_id
+         and cr.course_id = a.course_id
+         and cr.published_at is not null
+        join content_items ci
+          on ci.id = a.content_item_id
+         and ci.content_release_id = cr.id
+        where a.nonce = ${params.nonce}
+          and a.student_id = ${params.studentId}
+          and (${params.courseId ?? null}::bigint is null or a.course_id = ${params.courseId}::bigint)
+        limit 1
+      ),
+      prior as (
+        select 1 as solved
+        from events e
+        join anchor a on a.content_item_id = e.content_item_id
+        where e.student_id = ${params.studentId}
+          and (e.game_type in ('quiz-normal', 'quiz-rapid', 'quiz'))
+          and e.event_type = 'question_answered'
+          and e.is_correct = true
+        limit 1
+      )
+      select 
+        (select content_item_id from anchor) as content_item_id,
+        (select game_type from anchor) as game_type,
+        (select course_id from anchor) as course_id,
+        (select content_release_id from anchor) as content_release_id,
+        exists(select 1 from prior) as previously_answered
     `) as Array<{
-      content_item_id: string
-      game_type: string
-      course_id: number | string
-      content_release_id: string
+      content_item_id: string | null
+      game_type: string | null
+      course_id: number | string | null
+      content_release_id: string | null
+      previously_answered: boolean
     }>
     const row = rows[0]
-    if (!row || (row.game_type !== 'quiz-normal' && row.game_type !== 'quiz-rapid')) {
+    if (!row || !row.content_item_id || !row.game_type || !row.course_id || !row.content_release_id
+        || (row.game_type !== 'quiz-normal' && row.game_type !== 'quiz-rapid')) {
       return { outcome: 'not-found' }
     }
     return {
@@ -231,6 +247,7 @@ export async function resolveQuizServeAnchor(
         gameType: row.game_type,
         courseId: String(row.course_id),
         contentReleaseId: row.content_release_id,
+        previouslyAnswered: Boolean(row.previously_answered),
       },
     }
   } catch (error) {

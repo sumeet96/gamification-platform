@@ -268,7 +268,10 @@ export async function GET(req: Request) {
   // 'not enough term items' 409 this route already uses for a genuine
   // content shortage -- an unresolved course IS a content shortage from
   // this student's point of view, never a cue to fall back to the whole pool.
-  const course = await resolveCurrentStudentCourseId()
+  const [course, armResult] = await Promise.all([
+    resolveCurrentStudentCourseId(),
+    getCurrentStudentArmResult(),
+  ])
   if (!course.ok) {
     if (course.reason === 'error') return serviceUnavailable()
     if (course.reason === 'no-session') {
@@ -340,7 +343,6 @@ export async function GET(req: Request) {
   // The treatment window is fixed at serve time from the enrolled arm. A
   // lookup failure cannot silently turn a time-tight serve into an untimed
   // one, so refuse to issue a marker until the arm can be resolved.
-  const armResult = await getCurrentStudentArmResult()
   if (!armResult.ok) {
     console.error('word/question: experimental-arm lookup failed, refusing to issue an unclassified deadline')
     return serviceUnavailable()
@@ -348,22 +350,67 @@ export async function GET(req: Request) {
   const serveTiming = resolveWordServeTiming(armResult.arm)
 
   let allRows: Array<{ id: string; clue: string; term: string; distractors: string[]; difficulty: number | null }>
-  try {
-    const rows = (await sql`
-      select ci.id, ci.clue, ci.term, ci.distractors, ci.difficulty
-      from content_items ci
-      join sources s on s.id = ci.source_id
-      join courses c on c.id = s.course_id
-      where ci.kind = 'term_definition'
-        and s.course_id = ${courseId}
-        and ci.content_release_id = c.active_content_release_id
-        and ci.term is not null and trim(ci.term) <> ''
-        and ci.clue is not null and trim(ci.clue) <> ''
-        and jsonb_array_length(ci.distractors) >= 3
-        and ci.retired_at is null
-        and ci.reviewed_at is not null
-        and ci.recipe is distinct from 'connections-tile-v1'
-    `) as Array<{ id: string; clue: string; term: string; distractors: unknown; difficulty: number | null }>
+  let lastSeen: Map<string, number>
+  let answeredThisRound = new Set<string>()
+
+  const [rows, served, answered] = await Promise.all([
+      (async () => {
+        try {
+          return (await sql`
+            select ci.id, ci.clue, ci.term, ci.distractors, ci.difficulty
+            from content_items ci
+            join sources s on s.id = ci.source_id
+            join courses c on c.id = s.course_id
+            where ci.kind = 'term_definition'
+              and s.course_id = ${courseId}
+              and ci.content_release_id = c.active_content_release_id
+              and ci.term is not null and trim(ci.term) <> ''
+              and ci.clue is not null and trim(ci.clue) <> ''
+              and jsonb_array_length(ci.distractors) >= 3
+              and ci.retired_at is null
+              and ci.reviewed_at is not null
+              and ci.recipe is distinct from 'connections-tile-v1'
+          `) as Array<{ id: string; clue: string; term: string; distractors: unknown; difficulty: number | null }>
+        } catch (err) {
+          console.error('word/question: content_items query failed', err)
+          return null
+        }
+      })(),
+      (async () => {
+        try {
+          return (await sql`
+            select content_item_id, max(created_at) as last_seen
+            from events
+            where event_type = 'question_answered'
+              and game_type = 'choose-word'
+              and student_id = ${student.id}
+              and content_item_id is not null
+            group by content_item_id
+          `) as Array<{ content_item_id: string; last_seen: string | Date }>
+        } catch (err) {
+          console.error('word/question: last-served lookup failed, refusing to serve (Rule 2 is fail-closed)', err)
+          return null
+        }
+      })(),
+      (async () => {
+        try {
+          return (await sql`
+            select distinct content_item_id
+            from events
+            where event_type = 'question_answered'
+              and game_type = 'choose-word'
+              and session_id = ${sessionId}
+              and round = ${round}
+              and content_item_id is not null
+          `) as Array<{ content_item_id: string }>
+        } catch (err) {
+          console.error('word/question: this-round answered lookup failed', err)
+          return []
+        }
+      })(),
+    ])
+
+    if (!rows) return serviceUnavailable()
     allRows = rows.map((r) => ({
       id: r.id,
       clue: r.clue,
@@ -371,115 +418,15 @@ export async function GET(req: Request) {
       distractors: Array.isArray(r.distractors) ? (r.distractors as string[]) : [],
       difficulty: r.difficulty,
     }))
-  } catch (err) {
-    console.error('word/question: content_items query failed', err)
-    return serviceUnavailable()
-  }
+
+    if (!served) return serviceUnavailable()
+    lastSeen = new Map(served.map((r) => [r.content_item_id, new Date(r.last_seen).getTime()]))
+
+    answeredThisRound = new Set(answered.map((r) => r.content_item_id))
+
   if (allRows.length === 0) {
-    // Genuine content shortage -- not something a round exclusion below could
-    // have caused. Distinct from the 'round exhausted' 409 further down.
     console.warn('word/question: no eligible term_definition items exist')
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
-  }
-
-  // Least-recently-answered ranking (Rule 2, revision 2 of the design doc --
-  // see the module header's REDEFINED note): keyed on the AUTHENTICATED
-  // student only, scoped to their whole history with choose-the-right-word
-  // (any session, any round), and passed to selectItems (lib/games/item-
-  // select.ts) as the PRIMARY sort key (recency first, difficulty distance
-  // only a tiebreak) -- `order by last_answered_at asc nulls first` in
-  // effect. This is now the actual BOUND on how fast one item can be
-  // re-served -- the write-side rekey (app/api/word/answer/route.ts) closes
-  // CONCURRENT re-minting, but not a sequential GET-redeem-GET cycle, so this
-  // ranking is what makes farming a single item cost cycling the whole ~50-
-  // item pool instead of a repeated single-item hammer.
-  //
-  // FAIL CLOSED on the lookup itself -- the opposite of the old posture
-  // (which fell back to an empty map, treating a lookup failure the same as
-  // "no history yet"). That was fine when this was only a nicety; it is not
-  // fine now that it is the bound Rule 2 depends on -- a lookup error here
-  // means this route genuinely does not know which item was served least
-  // recently, so it refuses to serve rather than silently degrade to
-  // "everything ranks as never-served," which would let repeated GETs
-  // re-select the SAME item every time a transient Neon error happens to
-  // land. Same 409 shape as a genuine content shortage, for the same reason
-  // the deploy-ordering guard above uses it: from the student's point of view
-  // "the round can't start" looks identical either way.
-  let lastSeen: Map<string, number>
-  try {
-    const served = (await sql`
-      select content_item_id, max(created_at) as last_seen
-      from events
-      where event_type = 'question_answered'
-        and game_type = 'choose-word'
-        and student_id = ${student.id}
-        and content_item_id is not null
-      group by content_item_id
-    `) as Array<{ content_item_id: string; last_seen: string | Date }>
-    lastSeen = new Map(served.map((r) => [r.content_item_id, new Date(r.last_seen).getTime()]))
-  } catch (err) {
-    console.error('word/question: last-served lookup failed, refusing to serve (Rule 2 is fail-closed)', err)
-    return serviceUnavailable()
-  }
-
-  // FIX 5: exclude items already answered THIS (session_id, round) -- a
-  // repeat would be stale to show, not exploitable to re-serve any more (see
-  // the module header's REDEFINED note: the token below is what actually
-  // stops re-scoring; this is a UX filter). Scoped to this session+round
-  // only, never the student's whole history -- a whole-history hard
-  // exclusion is exactly the mistake match/board.ts's header documents and
-  // rejected (starves a student permanently at this pool size).
-  //
-  // FIX 6 (adversarial review, 21 Aug 2026, kept as a filter-quality fix even
-  // though it is no longer security-relevant): this used to ALSO filter on
-  // `student_id = student.id`, which let a preserve-anonymously row
-  // (student_id null, added when 4271ea9 taught app/api/word/answer/route.ts
-  // to null student_id + course_id together on a course-resolution failure)
-  // evade this exclusion -- the row is real and belongs to this same
-  // authenticated request, but its stored student_id no longer matches
-  // `student.id`, so it silently dropped out of the WHERE clause and the
-  // item got RE-OFFERED (not re-scored, now that the token is what enforces
-  // that) in the same round -- a filter-quality wart, not a hole.
-  //
-  // The fix keys this exclusion on (session_id, round) alone -- no student_id
-  // filter at all -- so it matches the anonymized row regardless of what its
-  // student_id column holds. session_id is client-generated
-  // (crypto.randomUUID(), lib/game/game-context.tsx) and NOT authenticated:
-  // it is not signed, not tied to the session cookie, and nothing stops a
-  // hand-crafted request from sending an arbitrary string. That is still safe
-  // here, for two reasons verified against the code, not assumed: (1) a
-  // 122-bit random UUID cannot be practically guessed, so an unrelated
-  // student's row cannot be found this way by accident or by brute force, and
-  // (2) even a deliberately-shared session_id between two real students only
-  // ever makes this exclusion MORE conservative -- it can cause a false
-  // "already answered" (an availability annoyance, self-inflicted by whoever
-  // shared it) but can never let an item be served that was genuinely never
-  // answered, and can never help either student see more of another
-  // student's data than "an item id is currently excluded." It is not
-  // safe to use as an identity/authorization boundary anywhere else, only as
-  // a correlation key for this student's own already-authenticated request.
-  //
-  // Rule 2 (design doc): this filter stays FAIL-OPEN (a lookup error below
-  // just leaves `answeredThisRound` empty, so nothing gets excluded) and is
-  // explicitly NOT a security boundary -- unlike the lastSeen ranking above,
-  // which now IS the bound and is fail-closed for exactly that reason. Do
-  // not "fix" this by making it fail closed too; that would 409 a student's
-  // whole round over a transient lookup failure for a filter whose only job
-  // is picking which item comes NEXT.
-  let answeredThisRound = new Set<string>()
-  try {
-    const answered = (await sql`
-      select distinct content_item_id
-      from events
-      where event_type = 'question_answered'
-        and game_type = 'choose-word'
-        and session_id = ${sessionId}
-        and round = ${round}
-        and content_item_id is not null
-    `) as Array<{ content_item_id: string }>
-    answeredThisRound = new Set(answered.map((r) => r.content_item_id))
-  } catch (err) {
-    console.error('word/question: this-round answered lookup failed', err)
   }
 
   const poolForRound = allRows.filter((r) => !answeredThisRound.has(r.id))

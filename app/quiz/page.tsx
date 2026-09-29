@@ -134,6 +134,16 @@ export default function Quiz() {
   // root cause.
   const commitGuardRef = useRef(false)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const prefetchedNextRef = useRef<{
+    nq: { question: Question; difficultyHonored: boolean }
+    served: QuizServe
+    timeLimit: number
+  } | null>(null)
+  const prefetchPromiseRef = useRef<Promise<{
+    nq: { question: Question; difficultyHonored: boolean }
+    served: QuizServe
+    timeLimit: number
+  } | null> | null>(null)
 
   // `roundLength(mode)` is the NOMINAL round size (20 normal / 10 rapid), but the round actually
   // ends when the pool runs out: pickQuestion (lib/game/questions.ts) returns null once usedRef
@@ -320,6 +330,48 @@ export default function Quiz() {
       setLastDelta(delta)
       setPreviouslyAnswered(Boolean(data.previouslyAnswered))
       setFeedback(correct ? 'correct' : 'wrong')
+
+      // Background prefetch for next question while student reviews feedback banner (untimed mode only, to preserve timer window)
+      const nextIndex = index + 1
+      if (nextIndex < total && config.lever !== 'time') {
+        const nextLeverState = advanceLeverState(config, leverState, correct)
+        const { difficulty: targetDiff, timeLimit: nextTimeLimit } = resolveLever(config, nextLeverState)
+        prefetchedNextRef.current = null
+        const promise = (async () => {
+          let candidate = pickQuestion(pool, targetDiff, usedRef.current)
+          let servedItem: QuizServe | null = null
+          while (candidate) {
+            usedRef.current.add(candidate.question.id)
+            servedItem = await requestQuizServe(candidate.question.id, quizGameId(config.mode), sessionId, roundNo)
+            if (servedItem.kind === 'ready' && servedItem.question) {
+              usedRef.current.delete(candidate.question.id)
+              candidate = { question: servedItem.question, difficultyHonored: false }
+              usedRef.current.add(candidate.question.id)
+            }
+            if (servedItem.kind === 'ready' && servedItem.nonce !== null
+              && (servedItem.timeLimit !== null) !== (config.lever === 'time')) {
+              return null
+            }
+            if (servedItem.kind === 'ready' && servedItem.timeLimit !== null && servedItem.visibleSeconds === 0) {
+              return null
+            }
+            if (servedItem.kind === 'ready') break
+            if (servedItem.kind === 'temporary') {
+              usedRef.current.delete(candidate.question.id)
+              return null
+            }
+            candidate = pickQuestion(pool, targetDiff, usedRef.current)
+          }
+          if (!candidate || servedItem?.kind !== 'ready') return null
+          return { nq: candidate, served: servedItem, timeLimit: nextTimeLimit }
+        })()
+        prefetchPromiseRef.current = promise
+        promise.then((res) => {
+          prefetchedNextRef.current = res
+        }).catch(() => {
+          prefetchedNextRef.current = null
+        })
+      }
     } catch (err) {
       console.error('quiz: /api/answer request failed', err)
     } finally {
@@ -361,6 +413,36 @@ export default function Quiz() {
     if (nextIndex >= total) return finish()
     setNextLoading(true)
     setNextError(false)
+
+    // Consume prefetch if ready or in-flight
+    let prefetched = prefetchedNextRef.current
+    if (!prefetched && prefetchPromiseRef.current) {
+      prefetched = await prefetchPromiseRef.current
+    }
+    prefetchedNextRef.current = null
+    prefetchPromiseRef.current = null
+
+    if (prefetched && prefetched.served.kind === 'ready') {
+      const { nq, served, timeLimit } = prefetched
+      const servedTimeLimit = served.nonce !== null && served.timeLimit !== null
+        ? served.timeLimit : timeLimit
+      limitRef.current = isTime ? servedTimeLimit : null
+      setQ(nq.question)
+      setServeNonce(served.nonce)
+      setServeReady(true)
+      setDifficultyHonored(nq.difficultyHonored)
+      setIndex(nextIndex)
+      setPicked(null)
+      setFeedback('none')
+      setCorrectIndex(null)
+      setLastDelta(0)
+      setPreviouslyAnswered(false)
+      setTimeLeft(served.visibleSeconds ?? servedTimeLimit)
+      qStartRef.current = Date.now()
+      setNextLoading(false)
+      return
+    }
+
     // Change 1: next question's difficulty + time limit both come from the
     // resolver, not a re-implemented `config.lever === 'adaptive' ? ... : ...`.
     const { difficulty: targetDiff, timeLimit } = resolveLever(config, leverState)

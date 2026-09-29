@@ -12,7 +12,8 @@ function SetupInner() {
   const params = useSearchParams()
   const { setConfig } = useGame()
 
-  const mode: Mode = params.get('mode') === 'rapid' ? 'rapid' : 'normal'
+  const initialMode: Mode = params.get('mode') === 'rapid' ? 'rapid' : 'normal'
+  const [modeChoice, setModeChoice] = useState<Mode>(initialMode)
   // The lever is no longer a student choice -- it comes from the arm the
   // server assigned at signup (lib/game/experimental-arm.server.ts), read via
   // the shared client hook (lib/game/use-experimental-arm.ts), which itself
@@ -21,7 +22,6 @@ function SetupInner() {
   // not-yet-resolved student sees the inert 'none' lever, never a live one
   // seated by racing the fetch.
   const { lever, timeDose, resolved, failed } = useExperimentalArm()
-  const isRapid = mode === 'rapid'
 
   // `roundLength(mode)` is the NOMINAL round size. The round itself runs
   // `Math.min(roundLength(mode), pool.length)` (app/quiz/page.tsx -- see its comment
@@ -52,12 +52,9 @@ function SetupInner() {
     }
   }, [])
 
-  const nominalCount = roundLength(mode)
-  const questionsCount = servable === null ? nominalCount : Math.min(nominalCount, servable)
-
   const start = () => {
     if (!resolved) return
-    setConfig({ mode, lever, fixedDifficulty: FIXED_DIFFICULTY, ownerGameId: QUIZ_OWNER_ID, timeDose })
+    setConfig({ mode: modeChoice, lever, fixedDifficulty: FIXED_DIFFICULTY, ownerGameId: QUIZ_OWNER_ID, timeDose })
     router.push('/quiz')
   }
 
@@ -74,20 +71,39 @@ function SetupInner() {
 
         <div className="mb-10 text-center">
           <h1 className="text-4xl font-black text-white mb-2">Configure Your Challenge</h1>
-          <p className="text-slate-400">Review your round, then start</p>
+          <p className="text-slate-400">Choose your round length and review your challenge lever, then start</p>
         </div>
 
-        {/* Mode Display */}
-        <div className="mb-8 rounded-2xl bg-slate-800/50 border border-slate-700/50 p-6">
-          <p className="text-slate-400 text-sm uppercase font-semibold tracking-wider mb-3">Selected Mode</p>
-          <div className="flex items-center gap-3">
-            <div className="rounded-lg bg-purple-500/20 p-3">
-              <Zap className="w-6 h-6 text-purple-400" />
-            </div>
-            <div>
-              <p className="text-white font-black text-xl">{isRapid ? 'Rapid Round' : 'Normal Mode'}</p>
-              <p className="text-slate-400 text-sm">{questionsCount} questions</p>
-            </div>
+        {/* Round Length */}
+        <div className="mb-8">
+          <h2 className="text-white font-black text-xl mb-4">Round Length</h2>
+          <div className="grid grid-cols-2 gap-4">
+            <button
+              type="button"
+              onClick={() => setModeChoice('normal')}
+              className={`relative rounded-2xl p-1 transition-all duration-300 ${modeChoice === 'normal' ? 'ring-2 ring-sky-400 shadow-lg shadow-sky-500/20' : 'border border-slate-700/50'}`}
+            >
+              <div className={`rounded-xl px-6 py-5 transition-all duration-300 ${modeChoice === 'normal' ? 'bg-gradient-to-br from-sky-600/20 to-sky-700/10' : 'bg-slate-800/50 hover:bg-slate-800/70'}`}>
+                <Sparkles className={`w-8 h-8 mb-3 ${modeChoice === 'normal' ? 'text-sky-400' : 'text-slate-500'}`} />
+                <h3 className={`font-black text-sm ${modeChoice === 'normal' ? 'text-sky-300' : 'text-slate-300'}`}>Full Practice</h3>
+                <p className={`text-xs mt-2 ${modeChoice === 'normal' ? 'text-sky-200/70' : 'text-slate-500'}`}>
+                  {servable === null ? '20 questions' : `${Math.min(20, servable)} questions`} • Comprehensive session
+                </p>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setModeChoice('rapid')}
+              className={`relative rounded-2xl p-1 transition-all duration-300 ${modeChoice === 'rapid' ? 'ring-2 ring-fuchsia-400 shadow-lg shadow-fuchsia-500/20' : 'border border-slate-700/50'}`}
+            >
+              <div className={`rounded-xl px-6 py-5 transition-all duration-300 ${modeChoice === 'rapid' ? 'bg-gradient-to-br from-fuchsia-600/20 to-fuchsia-700/10' : 'bg-slate-800/50 hover:bg-slate-800/70'}`}>
+                <Zap className={`w-8 h-8 mb-3 ${modeChoice === 'rapid' ? 'text-fuchsia-400' : 'text-slate-500'}`} />
+                <h3 className={`font-black text-sm ${modeChoice === 'rapid' ? 'text-fuchsia-300' : 'text-slate-300'}`}>Quick Practice</h3>
+                <p className={`text-xs mt-2 ${modeChoice === 'rapid' ? 'text-fuchsia-200/70' : 'text-slate-500'}`}>
+                  {servable === null ? '10 questions' : `${Math.min(10, servable)} questions`} • Fast review
+                </p>
+              </div>
+            </button>
           </div>
         </div>
 
@@ -102,7 +118,7 @@ function SetupInner() {
                 </div>
                 <div>
                   <p className="text-white font-black text-xl">Time Pressure</p>
-                  <p className="text-slate-400 text-sm">Fixed countdown timer per question (15 seconds)</p>
+                  <p className="text-slate-400 text-sm">Fixed countdown timer per question (20 seconds)</p>
                 </div>
               </>
             ) : (

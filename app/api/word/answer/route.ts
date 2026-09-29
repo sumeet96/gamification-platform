@@ -192,7 +192,7 @@ export async function POST(req: Request) {
   // student_id = null, course_id = null rather than rejecting the request;
   // 'no-session' is unchanged (genuine auth, not an attribution failure).
   let item: { term: string; variants: string[]; distractors: string[] } | null = null
-  const [courseResult, itemRows] = await Promise.all([
+  const [courseResult, itemRows, priorSolves] = await Promise.all([
     resolveCurrentStudentCourseId(),
     (async () => {
       try {
@@ -203,6 +203,22 @@ export async function POST(req: Request) {
         `) as Array<{ term: string; variants: unknown; distractors: unknown }>
       } catch (err) {
         console.error('word/answer: content_items lookup failed', err)
+        return []
+      }
+    })(),
+    (async () => {
+      try {
+        return (await sql`
+          select 1 from events
+          where student_id = ${student.id}
+            and content_item_id = ${itemId}
+            and game_type = 'choose-word'
+            and event_type = 'question_answered'
+            and is_correct = true
+          limit 1
+        `) as Array<{ '?column?': number }>
+      } catch (err) {
+        console.error('word/answer: prior solves lookup failed', err)
         return []
       }
     })(),
@@ -248,16 +264,6 @@ export async function POST(req: Request) {
   const requestedDifficultyLevel = typeof body.difficulty_level === 'number' ? body.difficulty_level : null
   const difficultyLevel = difficultyHonored ? requestedDifficultyLevel : null
 
-  const priorSolves = (await sql`
-    select 1 from events
-    where student_id = ${student.id}
-      and course_id = ${courseId}
-      and content_item_id = ${itemId}
-      and game_type = 'choose-word'
-      and event_type = 'question_answered'
-      and is_correct = true
-    limit 1
-  `) as Array<{ '?column?': number }>
   const previouslyMastered = priorSolves.length > 0
 
   const mode = typeof body.mode === 'string' ? body.mode : null

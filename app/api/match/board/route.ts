@@ -82,6 +82,15 @@ import { resolveRoundTimeLimit } from '@/lib/game/round-lever'
 // another simply loses the old one -- that is correct behaviour, not a bug;
 // do not "fix" it to keep multiple boards alive.
 
+type MatchEligibleRow = EligibleRow & { variants: string[] }
+interface CachedMatchItems {
+  courseId: string
+  timestamp: number
+  rows: MatchEligibleRow[]
+}
+let matchCandidatesCache: CachedMatchItems | null = null
+const MATCH_CACHE_TTL_MS = 60 * 1000
+
 export async function GET(req: Request) {
   const student = await getCurrentStudent()
   if (!student) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
@@ -126,7 +135,10 @@ export async function GET(req: Request) {
   // subject-grouping in selectBoard (lib/games/match-board-select.ts) is
   // untouched -- a course-scoped pool can still contain rows from more than
   // one `subject` string, and a board must still never span two of them.
-  const course = await resolveCurrentStudentCourseId()
+  const [course, armResult] = await Promise.all([
+    resolveCurrentStudentCourseId(),
+    getCurrentStudentArmResult(),
+  ])
   if (!course.ok) {
     if (course.reason === 'error') return serviceUnavailable()
     if (course.reason === 'no-session') {
@@ -138,7 +150,6 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
   }
   const courseId = course.courseId
-  const armResult = await getCurrentStudentArmResult()
   if (!armResult.ok) return serviceUnavailable()
   const effectiveLever = resolveArmLever(armResult.arm)
   // A Match board has one server-owned attempt. Its timer is fixed at serve
@@ -224,50 +235,58 @@ export async function GET(req: Request) {
   // strict bar exists to prevent (CLAUDE.md, the `Extreme Programming` /
   // Scrum example). `recipe` is tagged at mint time by
   // author-connections-boards.mjs's --mint-file insert path.
-  type MatchEligibleRow = EligibleRow & { variants: string[] }
   let allRows: MatchEligibleRow[]
+  let lastSeen = new Map<string, number>()
   try {
-    allRows = (await sql`
-      select ci.id, ci.term, ci.clue, ci.subject, ci.difficulty, ci.variants
-      from content_items ci
-      join sources s on s.id = ci.source_id
-      join courses c on c.id = s.course_id
-      where ci.kind = 'term_definition'
-        and s.course_id = ${courseId}
-        and ci.content_release_id = c.active_content_release_id
-        and ci.term is not null and trim(ci.term) <> ''
-        and ci.clue is not null and trim(ci.clue) <> ''
-        and ci.retired_at is null
-        and ci.reviewed_at is not null
-        and ci.recipe is distinct from 'connections-tile-v1'
-    `) as MatchEligibleRow[]
+    const [rows, served] = await Promise.all([
+      (async () => {
+        const now = Date.now()
+        if (
+          matchCandidatesCache &&
+          matchCandidatesCache.courseId === courseId &&
+          now - matchCandidatesCache.timestamp < MATCH_CACHE_TTL_MS
+        ) {
+          return matchCandidatesCache.rows
+        }
+        const freshRows = (await sql`
+          select ci.id, ci.term, ci.clue, ci.subject, ci.difficulty, ci.variants
+          from content_items ci
+          join sources s on s.id = ci.source_id
+          join courses c on c.id = s.course_id
+          where ci.kind = 'term_definition'
+            and s.course_id = ${courseId}
+            and ci.content_release_id = c.active_content_release_id
+            and ci.term is not null and trim(ci.term) <> ''
+            and ci.clue is not null and trim(ci.clue) <> ''
+            and ci.retired_at is null
+            and ci.reviewed_at is not null
+            and ci.recipe is distinct from 'connections-tile-v1'
+        `) as MatchEligibleRow[]
+        matchCandidatesCache = { courseId, timestamp: now, rows: freshRows }
+        return freshRows
+      })(),
+      (async () => {
+        try {
+          return (await sql`
+            select content_item_id, max(created_at) as last_seen
+            from events
+            where event_type = 'question_answered'
+              and game_type = 'match'
+              and student_id = ${student.id}
+              and content_item_id is not null
+            group by content_item_id
+          `) as Array<{ content_item_id: string; last_seen: string | Date }>
+        } catch (err) {
+          console.error('match/board: last-served lookup failed', err)
+          return []
+        }
+      })(),
+    ])
+    allRows = rows
+    lastSeen = new Map(served.map((r) => [r.content_item_id, new Date(r.last_seen).getTime()]))
   } catch (err) {
     console.error('match/board: content_items query failed', err)
     return serviceUnavailable()
-  }
-
-  // Least-recently-served ranking (see header): keyed on the AUTHENTICATED
-  // student only, scoped to their whole history with match (any session, any
-  // round) -- but unlike the old exclusion query, this is a PREFERENCE input
-  // to selectBoard, not a filter. Fails open on the lookup itself -- same
-  // trade-off as before -- losing the "prefer least-recently-served" property
-  // for one board is a data-quality regression, not the security property the
-  // token (FIX 1/2) depends on. An empty map just means every item ranks as
-  // never-served, which is the correct behaviour for a genuinely new student.
-  let lastSeen = new Map<string, number>()
-  try {
-    const served = (await sql`
-      select content_item_id, max(created_at) as last_seen
-      from events
-      where event_type = 'question_answered'
-        and game_type = 'match'
-        and student_id = ${student.id}
-        and content_item_id is not null
-      group by content_item_id
-    `) as Array<{ content_item_id: string; last_seen: string | Date }>
-    lastSeen = new Map(served.map((r) => [r.content_item_id, new Date(r.last_seen).getTime()]))
-  } catch (err) {
-    console.error('match/board: last-served lookup failed', err)
   }
 
   const selection = selectBoard(allRows, lastSeen, targetDifficulty, BOARD_SIZE)

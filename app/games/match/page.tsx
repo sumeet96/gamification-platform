@@ -99,10 +99,6 @@ export default function MatchGame() {
   // so a student can never begin a round on the unassigned/inert fallback
   // just because the arm fetch hadn't returned yet.
   const { lever: armLever, timeDose: armTimeDose, resolved: armResolved, failed: armFailed } = useExperimentalArm()
-  // FIX 6: was hardcoded to 'normal' in the submit body below -- the student
-  // now picks, same as the quiz (which picks via which dashboard tile is
-  // clicked; match has one tile, so it picks here instead).
-  const [modeChoice, setModeChoice] = useState<Mode>('normal')
   const [leverState, setLeverState] = useState<LeverState>({ difficulty: FIXED_DIFFICULTY, streak: 0 })
   const [board, setBoard] = useState<BoardData | null>(null)
   // Whether the SERVER actually honoured a difficulty preference for the
@@ -238,7 +234,6 @@ export default function MatchGame() {
         timeDose: armTimeDose,
       }
       setConfig(adoptedConfig)
-      setModeChoice(servedMode)
       const servedRound = data.clientRound as number
       const servedBoardOrdinal = data.boardOrdinal as number
       const recoveredWithoutAggregates = data.attemptSessionId !== sessionId
@@ -308,7 +303,7 @@ export default function MatchGame() {
   function startRound() {
     if (!armResolved) return
     const cfg: GameConfig = {
-      mode: modeChoice, lever: armLever, fixedDifficulty: FIXED_DIFFICULTY, ownerGameId: MATCH_GAME_ID, timeDose: armTimeDose,
+      mode: 'normal', lever: armLever, fixedDifficulty: FIXED_DIFFICULTY, ownerGameId: MATCH_GAME_ID, timeDose: armTimeDose,
     }
     setConfig(cfg)
     beginRound(cfg)
@@ -756,7 +751,7 @@ export default function MatchGame() {
               </div>
             </div>
             <h1 className="text-4xl font-black text-white mb-2">Match the Following</h1>
-            <p className="text-slate-400">Pair each clue with its term. Pick your pace, then start.</p>
+            <p className="text-slate-400">Pair each clue with its term across 3 boards. Review the scoring rules, then start.</p>
           </div>
 
           {boardError && (
@@ -765,32 +760,16 @@ export default function MatchGame() {
             </div>
           )}
 
-          {/* FIX 6: mode was hardcoded to 'normal' -- the quiz lets a student
-              pick rapid vs normal via which dashboard tile they click; match
-              has one tile, so it picks here instead. */}
-          <div className="mb-10">
-            <h2 className="text-white font-black text-xl mb-4">Pace</h2>
-            <div className="grid grid-cols-2 gap-4">
-              <button
-                onClick={() => setModeChoice('normal')}
-                className={`relative rounded-2xl p-1 transition-all duration-300 ${modeChoice === 'normal' ? 'ring-2 ring-sky-400 shadow-lg shadow-sky-500/20' : 'border border-slate-700/50'}`}
-              >
-                <div className={`rounded-xl px-6 py-5 transition-all duration-300 ${modeChoice === 'normal' ? 'bg-gradient-to-br from-sky-600/20 to-sky-700/10' : 'bg-slate-800/50 hover:bg-slate-800/70'}`}>
-                  <Sparkles className={`w-8 h-8 mb-3 ${modeChoice === 'normal' ? 'text-sky-400' : 'text-slate-500'}`} />
-                  <h3 className={`font-black text-sm ${modeChoice === 'normal' ? 'text-sky-300' : 'text-slate-300'}`}>Normal</h3>
-                  <p className={`text-xs mt-2 ${modeChoice === 'normal' ? 'text-sky-200/70' : 'text-slate-500'}`}>The standard pace</p>
-                </div>
-              </button>
-              <button
-                onClick={() => setModeChoice('rapid')}
-                className={`relative rounded-2xl p-1 transition-all duration-300 ${modeChoice === 'rapid' ? 'ring-2 ring-fuchsia-400 shadow-lg shadow-fuchsia-500/20' : 'border border-slate-700/50'}`}
-              >
-                <div className={`rounded-xl px-6 py-5 transition-all duration-300 ${modeChoice === 'rapid' ? 'bg-gradient-to-br from-fuchsia-600/20 to-fuchsia-700/10' : 'bg-slate-800/50 hover:bg-slate-800/70'}`}>
-                  <Zap className={`w-8 h-8 mb-3 ${modeChoice === 'rapid' ? 'text-fuchsia-400' : 'text-slate-500'}`} />
-                  <h3 className={`font-black text-sm ${modeChoice === 'rapid' ? 'text-fuchsia-300' : 'text-slate-300'}`}>Rapid</h3>
-                  <p className={`text-xs mt-2 ${modeChoice === 'rapid' ? 'text-fuchsia-200/70' : 'text-slate-500'}`}>Logged as the rapid arm</p>
-                </div>
-              </button>
+          <div className="mb-10 rounded-2xl bg-slate-800/50 border border-slate-700/50 p-6">
+            <h2 className="text-white font-black text-lg mb-3">Round Structure</h2>
+            <div className="flex items-center gap-3">
+              <div className="rounded-lg bg-violet-500/20 p-3">
+                <Sparkles className="w-6 h-6 text-violet-400" />
+              </div>
+              <div>
+                <p className="text-white font-black text-xl">3 Boards • 6 Pairs per Board</p>
+                <p className="text-slate-400 text-sm">18 total matching pairs per round</p>
+              </div>
             </div>
           </div>
 

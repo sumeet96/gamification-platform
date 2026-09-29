@@ -58,7 +58,10 @@ export async function POST(req: Request) {
   const student = await getCurrentStudent()
   if (!student) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
 
-  const course = await resolveCurrentStudentCourseId()
+  const [course, armResult] = await Promise.all([
+    resolveCurrentStudentCourseId(),
+    getCurrentStudentArmResult(),
+  ])
   if (!course.ok) {
     if (course.reason === 'error') return serviceUnavailable()
     if (course.reason === 'no-session') {
@@ -88,7 +91,6 @@ export async function POST(req: Request) {
     return Response.json({ ok: false, error: 'invalid round' }, { status: 400 })
   }
 
-  const armResult = await getCurrentStudentArmResult()
   if (!armResult.ok) return serviceUnavailable()
   const lever = resolveArmLever(armResult.arm)
   const timeDose = resolveArmTimeDose(armResult.arm)

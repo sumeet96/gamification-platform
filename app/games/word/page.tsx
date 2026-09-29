@@ -615,7 +615,7 @@ export default function WordGame() {
               </div>
             </div>
             <h1 className="text-4xl font-black text-white mb-2">Choose the Right Word</h1>
-            <p className="text-slate-400">Read the clue, pick the term it describes. Pick your pace, then start.</p>
+            <p className="text-slate-400">Read the clue, pick the term it describes. Choose your round length, then start.</p>
           </div>
 
           {questionError && (
@@ -625,26 +625,28 @@ export default function WordGame() {
           )}
 
           <div className="mb-10">
-            <h2 className="text-white font-black text-xl mb-4">Pace</h2>
+            <h2 className="text-white font-black text-xl mb-4">Round Length</h2>
             <div className="grid grid-cols-2 gap-4">
               <button
+                type="button"
                 onClick={() => setModeChoice('normal')}
                 className={`relative rounded-2xl p-1 transition-all duration-300 ${modeChoice === 'normal' ? 'ring-2 ring-sky-400 shadow-lg shadow-sky-500/20' : 'border border-slate-700/50'}`}
               >
                 <div className={`rounded-xl px-6 py-5 transition-all duration-300 ${modeChoice === 'normal' ? 'bg-gradient-to-br from-sky-600/20 to-sky-700/10' : 'bg-slate-800/50 hover:bg-slate-800/70'}`}>
                   <Sparkles className={`w-8 h-8 mb-3 ${modeChoice === 'normal' ? 'text-sky-400' : 'text-slate-500'}`} />
-                  <h3 className={`font-black text-sm ${modeChoice === 'normal' ? 'text-sky-300' : 'text-slate-300'}`}>Normal</h3>
-                  <p className={`text-xs mt-2 ${modeChoice === 'normal' ? 'text-sky-200/70' : 'text-slate-500'}`}>The standard pace</p>
+                  <h3 className={`font-black text-sm ${modeChoice === 'normal' ? 'text-sky-300' : 'text-slate-300'}`}>Full Practice</h3>
+                  <p className={`text-xs mt-2 ${modeChoice === 'normal' ? 'text-sky-200/70' : 'text-slate-500'}`}>20 words • Comprehensive session</p>
                 </div>
               </button>
               <button
+                type="button"
                 onClick={() => setModeChoice('rapid')}
                 className={`relative rounded-2xl p-1 transition-all duration-300 ${modeChoice === 'rapid' ? 'ring-2 ring-fuchsia-400 shadow-lg shadow-fuchsia-500/20' : 'border border-slate-700/50'}`}
               >
                 <div className={`rounded-xl px-6 py-5 transition-all duration-300 ${modeChoice === 'rapid' ? 'bg-gradient-to-br from-fuchsia-600/20 to-fuchsia-700/10' : 'bg-slate-800/50 hover:bg-slate-800/70'}`}>
                   <Zap className={`w-8 h-8 mb-3 ${modeChoice === 'rapid' ? 'text-fuchsia-400' : 'text-slate-500'}`} />
-                  <h3 className={`font-black text-sm ${modeChoice === 'rapid' ? 'text-fuchsia-300' : 'text-slate-300'}`}>Rapid</h3>
-                  <p className={`text-xs mt-2 ${modeChoice === 'rapid' ? 'text-fuchsia-200/70' : 'text-slate-500'}`}>Logged as the rapid arm</p>
+                  <h3 className={`font-black text-sm ${modeChoice === 'rapid' ? 'text-fuchsia-300' : 'text-slate-300'}`}>Quick Practice</h3>
+                  <p className={`text-xs mt-2 ${modeChoice === 'rapid' ? 'text-fuchsia-200/70' : 'text-slate-500'}`}>10 words • Fast review</p>
                 </div>
               </button>
             </div>
