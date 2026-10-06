@@ -67,13 +67,31 @@ revised comparison: timer on versus timer off, a first-name and points leaderboa
 in both arms, same-arm visibility, refresh schedule, and exposure/event logging.
 The user owns the approval and student-exposure process. The real roster must
 replace dummy names and sections before use with the class. A selected-deck
-walkthrough must show the six playable games and arm isolation.
+walkthrough must verify that each ready game starts in both arms, each blocked
+game is disabled in both arms, saved attempts remain recoverable after a release
+swap, and arm isolation is preserved. A release may expose a ready subset of the
+games under the 7 Oct 2026 superseding decision below.
 
 Selected-deck releases are separate from assignment. Their manifest must list the
 exact PDF source IDs; a later release may mix decks uploaded on different dates.
-Candidate content is invisible until approved and all six games are playable. The
-active pointer changes atomically on publication; past releases, events, and already
-issued attempts remain available for analysis and completion.
+Candidate content remains invisible until reviewed. Partial publication writes a
+six-row immutable manifest with each game marked ready or blocked; the two Quiz
+modes move together, and at least one timer-sensitive game must be ready. The
+active pointer changes atomically on publication; a blocked game has no fresh-start
+fallback to retired content. Past releases, events, and already issued attempts
+remain available for analysis and completion.
+
+## Partial-game publication (7 Oct 2026)
+
+At the user's direction after the professor raised the Connections readiness
+blocker, the implementation no longer requires all six internal game types to be
+playable before a release can become active. Connections may be blocked when a
+timer-sensitive game is ready. Game availability is identical across the two
+timer arms, and Connections remains untimed. The minimum timer-sensitive game is
+retained so a release cannot offer only activity that has no timer contrast. The
+two-source minimum and existing Crossword source caps remain unchanged. This is a
+code decision; migration 054 has not been applied and no production deployment is
+claimed here.
 
 ## Open measurement detail resolved: Option A (27 Sep 2026)
 

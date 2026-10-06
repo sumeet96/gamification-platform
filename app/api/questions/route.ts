@@ -1,7 +1,10 @@
 import { getSql } from '@/lib/db/client'
-import { resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { QUESTIONS, type Question } from '@/lib/game/questions'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
+import { gameUnavailable, getCourseGameAvailability } from '@/lib/content/game-availability'
+import { loadPendingQuizServeAnchor } from '@/lib/quiz-serve-anchor'
+import { hasServeSafeQuizCandidate } from '@/lib/content/quiz-candidate-validation'
 
 // Returns the MCQ pool for the quiz. Reads `content_items` (the normalized content
 // layer, db/003_add_content_items.sql) filtered to kind = 'mcq' and reviewed_at is
@@ -47,8 +50,26 @@ export async function GET() {
       return Response.json({ ok: false, error: 'not enough mcq items' }, { status: 409 })
     }
     const courseId = course.courseId
+    const student = await getCurrentStudent()
+    if (!student) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
 
     try {
+      // Quiz asks for this pool before it asks /serve for a marker. Preserve
+      // one active old-release anchor here so a pointer swap cannot prevent
+      // the later recovery-first /serve call from reaching it.
+      const pending = await loadPendingQuizServeAnchor(sql, student.id, courseId)
+      if (pending.outcome === 'error') return serviceUnavailable()
+      if (pending.outcome === 'found') {
+        // Include an elapsed anchor too. /serve owns the atomic timeout close;
+        // hiding it here when this release is now blocked would strand the
+        // required forced-wrong event behind the new-start availability gate.
+        return Response.json({ source: 'db', questions: [pending.anchor.question], resumed: true })
+      }
+
+      const availability = await getCourseGameAvailability(sql, courseId)
+      if (!availability) return serviceUnavailable()
+      if (!availability.games.quiz.available) return gameUnavailable()
+
       const rows = (await sql`
         select ci.id, ci.stem, ci.options, ci.difficulty, ci.topic
         from content_items ci
@@ -57,17 +78,33 @@ export async function GET() {
         where ci.kind = 'mcq' and s.course_id = ${courseId}
           and ci.content_release_id = c.active_content_release_id
           and ci.retired_at is null and ci.reviewed_at is not null
+          and btrim(ci.id) <> ''
+          and ci.stem is not null and btrim(ci.stem) <> ''
+          and case when jsonb_typeof(ci.options) = 'array' then
+            jsonb_array_length(ci.options) >= 2
+            and ci.answer >= 0
+            and ci.answer < jsonb_array_length(ci.options)
+            and (
+              select count(*) = jsonb_array_length(ci.options)
+                and count(*) filter (
+                  where jsonb_typeof(option_value.value) = 'string'
+                    and btrim(option_value.value #>> '{}') <> ''
+                ) = jsonb_array_length(ci.options)
+                and count(distinct option_value.value #>> '{}') = jsonb_array_length(ci.options)
+              from jsonb_array_elements(case when jsonb_typeof(ci.options) = 'array'
+                then ci.options else '[]'::jsonb end) as option_value(value)
+            )
+          else false end
         order by random()
         limit 200
       `) as Array<{
         id: string
         stem: string
-        options: string[]
+        options: unknown
         difficulty: number | null
         topic: string | null
       }>
-      if (rows.length > 0) {
-        const questions: Question[] = rows.map((r) => ({
+      const questions: Question[] = rows.flatMap((r) => hasServeSafeQuizCandidate(r.id, r.stem, r.options) ? [{
           id: r.id,
           // Whatever content_items has: 1-5 (calibrated) or null (uncalibrated).
           // Never invented, never clamped here -- see pickQuestion in
@@ -76,7 +113,8 @@ export async function GET() {
           stem: r.stem,
           options: r.options,
           topic: r.topic,
-        }))
+        }] : [])
+      if (questions.length > 0) {
         return Response.json({ source: 'db', questions })
       }
       // Zero rows for this student's course: with approval gating this now

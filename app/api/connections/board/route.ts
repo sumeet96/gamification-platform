@@ -8,6 +8,7 @@ import { getGame, type PartitionBoardPoints } from '@/lib/games/registry'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
 import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt } from '@/lib/games/board-attempt'
 import { expireBoardAttempt } from '@/lib/games/expire-board-attempt'
+import { gameUnavailable, getCourseGameAvailability } from '@/lib/content/game-availability'
 
 // GET /api/connections/board -- serves one Connections board (package A5).
 // Mirrors app/api/match/board/route.ts's structure closely: least-recently-
@@ -135,13 +136,16 @@ export async function GET(req: Request) {
       attemptSessionId: openAttempt.sessionId, clientRound: openAttempt.clientRound,
       boardOrdinal: openAttempt.boardOrdinal, createdByRequest: false, isPracticeMode })
   }
+
+  const availability = await getCourseGameAvailability(sql, courseId)
+  if (!availability) return serviceUnavailable()
+  if (!availability.games.connections.available) return gameUnavailable()
+
   let allBoards: EligibleConnectionsBoard[]
   try {
-    // Approval gating is BOARD-level here, not row-level, because this route
-    // requires exactly 16 tiles below and fails closed otherwise -- a row-level
-    // `reviewed_at` filter would turn one unapproved tile into a 500 that reads
-    // like data corruption. Excluding the whole board instead makes it simply
-    // ineligible, and the existing empty-pool 409 handles that cleanly.
+    // Eligibility is BOARD-level. A candidate must already have the complete
+    // geometry and every field required by the payload, so random selection
+    // cannot choose a malformed approved board and turn it into a 500.
     // See DECISIONS.md "Serving is gated on approval, 17 Aug 2026".
     allBoards = (await sql`
       select id, subject, difficulty
@@ -149,13 +153,51 @@ export async function GET(req: Request) {
       where retired_at is null
         and course_id = ${courseId}
         and b.content_release_id = (select active_content_release_id from courses where id = ${courseId})
+        and (select count(*) from connection_board_groups cbg where cbg.board_id = b.id) = 4
+        and (select count(distinct cbg.group_id) from connection_board_groups cbg where cbg.board_id = b.id) = 4
+        and (select count(distinct cbg.ordinal) from connection_board_groups cbg where cbg.board_id = b.id) = 4
         and not exists (
           select 1 from connection_board_groups cbg
+          where cbg.board_id = b.id and cbg.ordinal not between 0 and 3
+        )
+        and not exists (
+          select 1
+          from connection_board_groups cbg
+          left join connection_group_members gm on gm.group_id = cbg.group_id
+          where cbg.board_id = b.id
+          group by cbg.group_id
+          having count(gm.content_item_id) <> 4
+        )
+        and (
+          select count(distinct gm.content_item_id)
+          from connection_board_groups cbg
+          join connection_group_members gm on gm.group_id = cbg.group_id
+          join connection_groups cg on cg.id = cbg.group_id
+          join content_items ci on ci.id = gm.content_item_id
+          where cbg.board_id = b.id
+            and cg.content_release_id = b.content_release_id
+            and cg.retired_at is null
+            and btrim(cg.label) <> ''
+            and ci.content_release_id = b.content_release_id
+            and ci.kind = 'term_definition'
+            and ci.reviewed_at is not null
+            and ci.retired_at is null
+            and ci.term is not null and btrim(ci.term) <> ''
+        ) = 16
+        and not exists (
+          select 1 from connection_board_groups cbg
+          join connection_groups cg on cg.id = cbg.group_id
           join connection_group_members gm on gm.group_id = cbg.group_id
           join content_items ci on ci.id = gm.content_item_id
           where cbg.board_id = b.id
-            and (ci.retired_at is not null or ci.reviewed_at is null
-              or ci.content_release_id is distinct from b.content_release_id)
+            and (cg.content_release_id is distinct from b.content_release_id
+              or cg.retired_at is not null
+              or cg.label is null or btrim(cg.label) = ''
+              or ci.content_release_id is distinct from b.content_release_id
+              or ci.kind <> 'term_definition'
+              or ci.retired_at is not null
+              or ci.reviewed_at is null
+              or ci.term is null or btrim(ci.term) = '')
         )
     `) as EligibleConnectionsBoard[]
   } catch (err) {

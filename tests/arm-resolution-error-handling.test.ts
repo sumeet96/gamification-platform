@@ -105,11 +105,23 @@ test('/api/auth/me imports and calls getCurrentStudentArmResult, not the plain g
 test('/api/auth/me returns a 500 on an arm lookup error, never a 200 with arm: null', () => {
   assert.match(
     meSrc,
-    /if \(!armResult\.ok\) \{[\s\S]*?return NextResponse\.json\(\{ ok: false, error: 'lookup failed' \}, \{ status: 500 \}\)/,
+    /if \(!armResult\.ok\) \{[\s\S]*?return authMeResponse\(\{ ok: false, error: 'lookup failed' \}, 500\)/,
     `${ME_ROUTE} must return 500 { ok: false, error: 'lookup failed' } when getCurrentStudentArmResult ` +
       `reports { ok: false } -- the same shape the route already returns for every other lookup failure, ` +
       `restoring the 401-vs-500 distinction commit 49caa89 deleted the comment for`
   )
+})
+
+test('/api/auth/me responses are private and never cached across login or course changes', () => {
+  assert.match(
+    meSrc,
+    /Cache-Control', 'private, no-store, max-age=0'/,
+    `${ME_ROUTE} must prevent the browser and intermediaries from reusing another login's arm response`
+  )
+  assert.match(hookSrc, /fetch\('\/api\/auth\/me', \{ cache: 'no-store' \}\)/,
+    `${HOOK} must request the current server-owned enrollment arm without using the browser HTTP cache`)
+  assert.match(readFileSync('lib/game/game-context.tsx', 'utf8'), /fetch\('\/api\/auth\/me', \{ cache: 'no-store' \}\)/,
+    'GameProvider must not retain a cached student identity across account changes')
 })
 
 test('/api/auth/me still returns 200 with arm: null for a genuinely unenrolled (ok: true) student', () => {
@@ -125,7 +137,7 @@ test('/api/auth/me still returns 200 with arm: null for a genuinely unenrolled (
   )
   assert.match(
     meSrc,
-    /return NextResponse\.json\(\{ ok: true, id: current\.id, name: rows\[0\]\.name, arm \}\)/,
+    /return authMeResponse\(\{ ok: true, id: current\.id, name: rows\[0\]\.name, arm \}\)/,
     `${ME_ROUTE} must keep returning 200 { ok: true, ..., arm } for the resolved (possibly null) case`
   )
 })

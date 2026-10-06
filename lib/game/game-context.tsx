@@ -68,7 +68,7 @@ const STORAGE_KEY = 'alg.session.v1'
 // app/api/events/route.ts), never trusted as the identity written to the DB.
 async function fetchStudentId(): Promise<string | null> {
   try {
-    const res = await fetch('/api/auth/me')
+    const res = await fetch('/api/auth/me', { cache: 'no-store' })
     if (!res.ok) return null
     const data = await res.json().catch(() => null)
     return data?.ok && typeof data.id === 'string' ? data.id : null

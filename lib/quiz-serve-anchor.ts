@@ -120,7 +120,9 @@ export async function issueQuizServeAnchor(
         select ci.id,
                ci.content_release_id,
                ci.answer,
-               jsonb_array_length(ci.options) as option_count,
+               case when jsonb_typeof(ci.options) = 'array'
+                 then jsonb_array_length(ci.options)
+                 else null end as option_count,
                ci.difficulty
         from courses c
         join content_releases cr
@@ -135,12 +137,25 @@ export async function issueQuizServeAnchor(
         where c.id = ${params.courseId}::bigint
           and ci.id = ${params.itemId}
           and ci.kind = 'mcq'
-          and jsonb_typeof(ci.options) = 'array'
-          and jsonb_array_length(ci.options) > 0
-          and ci.answer >= 0
-          and ci.answer < jsonb_array_length(ci.options)
           and ci.reviewed_at is not null
           and ci.retired_at is null
+          and btrim(ci.id) <> ''
+          and ci.stem is not null and btrim(ci.stem) <> ''
+          and case when jsonb_typeof(ci.options) = 'array' then
+            jsonb_array_length(ci.options) >= 2
+            and ci.answer >= 0
+            and ci.answer < jsonb_array_length(ci.options)
+            and (
+              select count(*) = jsonb_array_length(ci.options)
+                and count(*) filter (
+                  where jsonb_typeof(option_value.value) = 'string'
+                    and btrim(option_value.value #>> '{}') <> ''
+                ) = jsonb_array_length(ci.options)
+                and count(distinct option_value.value #>> '{}') = jsonb_array_length(ci.options)
+              from jsonb_array_elements(case when jsonb_typeof(ci.options) = 'array'
+                then ci.options else '[]'::jsonb end) as option_value(value)
+            )
+          else false end
       ), inserted as (
         insert into quiz_serve_anchors (
           nonce, student_id, course_id, content_item_id, game_type,

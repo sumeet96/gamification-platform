@@ -13,6 +13,8 @@ import {
   type WordTokenAnchor,
 } from '@/lib/games/word-token-anchor'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
+import { gameUnavailable, getCourseGameAvailability } from '@/lib/content/game-availability'
+import { hasServeSafeWordDistractors } from '@/lib/content/word-candidate-validation'
 
 // GameType carried in the token payload and written to events.game_type --
 // see WORD_GAME_TYPE's sibling constant in app/api/word/answer/route.ts
@@ -340,6 +342,10 @@ export async function GET(req: Request) {
   const recovery = await resumeOrClosePending()
   if (recovery) return recovery
 
+  const availability = await getCourseGameAvailability(sql, courseId)
+  if (!availability) return serviceUnavailable()
+  if (!availability.games['choose-word'].available) return gameUnavailable()
+
   // The treatment window is fixed at serve time from the enrolled arm. A
   // lookup failure cannot silently turn a time-tight serve into an untimed
   // one, so refuse to issue a marker until the arm can be resolved.
@@ -366,7 +372,31 @@ export async function GET(req: Request) {
               and ci.content_release_id = c.active_content_release_id
               and ci.term is not null and trim(ci.term) <> ''
               and ci.clue is not null and trim(ci.clue) <> ''
-              and jsonb_array_length(ci.distractors) >= 3
+              -- Never call jsonb_array_length or jsonb_array_elements on a
+              -- non-array: a malformed reviewed row must be ineligible, not
+              -- turn the whole student pool into a retryable outage. The
+              -- first three values are exactly the values itemOptions() can
+              -- render, so their type/blank/distinct/term checks mirror the
+              -- response validator and the release-ready contract.
+              and case when jsonb_typeof(ci.distractors) = 'array' then
+                jsonb_array_length(ci.distractors) >= 3
+                and not exists (
+                  select 1
+                  from jsonb_array_elements(case when jsonb_typeof(ci.distractors) = 'array'
+                    then ci.distractors else '[]'::jsonb end) with ordinality as d(value, ordinal)
+                  where ordinal <= 3 and (
+                    jsonb_typeof(value) <> 'string'
+                    or btrim(value #>> '{}') = ''
+                    or value #>> '{}' = ci.term
+                  )
+                )
+                and (
+                  select count(distinct value #>> '{}')
+                  from jsonb_array_elements(case when jsonb_typeof(ci.distractors) = 'array'
+                    then ci.distractors else '[]'::jsonb end) with ordinality as d(value, ordinal)
+                  where ordinal <= 3
+                ) = 3
+              else false end
               and ci.retired_at is null
               and ci.reviewed_at is not null
               and ci.recipe is distinct from 'connections-tile-v1'
@@ -411,13 +441,12 @@ export async function GET(req: Request) {
     ])
 
     if (!rows) return serviceUnavailable()
-    allRows = rows.map((r) => ({
-      id: r.id,
-      clue: r.clue,
-      term: r.term,
-      distractors: Array.isArray(r.distractors) ? (r.distractors as string[]) : [],
-      difficulty: r.difficulty,
-    }))
+    // SQL is the primary exclusion boundary. Keep a local type guard too so
+    // a driver/result-shape anomaly cannot turn a malformed reviewed row into
+    // an invalid response payload or a four-option answer-key inconsistency.
+    allRows = rows.flatMap((r) => hasServeSafeWordDistractors(r.term, r.distractors)
+      ? [{ id: r.id, clue: r.clue, term: r.term, distractors: r.distractors, difficulty: r.difficulty }]
+      : [])
 
     if (!served) return serviceUnavailable()
     lastSeen = new Map(served.map((r) => [r.content_item_id, new Date(r.last_seen).getTime()]))

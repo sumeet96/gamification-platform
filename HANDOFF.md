@@ -4220,3 +4220,22 @@ Addresses user requests to seal points-farming loopholes across games, correct o
    - 891/891 full test suite passing (`npm test`).
    - Standalone TypeScript clean (`npx tsc --noEmit`).
 
+## 76. Partial-game release publication and professor's timer report (7 Oct 2026)
+
+The user authorized replacing the all-games publication gate with partial-game publication after the professor reported that an incomplete Connections game blocked publication of other playable games. Code and migration 054 are prepared locally; no migration, production database write, deployment or commit was performed.
+
+1. **Publication model**:
+   - `db/054_partial_release_publication.sql` replaces the pointer guard and publication function. Publication recomputes readiness under the existing authoring locks and writes exactly six immutable status rows (`ready` or `blocked`) before marking the release published, swapping the one active pointer and retiring the prior release in the same transaction.
+   - The two Quiz modes must be paired. At least one timer-sensitive game must be ready among Quiz, Match, Choose Word and Crossword; Connections may be blocked and cannot be the only ready activity. The two-source minimum and Crossword per-source caps remain.
+   - Instructor preview uses the same MCQ answer/render checks, one-subject Match pool, Word distractor rule, and board readiness constraints. Published releases read their immutable manifest.
+   - Student dashboard disables fresh starts for blocked/unresolved games. Serving APIs apply the active manifest before new starts, but recover previously issued anchors/board attempts first. The quiz tile preserves the saved normal/rapid mode. Match's candidate cache is keyed by the active release.
+
+2. **Student timer report diagnosis**:
+   - Enrollment assigns `time-tight` or `time-off` atomically; there is no intended delayed activation. Quiz, Match, Choose Word and Crossword derive timing from the server-resolved enrollment. Connections intentionally has no timer. Source trace found no timer delay mechanism.
+   - The client reads `/api/auth/me` once per mounted hook. The route previously did not set explicit cache headers and the browser fetches used default caching. The change sets `Cache-Control: private, no-store, max-age=0` on all responses and requests `/api/auth/me` with `cache: 'no-store'` from both identity consumers. This addresses a plausible stale identity/arm response, but does not establish the live incident's cause.
+   - No affected student account was used and no production browser/session trace was available. Confirm the incident by comparing the same student's active course, `/api/auth/me` arm, and game serve `timeLimit` (or board time field) on first play and after re-login. The assigned arm should remain identical for that enrollment; a null timer in Connections is expected.
+
+3. **Verification and limits**:
+   - `npm test`: 913/913 passed after readiness/serving alignment. `npx tsc --noEmit` and `git diff --check` passed. Independent security review retracted the stored-ordinal concern after tracing the emitted 1-based clue number; the route's entry-kind and orthogonal-bound filters were added. No concrete security finding remained in the latest pass at checkpoint time.
+   - `node --env-file=.env.local scripts/check-isolation.mjs` confirms this checkout targets Neon `main`, the production line. Therefore migration 054 was not applied. Local PostgreSQL tooling is unavailable; the migration documents required read-only preflight and rollback-only capability/rejection probes on an isolated branch.
+   - Authenticated UI walkthrough and SQL execution remain unverified. Preserve the currently uncommitted AI-evaluation documentation changes in the working tree; they predate this task.

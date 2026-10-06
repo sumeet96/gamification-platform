@@ -10,6 +10,7 @@ import { getGame } from '@/lib/games/registry'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
 import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt, loadLatestBoardAttemptProgress, type CrosswordAttemptScoringSnapshot } from '@/lib/games/board-attempt'
 import { expireBoardAttempt } from '@/lib/games/expire-board-attempt'
+import { gameUnavailable, getCourseGameAvailability } from '@/lib/content/game-availability'
 
 async function loadServerElapsedMs(sql: NonNullable<ReturnType<typeof getSql>>, attemptId: string): Promise<number | null> {
   try {
@@ -161,6 +162,11 @@ export async function GET(req: Request) {
       boardOrdinal: openAttempt.boardOrdinal, createdByRequest: false, isPracticeMode,
     })
   }
+
+  const availability = await getCourseGameAvailability(sql, courseId)
+  if (!availability) return serviceUnavailable()
+  if (!availability.games.crossword.available) return gameUnavailable()
+
   let allBoardRows: Array<{ id: string; subject: string; width: number; height: number }>
   try {
     allBoardRows = (await sql`
@@ -169,12 +175,52 @@ export async function GET(req: Request) {
       where retired_at is null
         and course_id = ${courseId}
         and b.content_release_id = (select active_content_release_id from courses where id = ${courseId})
-        and not exists (
-          select 1 from crossword_entries ce
+        and b.width > 0 and b.height > 0
+        and (select count(*) from crossword_entries ce where ce.board_id = b.id) >= 6
+        and (
+          select count(distinct ci.source_id)
+          from crossword_entries ce
           join content_items ci on ci.id = ce.content_item_id
           where ce.board_id = b.id
-            and (ci.retired_at is not null or ci.reviewed_at is null
-              or ci.content_release_id is distinct from b.content_release_id)
+            and ci.content_release_id = b.content_release_id
+            and ci.reviewed_at is not null and ci.retired_at is null
+        ) >= 2
+        and (
+          select count(distinct ce.content_item_id) = count(*)
+          from crossword_entries ce
+          where ce.board_id = b.id
+        )
+        and not exists (
+          select 1
+          from crossword_entries ce
+          join content_items ci on ci.id = ce.content_item_id
+          where ce.board_id = b.id
+          group by ci.source_id
+          having count(*) > case cardinality((
+            select cr.selected_source_ids
+            from content_releases cr
+            where cr.id = b.content_release_id
+          ))
+            when 2 then 10
+            when 3 then 7
+            else 6
+          end
+        )
+        and not exists (
+          select 1 from crossword_entries ce
+          left join content_items ci on ci.id = ce.content_item_id
+          where ce.board_id = b.id
+            and (ci.id is null
+              or ci.retired_at is not null
+              or ci.reviewed_at is null
+              or ci.content_release_id is distinct from b.content_release_id
+              or ci.kind is distinct from 'term_definition'
+              or ce.clue is null or btrim(ce.clue) = ''
+              or ce.fragment is null or btrim(ce.fragment) = ''
+              or ce.x < 0 or ce.x >= b.width or ce.y < 0 or ce.y >= b.height
+              or ce.direction not in ('H', 'V')
+              or (ce.direction = 'H' and ce.x + char_length(ce.fragment) > b.width)
+              or (ce.direction = 'V' and ce.y + char_length(ce.fragment) > b.height))
         )
     `) as typeof allBoardRows
   } catch (err) {

@@ -483,6 +483,12 @@ where this session's misses actually lived.
 
 ### 2.1 Decided and built (verified working)
 
+- **Partial selected-release publication — implemented locally 7 Oct 2026, not yet database-applied
+  or deployed.** Supersedes the all-games publication gate with six immutable ready/blocked rows,
+  paired Quiz statuses, and at least one timer-sensitive ready game. Student new-start routes and
+  dashboard honor per-game availability while preserving old attempts. `db/054` still needs isolated
+  rollback-only capability/rejection probes and a read-only preflight before any apply; no live
+  artifact walkthrough has verified this change. See `DECISIONS.md` and `HANDOFF.md` §76.
 - Serving failure recovery (10 Sep 2026): all five serving routes distinguish retryable
   infrastructure failure (503) from established content shortage (409); clients reject
   malformed success payloads. Quiz retries before round start; Word retries within the
@@ -502,6 +508,11 @@ where this session's misses actually lived.
 - Front end: "Aurora glass" visual language.
 
 ### 2.2 Decided, specced, not built
+
+- **AI content evaluation research — scoped 29 Sep 2026, not run.** Compare existing checks with
+  source-grounded AI review using human labels, capability controls, held-out cases and good-content
+  retention. [Charter](experiments/2026-09-29_ai-content-evaluation.md). This is a bounded content-quality
+  study; it does not change the timer experiment or authorise automatic content approval.
 
 - Per-window generator — full spec at `docs/architecture/generator-spec.md`.
 - `db/003` question provenance (`slide`, `generator_model`).

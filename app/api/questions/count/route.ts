@@ -1,6 +1,8 @@
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { QUESTIONS } from '@/lib/game/questions'
+import { gameUnavailable, getCourseGameAvailability } from '@/lib/content/game-availability'
+import { serviceUnavailable } from '@/lib/http/service-unavailable'
 
 // GET /api/questions/count -- how many MCQs this student's course can actually serve.
 //
@@ -25,6 +27,8 @@ import { QUESTIONS } from '@/lib/game/questions'
 //     and s.course_id = <course resolved server-side>
 //     and ci.retired_at is null        -- db/009, soft-withdrawn items
 //     and ci.reviewed_at is not null   -- approval gating, DECISIONS.md 17 Aug 2026
+//     and the JSON options / server-only answer range satisfy the quiz serve
+//         payload contract
 //
 // Course scoping joins content_items.source_id -> sources.course_id rather than
 // trusting content_items.subject, for the same reason the serving route does: an
@@ -38,16 +42,22 @@ export async function GET() {
     return Response.json({ ok: true, count: QUESTIONS.length, source: 'seed' })
   }
 
-  const courseId = await getCurrentStudentCourseId()
-  if (!courseId) {
+  const course = await resolveCurrentStudentCourseId()
+  if (!course.ok) {
     // Fail closed, exactly as the serving route does. A student whose course cannot
     // be resolved will be refused questions, so the honest count is zero -- not the
     // unscoped pool size, which would promise another course's content.
-    console.warn('questions/count: could not resolve a course for this student, reporting zero')
-    return Response.json({ ok: true, count: 0, source: 'db' })
+    if (course.reason === 'error') return serviceUnavailable()
+    console.warn('questions/count: could not resolve a course for this student, refusing a new quiz start')
+    return gameUnavailable()
   }
+  const courseId = course.courseId
 
   try {
+    const availability = await getCourseGameAvailability(sql, courseId)
+    if (!availability) return serviceUnavailable()
+    if (!availability.games.quiz.available) return gameUnavailable()
+
     const rows = (await sql`
       select count(*)::int as n
       from content_items ci
@@ -56,12 +66,29 @@ export async function GET() {
       where ci.kind = 'mcq' and s.course_id = ${courseId}
         and ci.content_release_id = c.active_content_release_id
         and ci.retired_at is null and ci.reviewed_at is not null
+        and btrim(ci.id) <> ''
+        and ci.stem is not null and btrim(ci.stem) <> ''
+        and case when jsonb_typeof(ci.options) = 'array' then
+          jsonb_array_length(ci.options) >= 2
+          and ci.answer >= 0
+          and ci.answer < jsonb_array_length(ci.options)
+          and (
+            select count(*) = jsonb_array_length(ci.options)
+              and count(*) filter (
+                where jsonb_typeof(option_value.value) = 'string'
+                  and btrim(option_value.value #>> '{}') <> ''
+              ) = jsonb_array_length(ci.options)
+              and count(distinct option_value.value #>> '{}') = jsonb_array_length(ci.options)
+            from jsonb_array_elements(case when jsonb_typeof(ci.options) = 'array'
+              then ci.options else '[]'::jsonb end) as option_value(value)
+          )
+        else false end
     `) as Array<{ n: number }>
     return Response.json({ ok: true, count: rows[0]?.n ?? 0, source: 'db' })
   } catch (err) {
     // Loud, never a bare catch: a silent failure here makes the setup screen fall
     // back to the nominal number, which is the wrong-promise bug returning quietly.
     console.error('questions/count: count query failed', err)
-    return Response.json({ ok: false, error: 'count unavailable' }, { status: 500 })
+    return serviceUnavailable()
   }
 }

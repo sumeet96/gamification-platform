@@ -9,6 +9,7 @@ import { expireBoardAttempt } from '@/lib/games/expire-board-attempt'
 import { getGame, type BoardPoints } from '@/lib/games/registry'
 import { resolveArmLever, resolveArmTimeDose } from '@/lib/game/experimental-arm'
 import { resolveRoundTimeLimit } from '@/lib/game/round-lever'
+import { gameUnavailable, getCourseGameAvailability } from '@/lib/content/game-availability'
 
 // GET /api/match/board -- serves one match-the-following board (package A1).
 //
@@ -85,6 +86,7 @@ import { resolveRoundTimeLimit } from '@/lib/game/round-lever'
 type MatchEligibleRow = EligibleRow & { variants: string[] }
 interface CachedMatchItems {
   courseId: string
+  releaseId: string
   timestamp: number
   rows: MatchEligibleRow[]
 }
@@ -135,10 +137,7 @@ export async function GET(req: Request) {
   // subject-grouping in selectBoard (lib/games/match-board-select.ts) is
   // untouched -- a course-scoped pool can still contain rows from more than
   // one `subject` string, and a board must still never span two of them.
-  const [course, armResult] = await Promise.all([
-    resolveCurrentStudentCourseId(),
-    getCurrentStudentArmResult(),
-  ])
+  const course = await resolveCurrentStudentCourseId()
   if (!course.ok) {
     if (course.reason === 'error') return serviceUnavailable()
     if (course.reason === 'no-session') {
@@ -150,15 +149,6 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: 'not enough term items' }, { status: 409 })
   }
   const courseId = course.courseId
-  if (!armResult.ok) return serviceUnavailable()
-  const effectiveLever = resolveArmLever(armResult.arm)
-  // A Match board has one server-owned attempt. Its timer is fixed at serve
-  // time from the enrollment arm, never reconstructed from client-controlled
-  // session/round telemetry. A new session id must not buy a fresh clock.
-  const timeLimit = effectiveLever === 'time'
-    ? resolveRoundTimeLimit(effectiveLever, resolveArmTimeDose(armResult.arm), [], 'board')
-    : null
-
   // An existing live attempt wins before any pool query. Its immutable
   // snapshot remains replayable even if approval or retirement changed after
   // serve; a rotated client session/round cannot create another open board.
@@ -214,6 +204,25 @@ export async function GET(req: Request) {
     })
   }
 
+  const availability = await getCourseGameAvailability(sql, courseId)
+  if (!availability) return serviceUnavailable()
+  if (!availability.games.match.available) return gameUnavailable()
+  const activeReleaseId = availability.activeReleaseId
+  // A ready game status is release-owned, so an available Match start must
+  // have the matching published active release. Keep this explicit both for
+  // the cache key and to fail closed on a malformed status read.
+  if (!activeReleaseId) return gameUnavailable()
+
+  const armResult = await getCurrentStudentArmResult()
+  if (!armResult.ok) return serviceUnavailable()
+  const effectiveLever = resolveArmLever(armResult.arm)
+  // A Match board has one server-owned attempt. Its timer is fixed at serve
+  // time from the enrollment arm, never reconstructed from client-controlled
+  // session/round telemetry. A new session id must not buy a fresh clock.
+  const timeLimit = effectiveLever === 'time'
+    ? resolveRoundTimeLimit(effectiveLever, resolveArmTimeDose(armResult.arm), [], 'board')
+    : null
+
   // `retired_at is null` (db/009_add_item_retirement.sql) excludes soft-
   // withdrawn items -- e.g. chart-caption rows that are not real
   // term/definition pairs. The row is never deleted (events may already
@@ -244,6 +253,7 @@ export async function GET(req: Request) {
         if (
           matchCandidatesCache &&
           matchCandidatesCache.courseId === courseId &&
+          matchCandidatesCache.releaseId === activeReleaseId &&
           now - matchCandidatesCache.timestamp < MATCH_CACHE_TTL_MS
         ) {
           return matchCandidatesCache.rows
@@ -262,7 +272,7 @@ export async function GET(req: Request) {
             and ci.reviewed_at is not null
             and ci.recipe is distinct from 'connections-tile-v1'
         `) as MatchEligibleRow[]
-        matchCandidatesCache = { courseId, timestamp: now, rows: freshRows }
+        matchCandidatesCache = { courseId, releaseId: activeReleaseId, timestamp: now, rows: freshRows }
         return freshRows
       })(),
       (async () => {

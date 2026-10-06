@@ -10,6 +10,7 @@ export interface GameTileProps {
   enabled: boolean
   href: string
   blurb?: string
+  unavailableMessage?: string
 }
 
 const PRIMITIVE_LABEL: Record<GamePrimitive, string> = {
@@ -20,7 +21,7 @@ const PRIMITIVE_LABEL: Record<GamePrimitive, string> = {
 /** One game tile for the dashboard grid. Locked (enabled=false) tiles render
  *  dimmed with a "Coming soon" badge and are deliberately a <div>, not a <Link> —
  *  they must never be clickable. Unlocked tiles link straight to `href`. */
-export default function GameTile({ id, displayName, primitive, enabled, href, blurb }: GameTileProps) {
+export default function GameTile({ id, displayName, primitive, enabled, href, blurb, unavailableMessage }: GameTileProps) {
   const primitiveLabel = PRIMITIVE_LABEL[primitive]
 
   if (!enabled) {
@@ -31,11 +32,11 @@ export default function GameTile({ id, displayName, primitive, enabled, href, bl
         className="relative rounded-2xl border border-slate-700/50 bg-slate-800/30 p-6 opacity-50 cursor-not-allowed select-none"
       >
         <span className="absolute top-4 right-4 rounded-full bg-slate-700/60 px-3 py-1 text-[10px] font-black uppercase tracking-wider text-slate-300 flex items-center gap-1">
-          <Lock className="w-3 h-3" /> Coming soon
+          <Lock className="w-3 h-3" /> {unavailableMessage ?? 'Coming soon'}
         </span>
         <p className="text-slate-500 text-xs uppercase font-semibold mb-2">{primitiveLabel}</p>
         <h3 className="font-black text-slate-400 text-lg mb-1">{displayName}</h3>
-        {blurb && <p className="text-slate-600 text-sm">{blurb}</p>}
+        {(blurb ?? unavailableMessage) && <p className="text-slate-600 text-sm">{blurb ?? unavailableMessage}</p>}
       </div>
     )
   }

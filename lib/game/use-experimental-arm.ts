@@ -80,7 +80,7 @@ export function useExperimentalArm(): ArmResolution {
     async function resolveWithRetry() {
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         try {
-          const res = await fetch('/api/auth/me')
+          const res = await fetch('/api/auth/me', { cache: 'no-store' })
           if (res.ok) {
             const data = await res.json()
             if (cancelled) return

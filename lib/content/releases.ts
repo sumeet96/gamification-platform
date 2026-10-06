@@ -4,6 +4,13 @@ import { getSql } from '@/lib/db/client'
 import { BOARD_SIZE as MATCH_BOARD_SIZE } from '@/lib/games/match'
 
 export const RELEASE_GAMES = ['quiz-normal', 'quiz-rapid', 'match', 'choose-word', 'connections', 'crossword'] as const
+type ReleaseGame = typeof RELEASE_GAMES[number]
+type PublishedGameStatus = 'ready' | 'blocked'
+
+// Connections may be published as blocked, but cannot be the only available
+// activity. The two quiz modes stay separate for serving yet one conceptual
+// game for this publication rule.
+const TIMER_SENSITIVE_GAMES: readonly ReleaseGame[] = ['quiz-normal', 'quiz-rapid', 'match', 'choose-word', 'crossword']
 
 function iso(value: string | Date | null): string | null {
   return value ? new Date(value).toISOString() : null
@@ -133,31 +140,85 @@ export async function getInstructorAuthoringRelease(courseId: number, instructor
   return row ? String(row.id) : null
 }
 
-type Readiness = { mcq: number; matchTerms: number; wordTerms: number; connections: number; crossword: number }
+type Readiness = {
+  mcqReviewed: number
+  mcqPlayable: number
+  matchPlayable: number
+  wordTerms: number
+  connections: number
+  crossword: number
+}
 
 /** Recomputes readiness from reviewed rows and viable release-owned boards.
  * Pipeline status is useful for the UI, but is never publication authority. */
-async function readReadiness(sql: NonNullable<ReturnType<typeof getSql>>, releaseId: string): Promise<Readiness> {
+async function readReadiness(sql: NonNullable<ReturnType<typeof getSql>>, courseId: number, releaseId: string): Promise<Readiness> {
   const [counts] = await sql`
-    select count(*) filter (where kind = 'mcq')::int as mcq,
-      count(*) filter (where kind = 'term_definition'
-        and recipe is distinct from 'connections-tile-v1'
-        and term is not null and trim(term) <> '' and clue is not null and trim(clue) <> '')::int as "matchTerms",
-      count(*) filter (where kind = 'term_definition'
+    select count(*) filter (where ci.kind = 'mcq'
+        and s.course_id = ${courseId}
+        and ci.reviewed_at is not null and ci.retired_at is null)::int as "mcqReviewed",
+      count(*) filter (where ci.kind = 'mcq'
+        and s.course_id = ${courseId}
+        and ci.reviewed_at is not null and ci.retired_at is null
+        and btrim(ci.id) <> ''
+        and ci.stem is not null and trim(ci.stem) <> ''
+        and case when jsonb_typeof(ci.options) = 'array' then
+          jsonb_array_length(ci.options) >= 2
+          and ci.answer >= 0
+          and ci.answer < jsonb_array_length(ci.options)
+          and not exists (
+            select 1 from jsonb_array_elements(
+              case when jsonb_typeof(ci.options) = 'array' then ci.options else '[]'::jsonb end
+            ) as option_value(value)
+            where jsonb_typeof(option_value.value) <> 'string'
+              or btrim(option_value.value #>> '{}') = ''
+          )
+          and (select count(distinct option_value.value #>> '{}') = jsonb_array_length(ci.options)
+            from jsonb_array_elements(
+              case when jsonb_typeof(ci.options) = 'array' then ci.options else '[]'::jsonb end
+            ) as option_value(value))
+        else false end)::int as "mcqPlayable",
+      count(*) filter (where ci.kind = 'term_definition'
+        and s.course_id = ${courseId}
         and recipe is distinct from 'connections-tile-v1'
         and term is not null and trim(term) <> '' and clue is not null and trim(clue) <> ''
-        and jsonb_array_length(distractors) >= 3)::int as "wordTerms"
-    from content_items
-    where content_release_id = ${releaseId} and reviewed_at is not null and retired_at is null
+        and case when jsonb_typeof(distractors) = 'array'
+          then jsonb_array_length(distractors) >= 3
+            and (select count(*) = 3
+              and count(*) filter (where jsonb_typeof(d.value) = 'string' and btrim(d.value #>> '{}') <> '') = 3
+              and count(distinct d.value #>> '{}') = 3
+              and count(*) filter (where d.value #>> '{}' = ci.term) = 0
+              from jsonb_array_elements(
+                case when jsonb_typeof(distractors) = 'array' then distractors else '[]'::jsonb end
+              ) with ordinality as d(value, ordinal)
+              where d.ordinal <= 3)
+          else false
+        end)::int as "wordTerms"
+    from content_items ci join sources s on s.id = ci.source_id
+    where ci.content_release_id = ${releaseId} and ci.reviewed_at is not null and ci.retired_at is null
+  `
+  const [matchPool] = await sql`
+    select coalesce(max(subject_pool.item_count), 0)::int as "matchPlayable"
+    from (
+      select ci.subject, count(*)::int as item_count
+      from content_items ci join sources s on s.id = ci.source_id
+      where ci.content_release_id = ${releaseId}
+        and ci.kind = 'term_definition' and s.course_id = ${courseId}
+        and ci.recipe is distinct from 'connections-tile-v1'
+        and ci.term is not null and trim(ci.term) <> ''
+        and ci.clue is not null and trim(ci.clue) <> ''
+        and ci.reviewed_at is not null and ci.retired_at is null
+      group by ci.subject
+    ) subject_pool
   `
   const [boards] = await sql`
     select
       (select count(*)::int from connection_boards b
-       where b.content_release_id = ${releaseId} and b.retired_at is null
+       where b.content_release_id = ${releaseId} and b.course_id = ${courseId} and b.retired_at is null
          and (select count(distinct gm.content_item_id) from connection_board_groups bg
               join connection_group_members gm on gm.group_id = bg.group_id
               join content_items ci on ci.id = gm.content_item_id
               where bg.board_id = b.id and ci.content_release_id = ${releaseId}
+                and ci.kind = 'term_definition' and ci.term is not null and btrim(ci.term) <> ''
                 and ci.reviewed_at is not null and ci.retired_at is null) = 16
          and (select count(*) from connection_board_groups where board_id = b.id) = 4
          and not exists (
@@ -173,24 +234,44 @@ async function readReadiness(sql: NonNullable<ReturnType<typeof getSql>>, releas
            where bg.board_id = b.id and (cg.content_release_id is distinct from ${releaseId}
              or cg.retired_at is not null or cg.label is null or trim(cg.label) = ''
              or ci.content_release_id is distinct from ${releaseId}
+             or ci.kind <> 'term_definition' or ci.term is null or btrim(ci.term) = ''
              or ci.reviewed_at is null or ci.retired_at is not null)
          )
       ) as connections,
       (select count(*)::int from crossword_boards b
        join content_releases r on r.id = b.content_release_id
-       where b.content_release_id = ${releaseId} and b.retired_at is null
+       where b.content_release_id = ${releaseId} and b.course_id = ${courseId} and b.retired_at is null
+         and b.width > 0 and b.height > 0
          and (select count(*) from crossword_entries ce
               join content_items ci on ci.id = ce.content_item_id
               where ce.board_id = b.id and ci.content_release_id = ${releaseId}
+                and btrim(ce.clue) <> '' and btrim(ce.fragment) <> ''
+                and ci.kind = 'term_definition'
                 and ci.reviewed_at is not null and ci.retired_at is null) >= 6
          and (select count(distinct ci.source_id) from crossword_entries ce
               join content_items ci on ci.id = ce.content_item_id
               where ce.board_id = b.id) >= 2
          and not exists (
            select 1 from crossword_entries ce
+           left join content_items ci on ci.id = ce.content_item_id
+           where ce.board_id = b.id and (ci.id is null
+             or ci.content_release_id is distinct from ${releaseId}
+             or ci.kind <> 'term_definition'
+             or btrim(ce.clue) = '' or btrim(ce.fragment) = ''
+             or ci.reviewed_at is null or ci.retired_at is not null
+             or ce.x < 0 or ce.y < 0 or ce.direction not in ('H', 'V')
+             or (ce.direction = 'H' and (ce.y >= b.height or ce.x + char_length(ce.fragment) > b.width))
+             or (ce.direction = 'V' and (ce.x >= b.width or ce.y + char_length(ce.fragment) > b.height)))
+         )
+         and (select count(*) = count(distinct ce.content_item_id)
+                and count(*) = count(distinct ce.ordinal)
+              from crossword_entries ce where ce.board_id = b.id)
+         and not exists (
+           select 1 from crossword_entries ce
            join content_items ci on ci.id = ce.content_item_id
-           where ce.board_id = b.id and (ci.content_release_id is distinct from ${releaseId}
-             or ci.reviewed_at is null or ci.retired_at is not null)
+           where ce.board_id = b.id group by ci.source_id
+           having count(*) > case cardinality(r.selected_source_ids)
+             when 2 then 10 when 3 then 7 else 6 end
          )
          and not exists (
            select 1 from crossword_entries ce
@@ -201,19 +282,32 @@ async function readReadiness(sql: NonNullable<ReturnType<typeof getSql>>, releas
          )
       ) as crossword
   `
-  return { mcq: Number(counts?.mcq ?? 0), matchTerms: Number(counts?.matchTerms ?? 0),
-    wordTerms: Number(counts?.wordTerms ?? 0),
+  return { mcqReviewed: Number(counts?.mcqReviewed ?? 0), mcqPlayable: Number(counts?.mcqPlayable ?? 0),
+    matchPlayable: Number(matchPool?.matchPlayable ?? 0), wordTerms: Number(counts?.wordTerms ?? 0),
     connections: Number(boards?.connections ?? 0), crossword: Number(boards?.crossword ?? 0) }
 }
 
 function playableGames(readiness: Readiness): string[] {
   return [
-    ...(readiness.mcq >= 1 ? ['quiz-normal', 'quiz-rapid'] : []),
-    ...(readiness.matchTerms >= MATCH_BOARD_SIZE ? ['match'] : []),
+    ...(readiness.mcqPlayable >= 1 && readiness.mcqPlayable === readiness.mcqReviewed ? ['quiz-normal', 'quiz-rapid'] : []),
+    ...(readiness.matchPlayable >= MATCH_BOARD_SIZE ? ['match'] : []),
     ...(readiness.wordTerms >= 1 ? ['choose-word'] : []),
     ...(readiness.connections >= 1 ? ['connections'] : []),
     ...(readiness.crossword >= 1 ? ['crossword'] : []),
   ]
+}
+
+function candidateGameStatuses(readiness: Readiness): Map<ReleaseGame, PublishedGameStatus> {
+  const playable = new Set(playableGames(readiness))
+  return new Map(RELEASE_GAMES.map((game) => [game, playable.has(game) ? 'ready' : 'blocked']))
+}
+
+function isPartialPublicationCandidate(statuses: Map<ReleaseGame, PublishedGameStatus>, selectedSourceCount: number) {
+  if (selectedSourceCount < 2) return false
+  const quizNormal = statuses.get('quiz-normal')
+  const quizRapid = statuses.get('quiz-rapid')
+  if (quizNormal === undefined || quizRapid === undefined || quizNormal !== quizRapid) return false
+  return TIMER_SENSITIVE_GAMES.some((game) => statuses.get(game) === 'ready')
 }
 
 export async function getCourseReleaseOverview(courseId: number, instructorId: string) {
@@ -228,7 +322,7 @@ export async function getCourseReleaseOverview(courseId: number, instructorId: s
     group by s.id order by s.created_at desc
   `
   const releaseRows = await sql`
-    select r.id, r.status, r.created_at as "createdAt", r.selected_source_ids as "selectedSourceIds",
+    select r.id, r.status, r.created_at as "createdAt", r.published_at as "publishedAt", r.selected_source_ids as "selectedSourceIds",
       count(ci.id)::int as "generatedCount",
       count(ci.id) filter (where ci.reviewed_at is not null and ci.retired_at is null)::int as "reviewedCount"
     from content_releases r left join content_items ci on ci.content_release_id = r.id
@@ -237,22 +331,43 @@ export async function getCourseReleaseOverview(courseId: number, instructorId: s
   `
   const releases = await Promise.all(releaseRows.map(async (row) => {
     const releaseId = String(row.id)
-    const ready = await readReadiness(sql, releaseId)
-    const playable = playableGames(ready)
+    const ready = await readReadiness(sql, courseId, releaseId)
+    const previewStatuses = candidateGameStatuses(ready)
     const gameRows = await sql`
-      select game_type, generated_count, reviewed_count, playable_count
+      select game_type, status, generated_count, reviewed_count, playable_count
       from content_release_game_status where release_id = ${releaseId}
     `
     const gameMap = new Map(gameRows.map((game) => [String(game.game_type), game]))
+    // Candidate readiness is a server-derived preview. db/054 writes the
+    // immutable six-row ready/blocked manifest inside publication; every
+    // published release, including a retired one, must keep showing that
+    // historical manifest rather than its current retired content.
+    const isPublished = row.publishedAt != null
+    const hasValidPublishedManifest = isPublished
+      && gameRows.length === RELEASE_GAMES.length
+      && RELEASE_GAMES.every((game) => {
+        const status = String(gameMap.get(game)?.status ?? '')
+        return status === 'ready' || status === 'blocked'
+      })
+      && gameMap.get('quiz-normal')?.status === gameMap.get('quiz-rapid')?.status
+    const gameStatuses = new Map<ReleaseGame, PublishedGameStatus>(RELEASE_GAMES.map((game) => {
+      const publishedStatus = String(gameMap.get(game)?.status ?? '')
+      const status = hasValidPublishedManifest && (publishedStatus === 'ready' || publishedStatus === 'blocked')
+        ? publishedStatus
+        : isPublished ? 'blocked' : previewStatuses.get(game)!
+      return [game, status]
+    }))
+    const isPublishableCandidate = isPartialPublicationCandidate(gameStatuses, Array.isArray(row.selectedSourceIds) ? row.selectedSourceIds.length : 0)
     return {
       id: releaseId, status: String(row.status), createdAt: iso(row.createdAt as Date | string | null),
       selectedSourceIds: row.selectedSourceIds as string[],
       yieldByGame: RELEASE_GAMES.map((game) => ({ game,
         generated: Number(gameMap.get(game)?.generated_count ?? 0),
-        reviewed: Number(gameMap.get(game)?.reviewed_count ?? 0), playable: playable.includes(game) })),
+        reviewed: Number(gameMap.get(game)?.reviewed_count ?? 0),
+        status: gameStatuses.get(game)!, playable: gameStatuses.get(game) === 'ready' })),
       reviewSummary: `${row.reviewedCount} of ${row.generatedCount} items approved`,
-      playableGames: playable,
-      canPublish: ['review', 'ready'].includes(String(row.status)) && playable.length === RELEASE_GAMES.length
+      playableGames: RELEASE_GAMES.filter((game) => gameStatuses.get(game) === 'ready'),
+      canPublish: String(row.status) === 'review' && isPublishableCandidate
         && releaseId !== course.active_content_release_id,
     }
   }))

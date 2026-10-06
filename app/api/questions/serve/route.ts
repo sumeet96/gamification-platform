@@ -13,6 +13,7 @@ import {
   issueQuizServeAnchor,
   loadPendingQuizServeAnchor,
 } from '@/lib/quiz-serve-anchor'
+import { gameUnavailable, getCourseGameAvailability } from '@/lib/content/game-availability'
 
 // POST /api/questions/serve
 // Body itemId/gameType are requests, never scoring authority. In DB mode this
@@ -58,10 +59,7 @@ export async function POST(req: Request) {
   const student = await getCurrentStudent()
   if (!student) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
 
-  const [course, armResult] = await Promise.all([
-    resolveCurrentStudentCourseId(),
-    getCurrentStudentArmResult(),
-  ])
+  const course = await resolveCurrentStudentCourseId()
   if (!course.ok) {
     if (course.reason === 'error') return serviceUnavailable()
     if (course.reason === 'no-session') {
@@ -90,16 +88,6 @@ export async function POST(req: Request) {
   if (round === 'invalid') {
     return Response.json({ ok: false, error: 'invalid round' }, { status: 400 })
   }
-
-  if (!armResult.ok) return serviceUnavailable()
-  const lever = resolveArmLever(armResult.arm)
-  const timeDose = resolveArmTimeDose(armResult.arm)
-  // The timer study uses one fixed, server-derived per-item window. Deriving
-  // a streak from client-chosen session/round labels would let a student reset
-  // the clock by rotating those labels between serves.
-  const timeLimit = lever === 'time'
-    ? resolveRoundTimeLimit(lever, timeDose, [], 'item')
-    : null
 
   async function resumeOrClosePending(): Promise<Response | null> {
     // A refresh, a different requested item, or a changed client session must
@@ -130,6 +118,21 @@ export async function POST(req: Request) {
 
   const recovery = await resumeOrClosePending()
   if (recovery) return recovery
+
+  const availability = await getCourseGameAvailability(sql, courseId)
+  if (!availability) return serviceUnavailable()
+  if (!availability.games.quiz.available) return gameUnavailable()
+
+  const armResult = await getCurrentStudentArmResult()
+  if (!armResult.ok) return serviceUnavailable()
+  const lever = resolveArmLever(armResult.arm)
+  const timeDose = resolveArmTimeDose(armResult.arm)
+  // The timer study uses one fixed, server-derived per-item window. Deriving
+  // a streak from client-chosen session/round labels would let a student reset
+  // the clock by rotating those labels between serves.
+  const timeLimit = lever === 'time'
+    ? resolveRoundTimeLimit(lever, timeDose, [], 'item')
+    : null
 
   const issued = await issueQuizServeAnchor(sql, {
     nonce: randomUUID(),

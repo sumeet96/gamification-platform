@@ -19,6 +19,7 @@ export type GameYield = {
   game: string
   generated: number
   reviewed: number
+  status: 'ready' | 'blocked'
   playable: boolean
 }
 
@@ -199,13 +200,20 @@ export default function ReleaseManager({ courseId, sources, releases, activeRele
                 <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {release.yieldByGame.map((game) => (
                     <div key={game.game} className="rounded-lg bg-slate-950/40 px-3 py-2 text-sm">
-                      <div className="flex justify-between gap-3 text-slate-200"><span>{game.game}</span><span className={game.playable ? 'text-emerald-300' : 'text-amber-200'}>{game.playable ? 'Playable' : 'Needs work'}</span></div>
+                      <div className="flex justify-between gap-3 text-slate-200"><span>{game.game}</span><span className={game.status === 'ready' ? 'text-emerald-300' : 'text-amber-200'}>{game.status === 'ready' ? 'Ready' : 'Blocked'}</span></div>
                       <p className="mt-0.5 text-xs text-slate-500">{game.generated} generated · {game.reviewed} reviewed</p>
                     </div>
                   ))}
                 </div>
 
                 <p className="mt-3 text-sm text-slate-400">{release.reviewSummary}</p>
+                {!isActive && (
+                  <p className="mt-2 text-xs text-slate-500">
+                    {release.canPublish
+                      ? 'This candidate can publish with its ready games. Blocked games will be unavailable to students in this release.'
+                      : 'Publication needs at least one ready timer-sensitive game (Quiz, Match, Choose the Right Word, or Crossword).'}
+                  </p>
+                )}
                 {!isActive && (
                   <div className="mt-4 flex flex-wrap items-center gap-3">
                     {['review', 'ready'].includes(release.status) && (

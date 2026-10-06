@@ -1,6 +1,37 @@
-# Current state — 28 September 2026
+# Current state — 7 October 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
+
+## Professor's publication and student-timer reports (7 October 2026)
+
+The user authorized changing publication from an all-games gate to partial-game releases. The
+implementation is prepared locally but migration 054 has not been applied or deployed. Published
+releases have six immutable `ready|blocked` game statuses, paired Quiz modes, and at least one
+timer-sensitive ready game. Students see unavailable tiles disabled; server-confirmed prior
+attempts remain recoverable across a pointer swap. See the 7 Oct entry in `DECISIONS.md` and
+`HANDOFF.md` §76. Before any migration, run the required isolated rollback-only capability and
+rejection probes and a read-only preflight against the intended Neon branch.
+
+The reported timer delay is not reproduced against an affected student account. Enrollment assigns
+the arm immediately, and the game APIs derive the timer from that enrollment; Connections is
+intentionally untimed. The client now requests `/api/auth/me` without cache and the endpoint marks
+responses private/no-store, addressing one plausible stale-identity path. This is a mitigation, not
+proof of production root cause. An account/session trace should compare the same student's arm and
+server-served timer fields at first play and after re-login, while confirming the active course.
+The current working tree passes 913 tests and `npx tsc --noEmit`; no student account, production DB,
+or production browser session was used.
+
+## AI content evaluation research scoped (29 September 2026)
+
+At the user's request, a bounded research project now addresses whether source-grounded AI review
+improves generated-content quality over the existing checks without excessive loss of good content.
+Charter: [AI content evaluation](experiments/2026-09-29_ai-content-evaluation.md).
+Primary-source review: [evidence note](literature/2026-09-29_ai-output-evaluation.md).
+Status: initial source/code review and project setup only; no benchmark run, human labels, measured
+accuracy, new service or production change. The selected-release generator and offline MCQ script
+use different checks, so both must be identified in future results. Next: inventory saved artifacts
+and original sources, then establish a human-labelled development/holdout set. Human content approval,
+the timer experiment and empirical difficulty rules remain authoritative.
 
 ## Read first: active work and remaining gates
 

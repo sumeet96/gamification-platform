@@ -15,6 +15,7 @@ import { GET as getStats } from '@/app/api/stats/route'
 import { GET as getMe } from '@/app/api/auth/me/route'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudentGameAvailability, type StudentGameAvailability } from '@/lib/content/game-availability'
 import type { ExperimentalArm } from '@/lib/game/experimental-arm'
 import LeaderboardPanel from './leaderboard-panel'
 
@@ -84,6 +85,16 @@ const HREF_BY_ID: Record<string, string> = {
   crossword: '/games/crossword',
 }
 
+// The quiz tile is one conceptual game; its availability reader verifies both
+// internal serving modes before allowing a fresh start.
+const AVAILABILITY_KEY_BY_TILE: Record<string, keyof StudentGameAvailability['games']> = {
+  quiz: 'quiz',
+  match: 'match',
+  'choose-word': 'choose-word',
+  connections: 'connections',
+  crossword: 'crossword',
+}
+
 // The tile blurb is the student's only advance notice of what a game pays, so it has to
 // stay truthful as points shapes are added. Exhaustive switch, not a ternary: the `never`
 // default makes a new Points kind a compile error here instead of a tile that silently
@@ -148,7 +159,7 @@ function formatLastPlayed(iso: string | null): string {
  *  GAME_REGISTRY as a tile, per the professor's first instruction: "you need
  *  to have a dashboard kind of a thing where quiz is one part of it." */
 export default async function DashboardPage() {
-  const [statsRes, meRes] = await Promise.all([getStats(), getMe()])
+  const [statsRes, meRes, gameAvailability] = await Promise.all([getStats(), getMe(), getCurrentStudentGameAvailability()])
   const statsData = (await statsRes.json()) as StatsResponse
   const meData = (await meRes.json()) as MeResponse
 
@@ -326,7 +337,23 @@ export default async function DashboardPage() {
               // and does nothing. Locked-until-both-are-true is the safe default —
               // throwing instead would take down the whole dashboard (the spine) for
               // every student over one missing route entry.
-              const playable = entry.enabled && Boolean(href)
+              const routeAvailable = entry.enabled && Boolean(href)
+              const availabilityKey = AVAILABILITY_KEY_BY_TILE[entry.id]
+              const availability = availabilityKey ? gameAvailability.games[availabilityKey] : null
+              // A release status is authoritative only when it was resolved
+              // server-side for this student and active course. An unresolved
+              // lookup blocks a new start; an old live attempt remains the
+              // one exception, so it can be resumed after publication moves
+              // to a newer release.
+              const canResume = gameAvailability.resolved && Boolean(availability?.resumable)
+              const canStart = gameAvailability.resolved && Boolean(availability?.available)
+              const playable = routeAvailable && (canStart || canResume)
+              // A recovered quiz anchor is mode-bound. Sending a saved rapid
+              // attempt through setup's normal default would make its server
+              // recovery path select the wrong mode after a release change.
+              const tileHref = entry.id === 'quiz' && canResume
+                ? `/game-setup?mode=${availability?.resumeMode ?? 'normal'}`
+                : href ?? '#'
               let played = byGameMap.get(entry.id)
               if (entry.id === 'quiz') {
                 const normal = byGameMap.get('quiz-normal')
@@ -349,7 +376,16 @@ export default async function DashboardPage() {
                   }
                 }
               }
-              const blurb = playable ? gameActivityBlurb(entry.id, played) : pointsBlurb(entry)
+              const unavailableMessage = !gameAvailability.resolved
+                ? 'Availability unavailable'
+                : !canStart
+                  ? 'Not available in this release'
+                  : undefined
+              const blurb = canResume && !canStart
+                ? 'Resume your saved round'
+                : playable
+                  ? gameActivityBlurb(entry.id, played)
+                  : unavailableMessage ?? pointsBlurb(entry)
               return (
                 <GameTile
                   key={entry.id}
@@ -357,8 +393,9 @@ export default async function DashboardPage() {
                   displayName={entry.displayName}
                   primitive={entry.primitive}
                   enabled={playable}
-                  href={href ?? '#'}
+                  href={tileHref}
                   blurb={blurb}
+                  unavailableMessage={unavailableMessage}
                 />
               )
             })}

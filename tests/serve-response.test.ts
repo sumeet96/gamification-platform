@@ -115,11 +115,19 @@ test('the shared service-unavailable response has one stable retry contract', as
 test('all five serving routes preserve typed course failures and explicit infrastructure responses', () => {
   const root = fileURLToPath(new URL('../', import.meta.url))
   const expectedCalls: Record<string, number> = {
-    'app/api/questions/route.ts': 2,
-    'app/api/word/question/route.ts': 12,
-    'app/api/match/board/route.ts': 7,
-    'app/api/connections/board/route.ts': 7,
-    'app/api/crossword/board/route.ts': 10,
+    // The pool route now checks the pending serve anchor and active-release
+    // manifest before a fresh pool query. Both infrastructure reads must stay
+    // retryable 503 rather than being collapsed into the 409 availability
+    // boundary, so this route has two additional explicit responses.
+    'app/api/questions/route.ts': 4,
+    // Its active-release manifest lookup is a separate retryable read after
+    // pending-marker recovery and before a fresh Choose Word item is issued.
+    'app/api/word/question/route.ts': 13,
+    // Board routes replay/expire an attempt first; a subsequent fresh-board
+    // availability read is separately retryable for each game.
+    'app/api/match/board/route.ts': 8,
+    'app/api/connections/board/route.ts': 8,
+    'app/api/crossword/board/route.ts': 11,
   }
 
   for (const [relativePath, expected] of Object.entries(expectedCalls)) {

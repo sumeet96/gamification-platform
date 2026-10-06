@@ -3,6 +3,16 @@ import { getSql } from '@/lib/db/client'
 import { getCurrentStudent, getCurrentStudentArmResult } from '@/lib/auth/current-student'
 import type { ExperimentalArm } from '@/lib/game/experimental-arm'
 
+function authMeResponse(body: Record<string, unknown>, status = 200) {
+  const response = NextResponse.json(body, { status })
+  // The active course and arm can change when the student joins or switches
+  // courses. This endpoint is also called immediately after authentication,
+  // so neither the browser nor an intermediary may reuse an earlier account's
+  // identity/arm response.
+  response.headers.set('Cache-Control', 'private, no-store, max-age=0')
+  return response
+}
+
 // GET /api/auth/me — the logged-in student's id, name, and experimental arm.
 // Never the password hash. `arm` is read via getCurrentStudentArmResult()
 // (never trusted from the client) so a client page like app/game-setup/page.tsx
@@ -10,10 +20,10 @@ import type { ExperimentalArm } from '@/lib/game/experimental-arm'
 // one itself.
 export async function GET() {
   const current = await getCurrentStudent()
-  if (!current) return NextResponse.json({ ok: false, error: 'not signed in' }, { status: 401 })
+  if (!current) return authMeResponse({ ok: false, error: 'not signed in' }, 401)
 
   const sql = getSql()
-  if (!sql) return NextResponse.json({ ok: false, error: 'database not configured' }, { status: 500 })
+  if (!sql) return authMeResponse({ ok: false, error: 'database not configured' }, 500)
 
   // The session cookie is valid (we have a student id) — anything past this point is a
   // *lookup* failure, not a sign-out. Callers must get a 500, never an uncaught error
@@ -63,15 +73,15 @@ export async function GET() {
       // same 500 this route already returns for any other lookup failure,
       // never as arm: null.
       console.error('auth/me: arm lookup failed')
-      return NextResponse.json({ ok: false, error: 'lookup failed' }, { status: 500 })
+      return authMeResponse({ ok: false, error: 'lookup failed' }, 500)
     }
     rows = nameRows as Array<{ name: string | null }>
     arm = armResult.arm
   } catch (err) {
     console.error('auth/me: lookup failed', err)
-    return NextResponse.json({ ok: false, error: 'lookup failed' }, { status: 500 })
+    return authMeResponse({ ok: false, error: 'lookup failed' }, 500)
   }
 
-  if (!rows[0]) return NextResponse.json({ ok: false, error: 'not signed in' }, { status: 401 })
-  return NextResponse.json({ ok: true, id: current.id, name: rows[0].name, arm })
+  if (!rows[0]) return authMeResponse({ ok: false, error: 'not signed in' }, 401)
+  return authMeResponse({ ok: true, id: current.id, name: rows[0].name, arm })
 }
