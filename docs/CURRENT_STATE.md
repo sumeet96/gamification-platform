@@ -26,7 +26,11 @@ and confirmed that dedicated separate leaderboards must exist for each section.
    - Updated `lib/leaderboard/snapshot.ts` to compute and capture snapshots partitioned by section, isolating Section A students from Section B students.
    - Updated `app/api/leaderboard/route.ts` and `app/dashboard/leaderboard-panel.tsx` to serve and display section-branded standings ("Section A Standings" / "Section B Standings").
    - Bumped `LEADERBOARD_SCORING_VERSION` to `v6` to preserve immutable historical snapshots (`v1`–`v5`).
-5. **Quality Gates:** 918/918 tests passing (`npm test`), `npx tsc --noEmit` clean, verified live against Neon database.
+5. **Connections 45-Second Timer:**
+   - Enforced 45s server and client timer (`CONNECTIONS_TIME_LIMIT = 45`) for `time-tight` arm; `time-off` remains untimed.
+   - Registry lever set to `'time'`; serve route stamps deadline and calculates remaining seconds; submit route rejects guesses past deadline.
+   - Setup screen renders Speed Challenge card; header renders Clock badge; auto-finalizes to abandoned on expiry without awarding leaderboard points.
+6. **Quality Gates:** 922/922 tests passing (`npm test`), `npx tsc --noEmit` clean, verified live against Neon database.
 
 ## Professor's publication and student-timer reports (7 October 2026)
 
