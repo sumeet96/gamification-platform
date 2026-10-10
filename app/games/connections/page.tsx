@@ -3,9 +3,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import {
-  ChevronLeft, Trophy, Zap, ArrowRight, Sparkles, Grid3x3, Shuffle, RotateCcw, AlertTriangle, Flag,
+  ChevronLeft, Trophy, Zap, ArrowRight, Sparkles, Grid3x3, Shuffle, RotateCcw, AlertTriangle, Flag, Clock,
 } from 'lucide-react'
 import { useGame } from '@/lib/game/game-context'
+import { useExperimentalArm } from '@/lib/game/use-experimental-arm'
+import { CONNECTIONS_TIME_LIMIT } from '@/lib/games/connections'
+import { visibleSecondsAfterServe } from '@/lib/game/serve-timer'
 import { FIXED_DIFFICULTY, type GameConfig, type RoundSummary } from '@/lib/game/engine'
 import { getGame, type PartitionBoardPoints } from '@/lib/games/registry'
 import { useAbandonOnPagehide } from '@/lib/game/use-abandon-on-pagehide'
@@ -59,6 +62,8 @@ interface BoardData {
   tiles: Tile[]; boardToken: string; boardId: string; progressVersion: number; observationsComplete: boolean
   attemptSessionId: string; clientRound: number; boardOrdinal: number
   isPracticeMode?: boolean
+  timeLimited?: boolean
+  remainingTimeSeconds?: number | null
 }
 interface SolvedGroup { groupId: string; groupOrdinal: number; label: string; tileIds: string[] }
 
@@ -92,6 +97,7 @@ interface CompleteResponse {
   duplicate?: boolean
   roundStopped?: boolean
   previouslySolved?: boolean
+  timedOut?: boolean
 }
 
 type Phase = 'setup' | 'loading' | 'playing' | 'boardResult' | 'roundResult'
@@ -119,8 +125,17 @@ const EMPTY_TOTALS: RoundTotals = {
 export default function ConnectionsGame() {
   const router = useRouter()
   const {
-    session, sessionId, studentId, setConfig, recordRound, noteServerOwnedRoundTerminal, registerContinue, announceRoundOffer, abandonRound, emit,
+    session, sessionId, studentId, setConfig, getConfig, recordRound, noteServerOwnedRoundTerminal, registerContinue, announceRoundOffer, abandonRound, emit,
   } = useGame()
+  const config = getConfig(CONNECTIONS_GAME_ID)
+  const { lever: armLever, timeDose: armTimeDose, resolved: armResolved, failed: armFailed } = useExperimentalArm()
+  const activeConfig: GameConfig = config ?? {
+    mode: 'none',
+    lever: armLever === 'time' ? 'time' : 'none',
+    fixedDifficulty: FIXED_DIFFICULTY,
+    ownerGameId: CONNECTIONS_GAME_ID,
+    timeDose: armTimeDose,
+  }
 
   const [phase, setPhase] = useState<Phase>('setup')
   const [board, setBoard] = useState<BoardData | null>(null)
@@ -139,6 +154,8 @@ export default function ConnectionsGame() {
   const [roundTotals, setRoundTotals] = useState<RoundTotals>(EMPTY_TOTALS)
   const [roundNo, setRoundNo] = useState(0)
   const [boardError, setBoardError] = useState<string | null>(null)
+  const [timeLeft, setTimeLeft] = useState(0)
+  const [timerResetKey, setTimerResetKey] = useState(0)
   const [roundSummaryIncomplete, setRoundSummaryIncomplete] = useState(false)
 
   const boardStartRef = useRef(0)
@@ -147,25 +164,27 @@ export default function ConnectionsGame() {
   const roundNetRef = useRef(0)
   const tilesByIdRef = useRef<Map<string, Tile>>(new Map())
   const completedBoardCountRef = useRef(0)
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
-  function abandonFailedServe(round: number, boardOrdinal: number) {
+  function abandonFailedServe(cfg: GameConfig, round: number, boardOrdinal: number) {
     // A round does not exist until its first board is served. Preserve the
     // established start/stop pair for an ordinal-1 failure, but never invent
     // a second start for a later board in an already-started round.
     if (boardOrdinal === 1) {
       emit({
         event_type: 'round_start', game_type: CONNECTIONS_GAME_ID,
-        mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever, round,
+        mode: cfg.mode, lever: cfg.lever, round,
       })
     }
-    abandonRound(round, { game_type: CONNECTIONS_GAME_ID, mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever })
+    abandonRound(round, { game_type: CONNECTIONS_GAME_ID, mode: cfg.mode, lever: cfg.lever })
   }
 
   // ---- Board fetch -----------------------------------------------------
 
-  async function fetchBoard(round: number, boardOrdinal: number) {
+  async function fetchBoard(cfg: GameConfig, round: number, boardOrdinal: number) {
     setPhase('loading')
     setBoardError(null)
+    const serveStartedAt = performance.now()
     try {
       const params = new URLSearchParams({ session_id: sessionId, round: String(round), board_ordinal: String(boardOrdinal) })
       const res = await fetch(`/api/connections/board?${params.toString()}`)
@@ -174,7 +193,7 @@ export default function ConnectionsGame() {
         tiles?: unknown; boardToken?: unknown; boardId?: unknown; progressVersion?: unknown
         solvedGroups?: unknown; mistakes?: unknown
         observationsComplete?: unknown; attemptSessionId?: unknown; clientRound?: unknown; boardOrdinal?: unknown; createdByRequest?: unknown
-        isPracticeMode?: unknown
+        isPracticeMode?: unknown; lever?: unknown; remainingTimeSeconds?: unknown
       }
       const responseKind = classifyServeResponse(
         res.status,
@@ -190,7 +209,7 @@ export default function ConnectionsGame() {
               ? 'Connections boards are temporarily unavailable. Please try again.'
               : 'Could not load a board. Please try again.'
         )
-        abandonFailedServe(round, boardOrdinal)
+        abandonFailedServe(cfg, round, boardOrdinal)
         setPhase('setup')
         return
       }
@@ -202,10 +221,25 @@ export default function ConnectionsGame() {
       setRoundSummaryIncomplete(recoveredWithoutAggregates)
       setRoundNo(servedRound)
       tilesByIdRef.current = new Map(tiles.map((t) => [t.contentItemId, t]))
-      setBoard({ tiles, boardToken: data.boardToken as string, boardId: data.boardId as string,
-        progressVersion: data.progressVersion as number, observationsComplete: data.observationsComplete === true,
-        attemptSessionId: data.attemptSessionId as string, clientRound: servedRound, boardOrdinal: servedBoardOrdinal,
-        isPracticeMode: Boolean(data.isPracticeMode) })
+
+      const isTimeLimited = (data.lever === 'time' || cfg.lever === 'time') && typeof data.remainingTimeSeconds === 'number'
+      const secondsRemaining = isTimeLimited
+        ? visibleSecondsAfterServe(data.remainingTimeSeconds as number, performance.now() - serveStartedAt)
+        : null
+
+      setBoard({
+        tiles,
+        boardToken: data.boardToken as string,
+        boardId: data.boardId as string,
+        progressVersion: data.progressVersion as number,
+        observationsComplete: data.observationsComplete === true,
+        attemptSessionId: data.attemptSessionId as string,
+        clientRound: servedRound,
+        boardOrdinal: servedBoardOrdinal,
+        isPracticeMode: Boolean(data.isPracticeMode),
+        timeLimited: isTimeLimited,
+        remainingTimeSeconds: secondsRemaining,
+      })
       setTileOrder(tiles.map((t) => t.contentItemId))
       setSolvedGroups(data.solvedGroups as SolvedGroup[])
       setMistakes(data.mistakes as number)
@@ -216,25 +250,26 @@ export default function ConnectionsGame() {
       setGuessError(null)
       setCompleteError(null)
       setLastScored(null)
+      setTimeLeft(secondsRemaining ?? 0)
       boardStartRef.current = Date.now()
       if (data.createdByRequest === true && servedBoardOrdinal === 1 && data.attemptSessionId === sessionId) {
         emit({
           event_type: 'round_start', game_type: CONNECTIONS_GAME_ID,
-          mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever, round: servedRound,
+          mode: cfg.mode, lever: cfg.lever, round: servedRound,
         })
       }
       setPhase('playing')
     } catch (err) {
       console.error('connections: board fetch failed', err)
       setBoardError('Connections boards are temporarily unavailable. Please try again.')
-      abandonFailedServe(round, boardOrdinal)
+      abandonFailedServe(cfg, round, boardOrdinal)
       setPhase('setup')
     }
   }
 
   // ---- Round lifecycle ---------------------------------------------------
 
-  function beginRound() {
+  function beginRound(cfg: GameConfig) {
     // session.roundsPlayed is now the single source of truth for round
     // numbering (see this file's header) -- same computation match and word
     // use, no local fallback needed since recordRound (finishRound, below)
@@ -245,12 +280,20 @@ export default function ConnectionsGame() {
     completedBoardCountRef.current = 0
     setRoundSummaryIncomplete(false)
     roundNetRef.current = 0
-    void fetchBoard(nextRoundNo, 1)
+    void fetchBoard(cfg, nextRoundNo, 1)
   }
 
   function startRound() {
-    setConfig(CONNECTIONS_CONFIG)
-    beginRound()
+    const effectiveLever = armLever === 'time' ? 'time' : 'none'
+    const cfg: GameConfig = {
+      mode: 'none',
+      lever: effectiveLever,
+      fixedDifficulty: FIXED_DIFFICULTY,
+      ownerGameId: CONNECTIONS_GAME_ID,
+      timeDose: armTimeDose,
+    }
+    setConfig(cfg)
+    beginRound(cfg)
   }
 
   function keepGoing() {
@@ -258,13 +301,13 @@ export default function ConnectionsGame() {
       noteServerOwnedRoundTerminal(roundNo)
     }
     registerContinue()
-    beginRound()
+    beginRound(activeConfig)
   }
 
   function stopRound() {
     emit({
       event_type: 'round_stop', game_type: CONNECTIONS_GAME_ID,
-      mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever, round: roundNo,
+      mode: activeConfig.mode, lever: activeConfig.lever, round: roundNo,
       session_id: board?.attemptSessionId,
     })
     if (board && board.attemptSessionId === sessionId) {
@@ -321,10 +364,10 @@ export default function ConnectionsGame() {
         // No difficulty concept for this game (registry: no difficulty tiebreak
         // yet) -- pinned to the constant config carries, same placeholder
         // initialLeverState uses for the 'none' lever.
-        peakDifficulty: CONNECTIONS_CONFIG.fixedDifficulty,
-        bestTimeMs: null, // no time lever, nothing to race
-        lever: CONNECTIONS_CONFIG.lever,
-        mode: CONNECTIONS_CONFIG.mode,
+        peakDifficulty: activeConfig.fixedDifficulty,
+        bestTimeMs: null,
+        lever: activeConfig.lever,
+        mode: activeConfig.mode,
         round: roundNo,
       }
       recordRound(summary)
@@ -334,8 +377,8 @@ export default function ConnectionsGame() {
 
   useEffect(() => {
     if (phase !== 'roundResult') return
-    announceRoundOffer(roundNo, { game_type: CONNECTIONS_GAME_ID, mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever })
-  }, [phase, roundNo, announceRoundOffer])
+    announceRoundOffer(roundNo, { game_type: CONNECTIONS_GAME_ID, mode: activeConfig.mode, lever: activeConfig.lever })
+  }, [phase, roundNo, announceRoundOffer, activeConfig.mode, activeConfig.lever])
 
   // ---- Guess submit -------------------------------------------------------
 
@@ -364,7 +407,7 @@ export default function ConnectionsGame() {
       const data = (await res.json()) as GuessResponse
       if (!res.ok || !data?.ok) {
         if (data?.stale) {
-          void fetchBoard(roundNo, roundTotals.boardsPlayed + 1)
+          void fetchBoard(activeConfig, roundNo, roundTotals.boardsPlayed + 1)
         } else if (data?.duplicate) {
           // The server already scored this exact combination (a race or a
           // retried request) -- reconcile from the read-back rather than
@@ -446,9 +489,16 @@ export default function ConnectionsGame() {
     setPhase('boardResult')
   }
 
-  async function completeBoard(reason: 'solved' | 'budget' | 'abandoned', opts?: { keepalive?: boolean }) {
+  async function completeBoard(
+    reason: 'solved' | 'budget' | 'abandoned',
+    opts?: { keepalive?: boolean; timedOut?: boolean }
+  ) {
     if (!board || completeGuardRef.current) return
     completeGuardRef.current = true
+    if (timerRef.current) {
+      clearInterval(timerRef.current)
+      timerRef.current = null
+    }
     const elapsed = Date.now() - boardStartRef.current
     try {
       const res = await fetch('/api/connections/submit', {
@@ -479,7 +529,7 @@ export default function ConnectionsGame() {
           round_net_before: roundNetRef.current,
         }),
       })
-      if (reason === 'abandoned') return // fire-and-forget: navigating away regardless
+      if (reason === 'abandoned' && !opts?.timedOut) return // fire-and-forget: navigating away regardless
       const data = (await res.json()) as CompleteResponse
       if (data.roundStopped === true && board.attemptSessionId === sessionId) {
         noteServerOwnedRoundTerminal(board.clientRound)
@@ -490,27 +540,54 @@ export default function ConnectionsGame() {
           // suspend) but the server already scored it -- reconcile from the
           // read-back instead of dead-ending here (previously: lastScored
           // stayed null, Next Board stayed disabled, only Exit escaped).
-          applyCompleteResult(data)
+          applyCompleteResult({ ...data, timedOut: opts?.timedOut || data.timedOut })
           return
         }
         console.error('connections: /api/connections/submit complete failed', data)
         setCompleteError('Could not finalise this board -- your score may not be saved. Try again.')
+        setTimerResetKey((k) => k + 1)
         return
       }
-      applyCompleteResult(data)
+      applyCompleteResult({ ...data, timedOut: opts?.timedOut || data.timedOut })
     } catch (err) {
-      if (reason === 'abandoned') return
+      if (reason === 'abandoned' && !opts?.timedOut) return
       console.error('connections: /api/connections/submit complete request failed', err)
       setCompleteError('Could not finalise this board -- your score may not be saved. Try again.')
+      setTimerResetKey((k) => k + 1)
     } finally {
       completeGuardRef.current = false
     }
   }
 
-  function retryComplete(reason: 'solved' | 'budget') {
+  function retryComplete(reason: 'solved' | 'budget' | 'abandoned') {
     completeGuardRef.current = false
-    void completeBoard(reason)
+    void completeBoard(reason, { timedOut: reason === 'abandoned' })
   }
+
+  const completeBoardRef = useRef(completeBoard)
+  useEffect(() => {
+    completeBoardRef.current = completeBoard
+  })
+
+  // Timer (time-pressure arm only)
+  useEffect(() => {
+    if (phase !== 'playing' || !board?.timeLimited) return
+    const iv = setInterval(() => {
+      if (completeGuardRef.current) return
+      setTimeLeft((prev) => {
+        if (prev <= 1) {
+          void completeBoardRef.current('abandoned', { timedOut: true })
+          return 0
+        }
+        return prev - 1
+      })
+    }, 1000)
+    timerRef.current = iv
+    return () => {
+      clearInterval(iv)
+      if (timerRef.current === iv) timerRef.current = null
+    }
+  }, [phase, timerResetKey, board?.timeLimited])
 
   // Auto-finish the board the instant it is objectively over -- all 4 groups
   // solved, or the mistake budget is exhausted. Guarded by completeGuardRef
@@ -533,8 +610,8 @@ export default function ConnectionsGame() {
       emit({
         event_type: 'round_stop',
         game_type: CONNECTIONS_GAME_ID,
-        mode: CONNECTIONS_CONFIG.mode,
-        lever: CONNECTIONS_CONFIG.lever,
+        mode: activeConfig.mode,
+        lever: activeConfig.lever,
         round: roundNo,
         session_id: board?.attemptSessionId,
       })
@@ -544,7 +621,7 @@ export default function ConnectionsGame() {
       router.push('/')
       return
     }
-    void fetchBoard(roundNo, (board?.boardOrdinal ?? roundTotals.boardsPlayed) + 1)
+    void fetchBoard(activeConfig, roundNo, (board?.boardOrdinal ?? roundTotals.boardsPlayed) + 1)
   }
 
   // ---- Tile interaction ----------------------------------------------------
@@ -587,7 +664,7 @@ export default function ConnectionsGame() {
     if (board.attemptSessionId !== sessionId) return
     emit({
       event_type: 'board_reported_ambiguous', game_type: CONNECTIONS_GAME_ID,
-      mode: CONNECTIONS_CONFIG.mode, lever: CONNECTIONS_CONFIG.lever, round: roundNo,
+      mode: activeConfig.mode, lever: activeConfig.lever, round: roundNo,
       board_id: board.boardId, // FIX 6: so this event can be joined back to a board at all
     })
   }
@@ -641,13 +718,38 @@ export default function ConnectionsGame() {
             </div>
           </div>
 
+          {armLever === 'time' && (
+            <div className="mb-10 rounded-2xl bg-amber-500/10 border border-amber-500/30 p-6">
+              <div className="flex items-center gap-3 mb-2">
+                <Clock className="w-6 h-6 text-amber-400" />
+                <h2 className="text-white font-black text-lg">Speed Challenge</h2>
+              </div>
+              <p className="text-amber-200/90 text-sm">
+                You have <span className="font-bold text-white">{CONNECTIONS_TIME_LIMIT} seconds</span> to solve all 4 groups per board. The clock starts as soon as the board appears.
+              </p>
+            </div>
+          )}
+
+          {armFailed && (
+            <div className="mb-4 rounded-xl bg-red-600/20 border border-red-500/40 p-4 text-center">
+              <p className="text-red-200 text-sm font-semibold mb-3">Could not confirm your challenge settings. Try again.</p>
+              <button
+                onClick={() => window.location.reload()}
+                className="rounded-lg bg-red-600/40 border border-red-500/50 px-4 py-2 text-white text-sm font-black hover:bg-red-600/60 transition-colors"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           <button
             onClick={startRound}
-            className="w-full group relative overflow-hidden rounded-2xl bg-gradient-to-r from-amber-500 via-emerald-500 to-violet-600 p-1 shadow-xl hover:shadow-2xl transition-all duration-300"
+            disabled={!armResolved}
+            className="w-full group relative overflow-hidden rounded-2xl bg-gradient-to-r from-amber-500 via-emerald-500 to-violet-600 p-1 shadow-xl hover:shadow-2xl transition-all duration-300 disabled:opacity-60"
           >
             <div className="absolute inset-0 bg-gradient-to-r from-amber-400 via-emerald-400 to-violet-500 opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
             <div className="relative bg-gradient-to-r from-amber-500 via-emerald-500 to-violet-600 rounded-xl px-8 py-4">
-              <p className="font-black text-white text-center text-lg">Start Round</p>
+              <p className="font-black text-white text-center text-lg">{armFailed ? 'Unavailable' : armResolved ? 'Start Round' : 'Loading…'}</p>
             </div>
           </button>
         </div>
@@ -770,7 +872,7 @@ export default function ConnectionsGame() {
                   is display arithmetic over values it already returned. */}
               <p className={`text-2xl font-black ${liveNet < 0 ? 'text-red-300' : 'text-violet-300'}`}>{liveNet}</p>
             </div>
-            {/* Mistake budget, shown as dots -- no clock in this build (§6). */}
+            {/* Mistake budget, shown as dots */}
             <div className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800/50 border border-slate-700/50">
               {Array.from({ length: CONNECTIONS_POINTS.maxMistakes }, (_, i) => (
                 <span
@@ -779,6 +881,12 @@ export default function ConnectionsGame() {
                 />
               ))}
             </div>
+            {board?.timeLimited && (
+              <div className={`flex items-center gap-2 px-3 py-2 rounded-lg transition-all ${timeLeft <= 10 && phase === 'playing' ? 'bg-red-500/20 border border-red-500/40' : 'bg-slate-800/50 border border-slate-700/50'}`}>
+                <Clock className={`w-4 h-4 ${timeLeft <= 10 && phase === 'playing' ? 'text-red-400 animate-pulse' : 'text-slate-400'}`} />
+                <p className={`font-black text-sm ${timeLeft <= 10 && phase === 'playing' ? 'text-red-300' : 'text-slate-200'}`}>{timeLeft}s</p>
+              </div>
+            )}
           </div>
         </div>
 
@@ -897,7 +1005,7 @@ export default function ConnectionsGame() {
               <div className="rounded-xl bg-red-600/20 border border-red-500/40 p-4 text-center">
                 <p className="text-red-200 text-sm font-semibold mb-3">{completeError}</p>
                 <button
-                  onClick={() => retryComplete(lastScored?.groupsSolved === 4 ? 'solved' : 'budget')}
+                  onClick={() => retryComplete(lastScored?.timedOut ? 'abandoned' : lastScored?.groupsSolved === 4 ? 'solved' : 'budget')}
                   className="rounded-lg bg-red-600/40 border border-red-500/50 px-4 py-2 text-white text-sm font-black hover:bg-red-600/60 transition-colors"
                 >
                   Retry
@@ -913,12 +1021,22 @@ export default function ConnectionsGame() {
                   </div>
                 )}
                 <div className="flex items-center gap-2 mb-4">
-                  {lastScored.perfect
-                    ? <Sparkles className="w-5 h-5 text-fuchsia-400" />
-                    : <AlertTriangle className="w-5 h-5 text-amber-400" />}
-                  <p className="font-black text-white">
-                    {lastScored.perfect ? 'Perfect board!' : `${lastScored.groupsSolved}/4 groups solved`}
-                  </p>
+                  {lastScored.timedOut ? (
+                    <>
+                      <Clock className="w-5 h-5 text-red-400" />
+                      <p className="font-black text-white">Time ran out!</p>
+                    </>
+                  ) : lastScored.perfect ? (
+                    <>
+                      <Sparkles className="w-5 h-5 text-fuchsia-400" />
+                      <p className="font-black text-white">Perfect board!</p>
+                    </>
+                  ) : (
+                    <>
+                      <AlertTriangle className="w-5 h-5 text-amber-400" />
+                      <p className="font-black text-white">{lastScored.groupsSolved}/4 groups solved</p>
+                    </>
+                  )}
                 </div>
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-sm">

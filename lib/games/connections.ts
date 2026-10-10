@@ -43,9 +43,13 @@ export interface ConnectionsBoard {
 }
 
 /** Why a board ended. Only these three — db/011's `events_terminal_reason_check`
- *  CHECK constraint allows exactly this set. There is deliberately no
- *  `'timeout'`: no clock exists in this build (§6 of the brief). */
+ *  CHECK constraint allows exactly this set. Unfinished timed-out boards
+ *  are terminalized as 'abandoned' for event consistency. */
 export type TerminalReason = 'solved' | 'budget' | 'abandoned'
+
+/** Time limit in seconds for a Connections board under the time-tight condition.
+ *  Decided 10 Oct 2026 with Prof. Harshit: 45 seconds for the 4-group board. */
+export const CONNECTIONS_TIME_LIMIT = 45
 
 /**
  * sha256 of the four tile ids, SORTED ASCENDING, hex-encoded. Must be

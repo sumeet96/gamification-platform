@@ -31,8 +31,8 @@ test('wordle and connections are unlevered; crossword is time-only; every other 
   // crossword (8 Aug 2026): the grid is pre-authored and fixed, so there is
   // no per-item difficulty to ramp — only the time lever is structurally
   // possible. See lib/games/registry.ts's crossword entry.
-  const unlevered = new Set(['wordle', 'connections'])
-  const timeOnly = new Set(['crossword'])
+  const unlevered = new Set(['wordle'])
+  const timeOnly = new Set(['crossword', 'connections'])
   for (const g of GAME_REGISTRY) {
     if (unlevered.has(g.id)) {
       assert.equal(g.lever, 'none')

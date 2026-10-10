@@ -701,7 +701,22 @@ The minimum of one timer-sensitive game is a study-integrity guard: a release wi
 
 **Supersedes individual within-section random assignment and arm-based leaderboards.** 10 Oct 2026 supervisor instruction (`docs/meeting/2026-10-10_supervisor-section-timer-decision.md` citing confirmed transcript with Prof. Harshit Singh). Following verification of student login testing, the supervisor ruled that random individual assignment within the same physical classroom section generates spillover and cross-talk confusion, and directed that timer conditions must be split across non-interacting groups (the two class sections: `Section A` and `Section B`).
 
-**Instructor portal controls per-section timer arm.** The instructor can select whether `Section A` is Timed (`time-tight`) or Untimed (`time-off`), and whether `Section B` is Timed (`time-tight`) or Untimed (`time-off`) individually. When updated, the section setting in `course_section_settings` applies uniformly across all timed games (`quiz`, `match`, `choose-word`, `crossword`) so every student in that section experiences the identical time condition. `connections` remains untimed (`lever: 'none'`) for everyone. Student enrollment assigns `course_enrollments.experimental_arm` directly from their section setting.
+**Instructor portal controls per-section timer arm.** The instructor can select whether `Section A` is Timed (`time-tight`) or Untimed (`time-off`), and whether `Section B` is Timed (`time-tight`) or Untimed (`time-off`) individually. When updated, the section setting in `course_section_settings` applies uniformly across all timed games (`quiz`, `match`, `choose-word`, `crossword`, `connections`) so every student in that section experiences the identical time condition. Student enrollment assigns `course_enrollments.experimental_arm` directly from their section setting.
 
 **Separate dedicated leaderboard per section.** Section A students compete exclusively against Section A students; Section B students compete exclusively against Section B students. Standings snapshots are partitioned by `section` alongside `boundary_at`, preserving atomic MVCC capture provenance across all sections in the course. The student dashboard standings panel displays section-specific branding ("Section A Standings" / "Section B Standings"). `LEADERBOARD_SCORING_VERSION` is bumped to `v6` to preserve immutable historical snapshots (`v1`–`v5`).
+
+## Connections 45-second timer enabled for time-tight arm (10 Oct 2026)
+
+**Supersedes the 6 Aug 2026 unlevered Connections ruling (`lever: 'none'`).** Following the supervisor instruction to partition timer conditions cleanly between sections, the user explicitly directed that Connections be given a 45-second countdown timer (`CONNECTIONS_TIME_LIMIT = 45`) for students in the `time-tight` arm, while remaining untimed (`lever: 'none'`) for students in the `time-off` arm.
+
+- `GAME_REGISTRY`: `connections.lever` is updated to `'time'` (supported alongside crossword and match).
+- Serve route (`app/api/connections/board/route.ts`): Resolves the student's experimental arm; if `time-tight`, creates a board attempt with `lever: 'time'`, `timeLimit: 45`, `deadlineInSeconds: 45`, and returns `remainingTimeSeconds` and `lever`. Replays check attempt expiry and calculate remaining seconds from the database `deadline_at`.
+- Submit route (`app/api/connections/submit/route.ts`):
+  * Rejects guesses after deadline expiration with 409 expired.
+  * `finalizeConnectionsAttempt` checks `(deadline_at is null or deadline_at > now())` on normal complete, falling back to `terminalSource: 'expiry'` if the student's submit raced past the deadline.
+  * Records the attempt's actual `mode`, `lever`, and `time_limit` into `events.board_complete`.
+- Student UI (`app/games/connections/page.tsx`):
+  * Setup screen displays the 45-second Speed Challenge card when the student's assigned arm is `time-tight`.
+  * Header renders a live Clock badge with countdown and pulse when under 10 seconds.
+  * If the clock reaches zero, the board auto-completes as `terminal_reason: 'abandoned'` with `{ timedOut: true }`, awarding zero leaderboard points (consistent with the invariant that only solved Connections boards contribute to standings) and rendering a clear "Time ran out!" board outcome.
 

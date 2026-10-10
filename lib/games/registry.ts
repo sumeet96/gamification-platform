@@ -277,15 +277,10 @@ export const GAME_REGISTRY: readonly GameEntry[] = [
     id: 'connections',
     displayName: 'Connections',
     primitive: 'term_definition',
-    // Deliberate, not an oversight — confirmed by the user 6 Aug 2026
-    // (docs/NEXT_SESSION_BUILD_BRIEF.md §6). No clock (BOARD_TIME_BASE was
-    // sized for a 6-pair match board, not a 16-tile taxonomy search — getting
-    // that number right needs a timing study this build doesn't have time
-    // for) and no difficulty tiebreak (no term_definition row has a
-    // difficulty value yet, so there is nothing to sort on). Both stay
-    // parked behind this flag, not deleted, per CLAUDE.md's standing
-    // machinery-retention rule.
-    lever: 'none',
+    // Time-lever supported: 45s server-enforced timer for time-tight students,
+    // untimed for time-off students. Difficulty adaptivity remains unused
+    // as boards are hand-authored partitions.
+    lever: 'time',
     adaptGranularity: 'board',
     // Paid once per board: 20 x groups solved, +20 if zero mistakes, -10 per
     // wrong guess (never per tile), -30 if the mistake budget is exhausted

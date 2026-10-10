@@ -1,14 +1,15 @@
 import { randomInt } from 'node:crypto'
 import { getSql } from '@/lib/db/client'
-import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
+import { getCurrentStudent, getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { issueBoardToken } from '@/lib/auth/board-token'
-import { shuffleBoardTiles, type ConnectionsTile } from '@/lib/games/connections'
+import { shuffleBoardTiles, CONNECTIONS_TIME_LIMIT, type ConnectionsTile } from '@/lib/games/connections'
 import { selectConnectionsBoard, type EligibleConnectionsBoard } from '@/lib/games/connections-board-select'
 import { getGame, type PartitionBoardPoints } from '@/lib/games/registry'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
-import { createBoardAttempt, isAttemptExpired, isBoardOrdinal, loadCurrentBoardAttempt } from '@/lib/games/board-attempt'
+import { createBoardAttempt, isAttemptTerminalExpired, isBoardOrdinal, loadCurrentBoardAttempt } from '@/lib/games/board-attempt'
 import { expireBoardAttempt } from '@/lib/games/expire-board-attempt'
 import { gameUnavailable, getCourseGameAvailability } from '@/lib/content/game-availability'
+import { resolveArmLever } from '@/lib/game/experimental-arm'
 
 // GET /api/connections/board -- serves one Connections board (package A5).
 // Mirrors app/api/match/board/route.ts's structure closely: least-recently-
@@ -82,7 +83,7 @@ export async function GET(req: Request) {
   // A board already served remains scoreable even if an instructor retires a
   // member while the student is working.
   let openAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'connections' })
-  if (openAttempt && isAttemptExpired(openAttempt)) {
+  if (openAttempt && isAttemptTerminalExpired(openAttempt)) {
     try {
       await expireBoardAttempt(sql, openAttempt)
     } catch (error) {
@@ -90,9 +91,9 @@ export async function GET(req: Request) {
       return serviceUnavailable()
     }
     openAttempt = await loadCurrentBoardAttempt(sql, { studentId: student.id, courseId, gameType: 'connections' })
-    if (openAttempt && isAttemptExpired(openAttempt)) return serviceUnavailable()
+    if (openAttempt && isAttemptTerminalExpired(openAttempt)) return serviceUnavailable()
   }
-  if (openAttempt && !isAttemptExpired(openAttempt) && openAttempt.scoringSnapshot.gameType === 'connections') {
+  if (openAttempt && !isAttemptTerminalExpired(openAttempt) && openAttempt.scoringSnapshot.gameType === 'connections') {
     const snapshot = openAttempt.scoringSnapshot
     const tilesById = new Map(snapshot.groups.flatMap((group) => group.members.map((member) => [member.contentItemId, member] as const)))
     const tiles = snapshot.tileOrder.map((id) => tilesById.get(id)).filter((tile): tile is { contentItemId: string; text: string } => tile !== undefined)
@@ -131,8 +132,10 @@ export async function GET(req: Request) {
       limit 1
     `) as Array<{ '?column?': number }>
     const isPracticeMode = priorSolves.length > 0
+    const clock = await sql`select case when deadline_at is null then null else greatest(0, ceil(extract(epoch from (deadline_at - now())))::int) end as remaining_seconds from board_attempts where id=${openAttempt.id}` as Array<{ remaining_seconds: number | null }>
     return Response.json({ ok: true, tiles, boardToken, difficultyHonored: false, boardId: snapshot.boardId,
       progressVersion: openAttempt.currentProgressVersion, solvedGroups, mistakes, observationsComplete: false,
+      remainingTimeSeconds: clock[0]?.remaining_seconds ?? null, lever: openAttempt.lever,
       attemptSessionId: openAttempt.sessionId, clientRound: openAttempt.clientRound,
       boardOrdinal: openAttempt.boardOrdinal, createdByRequest: false, isPracticeMode })
   }
@@ -328,9 +331,15 @@ export async function GET(req: Request) {
     members: rows.filter((member) => member.group_id === row.group_id)
       .map((member) => ({ contentItemId: member.content_item_id, text: member.tile_text })),
   }])).values()]
+  const armResult = await getCurrentStudentArmResult()
+  if (!armResult.ok) return serviceUnavailable()
+  const effectiveLever = resolveArmLever(armResult.arm)
+  const timeLimit = effectiveLever === 'time' ? CONNECTIONS_TIME_LIMIT : null
+
   const attempt = await createBoardAttempt(sql, {
     studentId: student.id, courseId, sessionId, gameType: 'connections', round, boardOrdinal,
-    boardId: selection.boardId, itemIds: allItemIds, shuffleSeed: seed, mode: null, lever: 'none',
+    boardId: selection.boardId, itemIds: allItemIds, shuffleSeed: seed, mode: null,
+    lever: effectiveLever, timeLimit, deadlineInSeconds: timeLimit,
     scoringSnapshot: {
       schemaVersion: 1, gameType: 'connections', boardId: selection.boardId, groups,
       tileOrder: tiles.map((tile) => tile.contentItemId), points: getGame('connections').points as PartitionBoardPoints,
@@ -380,6 +389,8 @@ export async function GET(req: Request) {
     boardId: snapshot.boardId,
     progressVersion: attempt.currentProgressVersion,
     observationsComplete: attempt.createdByRequest,
+    remainingTimeSeconds: attempt.timeLimit,
+    lever: attempt.lever,
     attemptSessionId: attempt.sessionId,
     clientRound: attempt.clientRound,
     boardOrdinal: attempt.boardOrdinal,

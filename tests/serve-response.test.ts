@@ -126,7 +126,7 @@ test('all five serving routes preserve typed course failures and explicit infras
     // Board routes replay/expire an attempt first; a subsequent fresh-board
     // availability read is separately retryable for each game.
     'app/api/match/board/route.ts': 8,
-    'app/api/connections/board/route.ts': 8,
+    'app/api/connections/board/route.ts': 9,
     'app/api/crossword/board/route.ts': 11,
   }
 

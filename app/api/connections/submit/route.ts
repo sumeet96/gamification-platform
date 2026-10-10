@@ -7,7 +7,7 @@ import {
   evaluateGuess, guessHash, scoreBoard, isMistakeBudgetExhausted, deriveTerminalReason,
   type ConnectionsBoard, type TerminalReason,
 } from '@/lib/games/connections'
-import { isAttemptExpired, loadBoundBoardAttempt, type ConnectionsAttemptScoringSnapshot } from '@/lib/games/board-attempt'
+import { isAttemptExpired, isAttemptTerminalExpired, loadBoundBoardAttempt, type ConnectionsAttemptScoringSnapshot } from '@/lib/games/board-attempt'
 
 // POST /api/connections/submit -- scores Connections play (package A5).
 // Mirrors app/api/match/submit/route.ts's security shape (board-token
@@ -141,7 +141,7 @@ export async function finalizeConnectionsAttempt(sql: NonNullable<ReturnType<typ
             >= ((a.scoring_snapshot->'points'->>'maxMistakes')::int) then 'budget'
           else 'abandoned'
         end,
-        terminal_source=$6, terminal_at=case when $6='expiry' then expires_at else now() end,
+        terminal_source=$6, terminal_at=case when $6='expiry' then coalesce(deadline_at, expires_at) else now() end,
         completion_event_id=(select completion_id from event_ids),
         round_stop_event_id=case when
           (select count(*) from events e where e.board_attempt_id=a.id and e.event_type='group_solved')
@@ -151,7 +151,10 @@ export async function finalizeConnectionsAttempt(sql: NonNullable<ReturnType<typ
           then (select stop_id from event_ids) else null end
       where id=$1 and student_id=$2 and course_id=$3 and game_type='connections'
         and current_token_nonce=$4 and state='open' and current_progress_version=$7
-        and (($6='expiry' and expires_at <= now()) or ($6 <> 'expiry' and expires_at > now()))
+        and (
+          ($6='expiry' and (expires_at <= now() or (deadline_at is not null and deadline_at <= now())))
+          or ($6 <> 'expiry' and expires_at > now() and (deadline_at is null or deadline_at > now()))
+        )
       returning *
     ), progress as (
       select c.*, (select count(*)::int from events e where e.board_attempt_id=c.id and e.event_type='group_solved') as groups,
@@ -172,10 +175,10 @@ export async function finalizeConnectionsAttempt(sql: NonNullable<ReturnType<typ
       from progress p
     ), complete as (
       insert into events (id,session_id,student_id,course_id,event_type,game_type,round,question_id,board_id,board_attempt_id,groups_solved,mistakes_made,terminal_reason,points_delta,occurred_at,
-        mode,lever,adapt_granularity,boards_completed,deselect_count,shuffle_count,time_taken_ms,is_correct,negative_applied,net_after)
+        mode,lever,time_limit,adapt_granularity,boards_completed,deselect_count,shuffle_count,time_taken_ms,is_correct,negative_applied,net_after)
       select completion_event_id,session_id,student_id,course_id,'board_complete','connections',client_round,current_token_nonce,board_id,id,groups,mistakes,
         terminal_reason,terminal_delta,terminal_at,
-        null,'none','board',completed_count,$8::int,$9::int,$10::int,terminal_reason='solved',
+        mode,lever,time_limit,'board',completed_count,$8::int,$9::int,$10::int,terminal_reason='solved',
         terminal_reason='budget' and groups <= ((scoring_snapshot->'points'->>'floorAtOrBelow')::int)
           and ((scoring_snapshot->'points'->>'floorPenalty')::int) <> 0,
         case when prior_net+terminal_delta between -2147483648 and 2147483647 then (prior_net+terminal_delta)::int else null end
@@ -305,7 +308,7 @@ export async function POST(req: Request) {
       ? Response.json({ ok: true, duplicate: true, roundStopped: attempt.roundStopEventId !== null, ...replay })
       : Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
   }
-  if (isAttemptExpired(attempt)) {
+  if (isAttemptExpired(attempt) || (kind === 'guess' && isAttemptTerminalExpired(attempt))) {
     return Response.json({ ok: false, error: 'board attempt expired', expired: true }, { status: 409 })
   }
   const board = buildBoardFromSnapshot(snapshot)
@@ -381,6 +384,7 @@ export async function POST(req: Request) {
         select a.* from board_attempts a
         where a.id=$1 and a.student_id=$2 and a.course_id=$3 and a.game_type='connections'
           and a.current_token_nonce=$4 and a.state='open' and a.expires_at > now()
+          and (a.deadline_at is null or a.deadline_at > now())
           and a.current_progress_version=$14
         for update
       ), eligible as (
@@ -551,11 +555,20 @@ export async function POST(req: Request) {
   // tests/connections.test.ts.
   let commit: { outcome: 'inserted' | 'conflict' | 'error'; roundStopped?: boolean }
   try {
-    const finalized = await finalizeConnectionsAttempt(sql, {
+    let finalized = await finalizeConnectionsAttempt(sql, {
       attemptId: attempt.id, studentId: student.id, courseId, nonce: tokenPayload.nonce,
       progressVersion: attempt.currentProgressVersion,
+      terminalSource: 'client',
       behavior: { complete: body.observations_complete, deselectCount: body.deselect_count, shuffleCount: body.shuffle_count, timeTakenMs: body.time_taken_ms },
     })
+    if (finalized.length === 0 && attempt.deadlineAt !== null) {
+      finalized = await finalizeConnectionsAttempt(sql, {
+        attemptId: attempt.id, studentId: student.id, courseId, nonce: tokenPayload.nonce,
+        progressVersion: attempt.currentProgressVersion,
+        terminalSource: 'expiry',
+        behavior: { complete: body.observations_complete, deselectCount: body.deselect_count, shuffleCount: body.shuffle_count, timeTakenMs: body.time_taken_ms },
+      })
+    }
     commit = { outcome: finalized.length > 0 ? 'inserted' : 'conflict', roundStopped: finalized[0]?.round_stopped === true }
   } catch (err) {
     console.error('connections/submit: attempt finalization failed', err)
