@@ -21,10 +21,10 @@ export async function GET() {
     const boundaryAt = leaderboardBoundary(new Date())
     const snapshot = await captureLeaderboardSnapshot(client, { courseId: course.courseId, studentId: student.id, boundaryAt })
     if (!snapshot.enabled) {
-      return Response.json({ ok: true, enabled: false, snapshotId: null, boundaryAt: null, arm: null, entries: [] })
+      return Response.json({ ok: true, enabled: false, snapshotId: null, boundaryAt: null, arm: null, section: null, entries: [] })
     }
     return Response.json({ ok: true, enabled: true, snapshotId: snapshot.id,
-      boundaryAt: boundaryAt.toISOString(), capturedAt: snapshot.capturedAt, arm: snapshot.arm,
+      boundaryAt: boundaryAt.toISOString(), capturedAt: snapshot.capturedAt, arm: snapshot.arm, section: snapshot.section,
       entries: snapshot.standings.map(entry => ({ rank: entry.rank, firstName: entry.firstName,
         points: entry.points, isYou: entry.studentId === student.id })) })
   } catch (error) {
@@ -36,7 +36,7 @@ export async function GET() {
 }
 
 /** UI acknowledgement after the approved panel has rendered. The snapshot
- * identity, course and timer arm are rechecked against the signed-in student. */
+ * identity, course and section are rechecked against the signed-in student. */
 export async function POST(req: Request) {
   const student = await getCurrentStudent()
   if (!student) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
@@ -52,13 +52,14 @@ export async function POST(req: Request) {
   if (!sql) return serviceUnavailable()
   try {
     const inserted = await sql`
-      insert into leaderboard_exposures (snapshot_id, student_id, course_id, experimental_arm)
-      select s.id, ${student.id}, s.course_id, s.experimental_arm
+      insert into leaderboard_exposures (snapshot_id, student_id, course_id, experimental_arm, section)
+      select s.id, ${student.id}, s.course_id, s.experimental_arm, s.section
       from leaderboard_snapshots s
       join course_enrollments en on en.course_id = s.course_id and en.student_id = ${student.id}
+      left join course_roster cr on cr.course_id = s.course_id and cr.claimed_by = ${student.id}
       join courses c on c.id = s.course_id
       where s.id = ${snapshotId} and s.course_id = ${course.courseId}
-        and s.experimental_arm = en.experimental_arm
+        and (s.section is null or s.section = cr.section)
         and c.leaderboard_approved_at is not null and c.leaderboard_approval_reference is not null
         and exists (select 1 from course_roster where course_id = c.id)
         and not exists (select 1 from course_roster where course_id = c.id
@@ -71,9 +72,11 @@ export async function POST(req: Request) {
         select e.id from leaderboard_exposures e
         join leaderboard_snapshots s on s.id = e.snapshot_id
         join course_enrollments en on en.course_id = s.course_id and en.student_id = e.student_id
+        left join course_roster cr on cr.course_id = s.course_id and cr.claimed_by = e.student_id
         join courses c on c.id = s.course_id
         where e.snapshot_id = ${snapshotId} and e.student_id = ${student.id}
-          and s.course_id = ${course.courseId} and s.experimental_arm = en.experimental_arm
+          and s.course_id = ${course.courseId}
+          and (s.section is null or s.section = cr.section)
           and c.leaderboard_approved_at is not null and c.leaderboard_approval_reference is not null
           and exists (select 1 from course_roster where course_id = c.id)
           and not exists (select 1 from course_roster where course_id = c.id

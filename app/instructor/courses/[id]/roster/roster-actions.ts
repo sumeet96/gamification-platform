@@ -194,3 +194,59 @@ export async function removeRosterEntry(
     return { success: false, error: 'Failed to remove roster entry.' }
   }
 }
+
+export interface SectionTimerState {
+  success: boolean
+  error?: string
+}
+
+export async function updateSectionTimerSetting(
+  prevState: SectionTimerState | null,
+  formData: FormData
+): Promise<SectionTimerState> {
+  const instructor = await getCurrentInstructor()
+  if (!instructor) return { success: false, error: 'Unauthorized' }
+
+  const courseId = parseInt(String(formData.get('courseId') ?? ''), 10)
+  const section = String(formData.get('section') ?? '').trim()
+  const timerArm = String(formData.get('timerArm') ?? '').trim()
+
+  if (!Number.isSafeInteger(courseId) || !section || (timerArm !== 'time-tight' && timerArm !== 'time-off')) {
+    return { success: false, error: 'Invalid section timer setting request.' }
+  }
+
+  const sql = getSql()
+  if (!sql) return { success: false, error: 'DB not configured' }
+
+  const [course] = await sql`select id from courses where id = ${courseId} and instructor_id = ${instructor.id}`
+  if (!course) return { success: false, error: 'Forbidden: You do not own this course.' }
+
+  try {
+    await sql`
+      insert into course_section_settings (course_id, section, timer_arm, updated_at)
+      values (${courseId}, ${section}, ${timerArm}, now())
+      on conflict (course_id, section) do update
+      set timer_arm = excluded.timer_arm,
+          updated_at = now()
+    `
+
+    // Propagate the arm change to all enrolled students in this section
+    await sql`
+      update course_enrollments ce
+      set experimental_arm = ${timerArm}
+      from course_roster cr
+      where cr.course_id = ce.course_id
+        and cr.claimed_by = ce.student_id
+        and ce.course_id = ${courseId}
+        and cr.section = ${section}
+    `
+
+    revalidatePath(`/instructor/courses/${courseId}`)
+    revalidatePath(`/instructor/courses/${courseId}/roster`)
+    return { success: true }
+  } catch (err) {
+    console.error('Failed to update section timer setting', err)
+    return { success: false, error: 'Failed to update section timer setting.' }
+  }
+}
+

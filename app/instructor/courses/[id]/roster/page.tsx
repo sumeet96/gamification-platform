@@ -6,6 +6,8 @@ import { ChevronLeft, Users } from 'lucide-react'
 import Link from 'next/link'
 import RosterForm, { AssignMissingSectionsForm, RemoveRosterButton } from './roster-form'
 
+import SectionTimerControls, { type SectionTimerInfo } from '../section-timer-toggle'
+
 export const dynamic = 'force-dynamic'
 
 export default async function RosterPage({ params }: { params: Promise<{ id: string }> }) {
@@ -45,6 +47,30 @@ export default async function RosterPage({ params }: { params: Promise<{ id: str
     order by roll_number
   `
 
+  const sectionSettings = await sql`
+    select cr.section,
+      coalesce(s.timer_arm, case when cr.section = 'Section B' then 'time-off' else 'time-tight' end) as timer_arm,
+      count(*)::int as student_count,
+      count(cr.claimed_by)::int as claimed_count
+    from course_roster cr
+    left join course_section_settings s on s.course_id = cr.course_id and s.section = cr.section
+    where cr.course_id = ${courseId} and cr.section is not null and btrim(cr.section) <> ''
+    group by cr.section, s.timer_arm
+    order by cr.section
+  `
+
+  const sectionsList: SectionTimerInfo[] = sectionSettings.length > 0
+    ? sectionSettings.map((r) => ({
+        section: String(r.section),
+        timerArm: (r.timer_arm === 'time-off' ? 'time-off' : 'time-tight') as 'time-tight' | 'time-off',
+        studentCount: Number(r.student_count),
+        claimedCount: Number(r.claimed_count),
+      }))
+    : [
+        { section: 'Section A', timerArm: 'time-tight', studentCount: 0, claimedCount: 0 },
+        { section: 'Section B', timerArm: 'time-off', studentCount: 0, claimedCount: 0 },
+      ]
+
   return (
     <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4 py-8">
       <div className="mx-auto max-w-5xl">
@@ -60,6 +86,11 @@ export default async function RosterPage({ params }: { params: Promise<{ id: str
             <h1 className="text-3xl font-black text-white">Roster</h1>
             <p className="text-slate-400 text-sm">{course.name}</p>
           </div>
+        </div>
+
+        {/* Section Timer Controls */}
+        <div className="mb-8">
+          <SectionTimerControls courseId={courseId} sections={sectionsList} />
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">

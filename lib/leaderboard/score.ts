@@ -1,7 +1,7 @@
 // Study rule: quitting Match costs the same leaderboard points as timing out
 // its six-pair board. Ordinary Match game scoring and pair events stay intact.
 export const MATCH_ABANDON_LEADERBOARD_PENALTY = -20
-export const LEADERBOARD_SCORING_VERSION = 'v5'
+export const LEADERBOARD_SCORING_VERSION = 'v6'
 
 export interface LeaderboardScoreEvent {
   eventId?: string | number | null

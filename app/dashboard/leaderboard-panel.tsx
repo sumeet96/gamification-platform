@@ -20,6 +20,7 @@ type LeaderboardResponse =
       snapshotId: string | null
       boundaryAt: string | null
       arm: 'time-tight' | 'time-off' | null
+      section: string | null
       entries: LeaderboardEntry[]
     }
   | { ok: false; error: string }
@@ -121,10 +122,12 @@ export default function LeaderboardPanel() {
         <div>
           <h2 id="leaderboard-heading" className="flex items-center gap-2 text-xl font-black text-white">
             <Trophy className="h-5 w-5 text-amber-300" aria-hidden="true" />
-            Standings
+            {data.section ? `${data.section} Standings` : 'Standings'}
           </h2>
           <p className="mt-1 text-sm text-slate-400">
-            Your timer group&apos;s course points across released content.
+            {data.section
+              ? `Your section's course points across released content.`
+              : `Your course points across released content.`}
           </p>
         </div>
         <div className="shrink-0 flex flex-col sm:items-end gap-1.5 text-xs">

@@ -1573,6 +1573,16 @@ create table if not exists course_section_timer_balance (
     check (last_assigned_arm in ('time-tight', 'time-off'))
 );
 
+create table if not exists course_section_settings (
+  course_id bigint not null references courses(id) on delete cascade,
+  section text not null,
+  timer_arm text not null default 'time-tight',
+  updated_at timestamptz not null default now(),
+  constraint course_section_settings_pkey primary key (course_id, section),
+  constraint course_section_settings_timer_arm_check check (timer_arm in ('time-tight', 'time-off')),
+  constraint course_section_settings_section_not_empty check (btrim(section) <> '')
+);
+
 create or replace function assign_timer_arm_for_roster(
   p_course_id bigint,
   p_roll_number text,
@@ -1584,15 +1594,8 @@ volatile
 as $$
 declare
   v_section       text;
-  v_tight_count   int;
-  v_off_count     int;
-  v_initial_arm   text;
-  v_assigned_arm  text;
+  v_arm           text;
 begin
-  if p_tie_bit is null or p_tie_bit not in (0, 1) then
-    raise exception 'tie bit must be 0 or 1';
-  end if;
-
   select r.section
   into v_section
   from course_roster r
@@ -1604,87 +1607,27 @@ begin
       p_course_id, p_roll_number;
   end if;
 
-  -- Legacy/test roster rows may have section NULL. They form one explicit
-  -- NULL stratum (IS NOT DISTINCT FROM below) rather than disappearing from
-  -- the counts. Pilot readiness must establish that every real roster row has
-  -- a section before signup; the schema stays nullable to preserve history.
-  perform pg_advisory_xact_lock(
-    hashtextextended(
-      'timer-arm:' || p_course_id::text || ':'
-        || case when v_section is null then 'null' else 'value:' || v_section end,
-      0
-    )
-  );
+  if v_section is null or btrim(v_section) = '' then
+    return 'time-tight';
+  end if;
 
-  select
-    count(*) filter (where ce.experimental_arm = 'time-tight')::int,
-    count(*) filter (where ce.experimental_arm = 'time-off')::int
-  into v_tight_count, v_off_count
-  from course_enrollments ce
-  join course_roster r
-    on r.course_id = ce.course_id
-   and r.claimed_by = ce.student_id
-  where ce.course_id = p_course_id
-    and r.section is not distinct from v_section;
+  select timer_arm
+  into v_arm
+  from course_section_settings
+  where course_id = p_course_id
+    and section = v_section;
 
-  v_initial_arm := case
-    when v_tight_count < v_off_count then 'time-tight'
-    when v_off_count < v_tight_count then 'time-off'
-    when p_tie_bit = 0 then 'time-tight'
-    else 'time-off'
-  end;
+  if v_arm is not null then
+    return v_arm;
+  end if;
 
-  insert into course_section_timer_balance (
-    course_id,
-    section,
-    time_tight_count,
-    time_off_count,
-    last_assigned_arm
-  ) values (
-    p_course_id,
-    v_section,
-    v_tight_count + case when v_initial_arm = 'time-tight' then 1 else 0 end,
-    v_off_count + case when v_initial_arm = 'time-off' then 1 else 0 end,
-    v_initial_arm
-  )
-  on conflict on constraint course_section_timer_balance_key do update
-  set time_tight_count = greatest(
-        course_section_timer_balance.time_tight_count,
-        v_tight_count
-      ) + case
-        when greatest(course_section_timer_balance.time_tight_count, v_tight_count)
-           < greatest(course_section_timer_balance.time_off_count, v_off_count)
-          or (
-            greatest(course_section_timer_balance.time_tight_count, v_tight_count)
-              = greatest(course_section_timer_balance.time_off_count, v_off_count)
-            and p_tie_bit = 0
-          )
-        then 1 else 0 end,
-      time_off_count = greatest(
-        course_section_timer_balance.time_off_count,
-        v_off_count
-      ) + case
-        when greatest(course_section_timer_balance.time_off_count, v_off_count)
-           < greatest(course_section_timer_balance.time_tight_count, v_tight_count)
-          or (
-            greatest(course_section_timer_balance.time_tight_count, v_tight_count)
-              = greatest(course_section_timer_balance.time_off_count, v_off_count)
-            and p_tie_bit = 1
-          )
-        then 1 else 0 end,
-      last_assigned_arm = case
-        when greatest(course_section_timer_balance.time_tight_count, v_tight_count)
-           < greatest(course_section_timer_balance.time_off_count, v_off_count)
-          or (
-            greatest(course_section_timer_balance.time_tight_count, v_tight_count)
-              = greatest(course_section_timer_balance.time_off_count, v_off_count)
-            and p_tie_bit = 0
-          )
-        then 'time-tight' else 'time-off' end,
-      updated_at = now()
-  returning last_assigned_arm into v_assigned_arm;
+  v_arm := case when v_section = 'Section B' then 'time-off' else 'time-tight' end;
 
-  return v_assigned_arm;
+  insert into course_section_settings (course_id, section, timer_arm)
+  values (p_course_id, v_section, v_arm)
+  on conflict (course_id, section) do nothing;
+
+  return v_arm;
 end;
 $$;
 
@@ -2528,8 +2471,9 @@ create table if not exists leaderboard_snapshots (
     check (btrim(scoring_version) <> ''),
   constraint leaderboard_snapshots_cutoff_check
     check (cutoff_at = boundary_at),
+  section            text,
   constraint leaderboard_snapshots_natural_key
-    unique (course_id, experimental_arm, boundary_at, scoring_version)
+    unique nulls not distinct (course_id, section, experimental_arm, boundary_at, scoring_version)
 );
 
 create index if not exists leaderboard_snapshots_latest_idx
@@ -2547,9 +2491,10 @@ create table if not exists leaderboard_exposures (
   constraint leaderboard_exposures_snapshot_fkey
     foreign key (snapshot_id, course_id, experimental_arm)
     references leaderboard_snapshots (id, course_id, experimental_arm),
+  section          text,
   constraint leaderboard_exposures_enrollment_fkey
-    foreign key (student_id, course_id, experimental_arm)
-    references course_enrollments (student_id, course_id, experimental_arm),
+    foreign key (student_id, course_id)
+    references course_enrollments (student_id, course_id),
   constraint leaderboard_exposures_arm_check
     check (experimental_arm in ('time-tight', 'time-off'))
 );

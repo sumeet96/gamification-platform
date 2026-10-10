@@ -1,6 +1,32 @@
-# Current state — 7 October 2026
+# Current state — 10 October 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
+
+## Section-based timer controls and separate per-section leaderboards (10 October 2026)
+
+Following supervisor review of student testing where differing timer behaviors were observed between
+classmates, Prof. Harshit Singh ruled that individual within-section random assignment creates spillover
+and cross-talk confusion within physical classrooms. He instructed that the design must partition cleanly
+across non-interacting groups (the two course sections: `Section A` and `Section B`) with instructor controls,
+and confirmed that dedicated separate leaderboards must exist for each section.
+
+**Delivered and verified against live Neon `main`:**
+1. **Decision and transcript recorded:** Documented supervisor transcript in `docs/meeting/2026-10-10_supervisor-section-timer-decision.md` and appended settled ruling to `DECISIONS.md`.
+2. **Database Migration (`db/055_section_timer_and_leaderboards.sql`):**
+   - Created `course_section_settings` table to persist instructor-selected timer arms per section (`time-tight` vs `time-off`).
+   - Replaced `assign_timer_arm_for_roster` function to assign students directly from their section's configured setting (defaulting Section A to `time-tight`, Section B to `time-off`).
+   - Relaxed `leaderboard_exposures` FK to `course_enrollments(student_id, course_id)` and added `section text` so enrollment timer arms can be updated without FK violations.
+   - Backfilled existing enrollments so all students in Section A are `time-tight` and all in Section B are `time-off`.
+   - Updated `leaderboard_snapshots` to add `section text` and widened the natural key to `unique nulls not distinct (course_id, section, experimental_arm, boundary_at, scoring_version)`.
+   - Executed isolated capability/rejection rollback probes, followed by clean application to live Neon `main`.
+3. **Instructor UI Controls (`SectionTimerControls`):**
+   - Added interactive `SectionTimerControls` component in both Course Management (`app/instructor/courses/[id]/page.tsx`) and Roster (`app/instructor/courses/[id]/roster/page.tsx`).
+   - Server action `updateSectionTimerSetting` validates ownership, updates `course_section_settings`, and immediately synchronizes `course_enrollments.experimental_arm` for all enrolled students in that section.
+4. **Section-Partitioned Leaderboards (`v6`):**
+   - Updated `lib/leaderboard/snapshot.ts` to compute and capture snapshots partitioned by section, isolating Section A students from Section B students.
+   - Updated `app/api/leaderboard/route.ts` and `app/dashboard/leaderboard-panel.tsx` to serve and display section-branded standings ("Section A Standings" / "Section B Standings").
+   - Bumped `LEADERBOARD_SCORING_VERSION` to `v6` to preserve immutable historical snapshots (`v1`–`v5`).
+5. **Quality Gates:** 918/918 tests passing (`npm test`), `npx tsc --noEmit` clean, verified live against Neon database.
 
 ## Professor's publication and student-timer reports (7 October 2026)
 
