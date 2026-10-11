@@ -8,12 +8,13 @@ import {
 import { useGame } from '@/lib/game/game-context'
 import { useExperimentalArm } from '@/lib/game/use-experimental-arm'
 import { CONNECTIONS_TIME_LIMIT } from '@/lib/games/connections'
-import { visibleSecondsAfterServe } from '@/lib/game/serve-timer'
+import { connectionsClientDeadline, connectionsSecondsRemaining } from '@/lib/games/connections-timer'
 import { FIXED_DIFFICULTY, type GameConfig, type RoundSummary } from '@/lib/game/engine'
 import { getGame, type PartitionBoardPoints } from '@/lib/games/registry'
 import { useAbandonOnPagehide } from '@/lib/game/use-abandon-on-pagehide'
 import { classifyServeResponse } from '@/lib/games/serve-response'
 import { isConnectionsServePayload } from '@/lib/games/serve-payload'
+import { isConnectionsCompletion } from '@/lib/games/connections-result'
 
 // Package A5: Connections. Mirrors app/games/match/page.tsx's phase structure
 // (setup -> loading -> playing -> boardResult -> roundResult) and its
@@ -64,6 +65,9 @@ interface BoardData {
   isPracticeMode?: boolean
   timeLimited?: boolean
   remainingTimeSeconds?: number | null
+  deadlineAtEpochMs?: number | null
+  measuredAtEpochMs?: number | null
+  processingTimeMs?: number | null
 }
 interface SolvedGroup { groupId: string; groupOrdinal: number; label: string; tileIds: string[] }
 
@@ -165,6 +169,8 @@ export default function ConnectionsGame() {
   const tilesByIdRef = useRef<Map<string, Tile>>(new Map())
   const completedBoardCountRef = useRef(0)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const clientDeadlineRef = useRef<number | null>(null)
+  const pendingCompletionRef = useRef<{ reason: 'solved' | 'budget' | 'abandoned'; timedOut: boolean } | null>(null)
 
   function abandonFailedServe(cfg: GameConfig, round: number, boardOrdinal: number) {
     // A round does not exist until its first board is served. Preserve the
@@ -191,10 +197,34 @@ export default function ConnectionsGame() {
       const data = await res.json() as {
         ok?: unknown; error?: unknown; retryable?: unknown
         tiles?: unknown; boardToken?: unknown; boardId?: unknown; progressVersion?: unknown
-        solvedGroups?: unknown; mistakes?: unknown
+        solvedGroups?: unknown; mistakes?: unknown; groupsSolved?: unknown
         observationsComplete?: unknown; attemptSessionId?: unknown; clientRound?: unknown; boardOrdinal?: unknown; createdByRequest?: unknown
         isPracticeMode?: unknown; lever?: unknown; remainingTimeSeconds?: unknown
+        deadlineAtEpochMs?: unknown; measuredAtEpochMs?: unknown; processingTimeMs?: unknown
+        closed?: unknown; terminalReason?: unknown; roundStopped?: unknown; pointsDelta?: unknown
       }
+
+      // F5 fix: Closed logical identity replay. Reconcile saved terminal state
+      // without inventing synthetic round_start or round_stop events.
+      if (res.ok && data?.ok === true && data.closed === true) {
+        if (!isConnectionsCompletion(data) || data.attemptSessionId !== sessionId
+          || data.clientRound !== round || data.boardOrdinal !== boardOrdinal) {
+          setBoardError('Connections results are temporarily unavailable. Please try again.')
+          setPhase('setup')
+          return
+        }
+        if (data.roundStopped === true && data.attemptSessionId === sessionId) {
+          noteServerOwnedRoundTerminal(data.clientRound as number)
+        }
+        setRoundNo(round)
+        setRoundSummaryIncomplete(true)
+        completedBoardCountRef.current = boardOrdinal - 1
+        setBoard({ tiles: [], boardToken: '', boardId: '', progressVersion: 0,
+          observationsComplete: false, attemptSessionId: sessionId, clientRound: round, boardOrdinal })
+        applyCompleteResult(data as unknown as CompleteResponse)
+        return
+      }
+
       const responseKind = classifyServeResponse(
         res.status,
         data,
@@ -222,10 +252,19 @@ export default function ConnectionsGame() {
       setRoundNo(servedRound)
       tilesByIdRef.current = new Map(tiles.map((t) => [t.contentItemId, t]))
 
-      const isTimeLimited = (data.lever === 'time' || cfg.lever === 'time') && typeof data.remainingTimeSeconds === 'number'
-      const secondsRemaining = isTimeLimited
-        ? visibleSecondsAfterServe(data.remainingTimeSeconds as number, performance.now() - serveStartedAt)
-        : null
+      const isTimeLimited = data.lever === 'time'
+      const responseReceivedAtMonotonicMs = performance.now()
+      let secondsRemaining: number | null = null
+      if (isTimeLimited) {
+        clientDeadlineRef.current = connectionsClientDeadline({
+          deadlineAtEpochMs: data.deadlineAtEpochMs as number,
+          measuredAtEpochMs: data.measuredAtEpochMs as number,
+          processingTimeMs: data.processingTimeMs as number,
+        }, serveStartedAt, responseReceivedAtMonotonicMs)
+        secondsRemaining = connectionsSecondsRemaining(clientDeadlineRef.current, responseReceivedAtMonotonicMs)
+      } else {
+        clientDeadlineRef.current = null
+      }
 
       setBoard({
         tiles,
@@ -239,6 +278,9 @@ export default function ConnectionsGame() {
         isPracticeMode: Boolean(data.isPracticeMode),
         timeLimited: isTimeLimited,
         remainingTimeSeconds: secondsRemaining,
+        deadlineAtEpochMs: data.deadlineAtEpochMs as number | null,
+        measuredAtEpochMs: data.measuredAtEpochMs as number | null,
+        processingTimeMs: data.processingTimeMs as number | null,
       })
       setTileOrder(tiles.map((t) => t.contentItemId))
       setSolvedGroups(data.solvedGroups as SolvedGroup[])
@@ -305,7 +347,7 @@ export default function ConnectionsGame() {
   }
 
   function stopRound() {
-    emit({
+    if (lastScored?.roundStopped !== true) emit({
       event_type: 'round_stop', game_type: CONNECTIONS_GAME_ID,
       mode: activeConfig.mode, lever: activeConfig.lever, round: roundNo,
       session_id: board?.attemptSessionId,
@@ -406,6 +448,13 @@ export default function ConnectionsGame() {
       })
       const data = (await res.json()) as GuessResponse
       if (!res.ok || !data?.ok) {
+        if ((data as { expired?: unknown })?.expired) {
+          // F10: The server rejected this guess because the attempt expired.
+          // Trigger immediate authoritative finalization/reconciliation.
+          setTimeLeft(0)
+          void completeBoardRef.current('abandoned', { timedOut: true })
+          return
+        }
         if (data?.stale) {
           void fetchBoard(activeConfig, roundNo, roundTotals.boardsPlayed + 1)
         } else if (data?.duplicate) {
@@ -495,6 +544,7 @@ export default function ConnectionsGame() {
   ) {
     if (!board || completeGuardRef.current) return
     completeGuardRef.current = true
+    pendingCompletionRef.current = { reason, timedOut: opts?.timedOut === true }
     if (timerRef.current) {
       clearInterval(timerRef.current)
       timerRef.current = null
@@ -531,11 +581,12 @@ export default function ConnectionsGame() {
       })
       if (reason === 'abandoned' && !opts?.timedOut) return // fire-and-forget: navigating away regardless
       const data = (await res.json()) as CompleteResponse
-      if (data.roundStopped === true && board.attemptSessionId === sessionId) {
+      const completeResult = isConnectionsCompletion(data)
+      if (completeResult && data.roundStopped === true && board.attemptSessionId === sessionId) {
         noteServerOwnedRoundTerminal(board.clientRound)
       }
-      if (!res.ok || !data?.ok) {
-        if (data?.duplicate) {
+      if (!res.ok || !data?.ok || !completeResult) {
+        if (data?.duplicate && completeResult) {
           // FIX 7: the first attempt's response was lost (network drop, tab
           // suspend) but the server already scored it -- reconcile from the
           // read-back instead of dead-ending here (previously: lastScored
@@ -545,6 +596,7 @@ export default function ConnectionsGame() {
         }
         console.error('connections: /api/connections/submit complete failed', data)
         setCompleteError('Could not finalise this board -- your score may not be saved. Try again.')
+        setPhase('boardResult')
         setTimerResetKey((k) => k + 1)
         return
       }
@@ -553,6 +605,7 @@ export default function ConnectionsGame() {
       if (reason === 'abandoned' && !opts?.timedOut) return
       console.error('connections: /api/connections/submit complete request failed', err)
       setCompleteError('Could not finalise this board -- your score may not be saved. Try again.')
+      setPhase('boardResult')
       setTimerResetKey((k) => k + 1)
     } finally {
       completeGuardRef.current = false
@@ -561,7 +614,9 @@ export default function ConnectionsGame() {
 
   function retryComplete(reason: 'solved' | 'budget' | 'abandoned') {
     completeGuardRef.current = false
-    void completeBoard(reason, { timedOut: reason === 'abandoned' })
+    const pending = pendingCompletionRef.current
+    setCompleteError(null)
+    void completeBoard(pending?.reason ?? reason, { timedOut: pending?.timedOut ?? reason === 'abandoned' })
   }
 
   const completeBoardRef = useRef(completeBoard)
@@ -569,23 +624,36 @@ export default function ConnectionsGame() {
     completeBoardRef.current = completeBoard
   })
 
-  // Timer (time-pressure arm only)
+  // Timer (time-pressure arm only): monotonic deadline calculation on ticks and resume
   useEffect(() => {
-    if (phase !== 'playing' || !board?.timeLimited) return
-    const iv = setInterval(() => {
-      if (completeGuardRef.current) return
-      setTimeLeft((prev) => {
-        if (prev <= 1) {
-          void completeBoardRef.current('abandoned', { timedOut: true })
-          return 0
-        }
-        return prev - 1
-      })
-    }, 1000)
+    if (phase !== 'playing' || !board?.timeLimited || clientDeadlineRef.current === null) return
+
+    function checkDeadline() {
+      if (completeGuardRef.current || clientDeadlineRef.current === null) return
+      const remainingSec = connectionsSecondsRemaining(clientDeadlineRef.current, performance.now())
+      setTimeLeft(remainingSec)
+      if (remainingSec <= 0) {
+        void completeBoardRef.current('abandoned', { timedOut: true })
+      }
+    }
+
+    const iv = setInterval(checkDeadline, 500)
     timerRef.current = iv
+
+    function onVisibilityOrPageshow() {
+      if (document.visibilityState === 'visible') {
+        checkDeadline()
+      }
+    }
+
+    document.addEventListener('visibilitychange', onVisibilityOrPageshow)
+    window.addEventListener('pageshow', onVisibilityOrPageshow)
+
     return () => {
       clearInterval(iv)
       if (timerRef.current === iv) timerRef.current = null
+      document.removeEventListener('visibilitychange', onVisibilityOrPageshow)
+      window.removeEventListener('pageshow', onVisibilityOrPageshow)
     }
   }, [phase, timerResetKey, board?.timeLimited])
 
@@ -601,6 +669,10 @@ export default function ConnectionsGame() {
   }, [phase, board, solvedGroups.length, mistakes])
 
   function nextBoard() {
+    if (lastScored?.roundStopped === true) {
+      router.push('/')
+      return
+    }
     const isFinalBoard = roundTotals.boardsPlayed >= BOARDS_PER_ROUND || (board?.boardOrdinal ?? 0) >= BOARDS_PER_ROUND
     if (isFinalBoard) {
       finishRound()
@@ -1074,7 +1146,7 @@ export default function ConnectionsGame() {
             >
               <div className="relative bg-gradient-to-r from-blue-600 to-cyan-600 rounded-lg px-6 py-3">
                 <p className="font-black text-white text-center">
-                  {roundTotals.boardsPlayed >= BOARDS_PER_ROUND || (board?.boardOrdinal ?? 0) >= BOARDS_PER_ROUND ? 'See Round Results' : 'Next Board'}
+                  {lastScored?.roundStopped === true ? 'Back to Dashboard' : roundTotals.boardsPlayed >= BOARDS_PER_ROUND || (board?.boardOrdinal ?? 0) >= BOARDS_PER_ROUND ? 'See Round Results' : 'Next Board'}
                 </p>
               </div>
             </button>

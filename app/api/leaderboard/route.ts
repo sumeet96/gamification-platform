@@ -59,7 +59,7 @@ export async function POST(req: Request) {
       left join course_roster cr on cr.course_id = s.course_id and cr.claimed_by = ${student.id}
       join courses c on c.id = s.course_id
       where s.id = ${snapshotId} and s.course_id = ${course.courseId}
-        and (s.section is null or s.section = cr.section)
+        and s.section = cr.section
         and c.leaderboard_approved_at is not null and c.leaderboard_approval_reference is not null
         and exists (select 1 from course_roster where course_id = c.id)
         and not exists (select 1 from course_roster where course_id = c.id
@@ -76,7 +76,7 @@ export async function POST(req: Request) {
         join courses c on c.id = s.course_id
         where e.snapshot_id = ${snapshotId} and e.student_id = ${student.id}
           and s.course_id = ${course.courseId}
-          and (s.section is null or s.section = cr.section)
+          and s.section = cr.section
           and c.leaderboard_approved_at is not null and c.leaderboard_approval_reference is not null
           and exists (select 1 from course_roster where course_id = c.id)
           and not exists (select 1 from course_roster where course_id = c.id

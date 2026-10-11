@@ -1583,6 +1583,46 @@ create table if not exists course_section_settings (
   constraint course_section_settings_section_not_empty check (btrim(section) <> '')
 );
 
+-- db/058: Append-only research transition ledger for section treatment changes (F8).
+create table if not exists course_section_treatment_history (
+  id                           bigserial    primary key,
+  course_id                    bigint       not null references courses(id) on delete cascade,
+  section                      text         not null,
+  timer_arm                    text         not null check (timer_arm in ('time-tight', 'time-off')),
+  changed_by                   text         references instructors(id),
+  session_label                text,
+  active_content_release_id    text,
+  effective_from               timestamptz  not null default now(),
+
+  constraint course_section_treatment_history_section_nonempty check (btrim(section) <> '')
+);
+
+create index if not exists course_section_treatment_history_course_sec_idx
+  on course_section_treatment_history (course_id, section, effective_from desc);
+
+create or replace function reject_treatment_history_mutation()
+returns trigger
+language plpgsql
+as $$
+begin
+  raise exception 'course_section_treatment_history is an append-only research ledger and cannot be updated or deleted';
+end;
+$$;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_trigger
+    where tgname = 'course_section_treatment_history_no_mutation'
+      and tgrelid = 'course_section_treatment_history'::regclass
+  ) then
+    create trigger course_section_treatment_history_no_mutation
+    before update or delete on course_section_treatment_history
+    for each row execute function reject_treatment_history_mutation();
+  end if;
+end $$;
+
+
 create or replace function assign_timer_arm_for_roster(
   p_course_id bigint,
   p_roll_number text,
@@ -1611,21 +1651,14 @@ begin
     return 'time-tight';
   end if;
 
-  select timer_arm
-  into v_arm
-  from course_section_settings
-  where course_id = p_course_id
-    and section = v_section;
-
-  if v_arm is not null then
-    return v_arm;
-  end if;
-
-  v_arm := case when v_section = 'Section B' then 'time-off' else 'time-tight' end;
-
-  insert into course_section_settings (course_id, section, timer_arm)
-  values (p_course_id, v_section, v_arm)
-  on conflict (course_id, section) do nothing;
+  -- db/056: assignment and section toggles hold this row through commit.
+  -- Return the actual conflict winner and preserve its update timestamp.
+  insert into course_section_settings as settings (course_id, section, timer_arm)
+  values (p_course_id, v_section,
+    case when v_section = 'Section B' then 'time-off' else 'time-tight' end)
+  on conflict (course_id, section) do update
+    set timer_arm = settings.timer_arm
+  returning timer_arm into v_arm;
 
   return v_arm;
 end;
@@ -2456,6 +2489,7 @@ create table if not exists leaderboard_snapshots (
   entry_count        int         not null,
   captured_at        timestamptz not null default now(),
   capture_snapshot   text,
+  expected_sections  jsonb,
   created_at         timestamptz not null default now(),
 
   constraint leaderboard_snapshots_id_course_key unique (id, course_id),
@@ -2471,6 +2505,8 @@ create table if not exists leaderboard_snapshots (
     check (btrim(scoring_version) <> ''),
   constraint leaderboard_snapshots_cutoff_check
     check (cutoff_at = boundary_at),
+  constraint leaderboard_snapshots_expected_sections_check
+    check (expected_sections is null or jsonb_typeof(expected_sections) = 'array'),
   section            text,
   constraint leaderboard_snapshots_natural_key
     unique nulls not distinct (course_id, section, experimental_arm, boundary_at, scoring_version)

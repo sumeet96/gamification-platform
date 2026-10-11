@@ -4,6 +4,7 @@ import { getSql } from '@/lib/db/client'
 import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 import { parseRosterPaste, type RosterRejection } from '@/lib/identity/roll-number'
 import { revalidatePath } from 'next/cache'
+import { synchronizeSectionTimer } from '@/lib/instructor/section-timer'
 
 export interface AddRosterState {
   success: boolean
@@ -211,7 +212,7 @@ export async function updateSectionTimerSetting(
   const section = String(formData.get('section') ?? '').trim()
   const timerArm = String(formData.get('timerArm') ?? '').trim()
 
-  if (!Number.isSafeInteger(courseId) || !section || (timerArm !== 'time-tight' && timerArm !== 'time-off')) {
+  if (!Number.isSafeInteger(courseId) || courseId <= 0 || !section || section.length > 64 || (timerArm !== 'time-tight' && timerArm !== 'time-off')) {
     return { success: false, error: 'Invalid section timer setting request.' }
   }
 
@@ -221,25 +222,13 @@ export async function updateSectionTimerSetting(
   const [course] = await sql`select id from courses where id = ${courseId} and instructor_id = ${instructor.id}`
   if (!course) return { success: false, error: 'Forbidden: You do not own this course.' }
 
-  try {
-    await sql`
-      insert into course_section_settings (course_id, section, timer_arm, updated_at)
-      values (${courseId}, ${section}, ${timerArm}, now())
-      on conflict (course_id, section) do update
-      set timer_arm = excluded.timer_arm,
-          updated_at = now()
-    `
+  const sessionLabel = String(formData.get('sessionLabel') ?? '').trim() || null
 
-    // Propagate the arm change to all enrolled students in this section
-    await sql`
-      update course_enrollments ce
-      set experimental_arm = ${timerArm}
-      from course_roster cr
-      where cr.course_id = ce.course_id
-        and cr.claimed_by = ce.student_id
-        and ce.course_id = ${courseId}
-        and cr.section = ${section}
-    `
+  try {
+    await synchronizeSectionTimer(sql, courseId, section, timerArm, {
+      instructorId: instructor.id,
+      sessionLabel,
+    })
 
     revalidatePath(`/instructor/courses/${courseId}`)
     revalidatePath(`/instructor/courses/${courseId}/roster`)

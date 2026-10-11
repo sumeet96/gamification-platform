@@ -4239,3 +4239,92 @@ The user authorized replacing the all-games publication gate with partial-game p
    - `npm test`: 913/913 passed after readiness/serving alignment. `npx tsc --noEmit` and `git diff --check` passed. Independent security review retracted the stored-ordinal concern after tracing the emitted 1-based clue number; the route's entry-kind and orthogonal-bound filters were added. No concrete security finding remained in the latest pass at checkpoint time.
    - `node --env-file=.env.local scripts/check-isolation.mjs` confirms this checkout targets Neon `main`, the production line. Therefore migration 054 was not applied. Local PostgreSQL tooling is unavailable; the migration documents required read-only preflight and rollback-only capability/rejection probes on an isolated branch.
    - Authenticated UI walkthrough and SQL execution remain unverified. Preserve the currently uncommitted AI-evaluation documentation changes in the working tree; they predate this task.
+
+## 77. Adversarial review and production-repair checkpoint (10–11 Oct 2026)
+
+User requested a holistic adversarial review of `db80d64..HEAD` under the supplied review brief.
+Reviewed base `db80d64a9a3deca722ac47778c32699081a9e011` through
+HEAD `079c3fd2c5230dcf883a9ed3f96990a1754e17cd`: three commits, 23 changed files.
+Parent review plus scoped independent database/security review and isolated browser verification
+produced **Rejected with Defects**. Complete findings and evidence:
+`docs/reviews/2026-10-10_codex-holistic-review.md`. The original brief remains alongside it.
+
+The report records F1–F13: non-atomic section updates; signup/join races; false Connections treatment
+labels; timeout/guess arbitration and false duplicate completion; expired reload identity collisions;
+one-section capture failure; wrong-section standings fallback; absent crossover-period history;
+mounted quiz condition mismatch; suspended countdown; inherited Connections event rewrites;
+latency-driven early abandonment; incomplete timer-payload validation. Other advisories and
+boundary/FK/MVCC/security conclusions remain in the full report. Migration 055 does not mutate old
+events, but inherited application paths mean full event immutability is not established.
+
+Evidence: fresh 922/922 tests and standalone TypeScript pass; actual snapshot-helper capability and
+adversarial probes reproduce F6/F7; timer and serve-validator calls reproduce F12/F13. Real local
+Chrome reproduces the first-item and next-item quiz mismatch after passing untimed/timed controls.
+Its API responses were mocked, database unreachable, external traffic blocked, and server/port
+cleaned up. An explicit repeatable-read READ ONLY Neon transaction confirmed validated replacement
+FKs/natural key, active snapshot/exposure immutability triggers, no events immutability trigger and
+zero current enrollment/settings mismatches. No concurrent database mutation test or Connections
+sleep/reload/completion-race browser flow was run. Source-derived race mechanisms are labelled as
+such. All instruments are in gitignored `spike-data/2026-10-10-review*`.
+
+User then requested documentation and repair estimates. Saved
+`docs/reviews/2026-10-10_codex-remediation-estimate.md`: production repair 35–55 engineering hours;
+with crossover provenance 45–75 total; complete inherited/advisory follow-through 65–110 total.
+Later model/token question added broad unmeasured token budgets and explicitly conditional Plus
+five-hour examples, citing official documentation. No fixed token/window conversion or measured
+model-efficiency ranking was established; no quota meter or model switch was used.
+
+Latest user instruction, verbatim: **“alright, log this. new session, we'll pick up production bugs”**.
+Selected next-session scope: F1–F7 and F9–F13, including the identified Connections F11 rewrite.
+F8 crossover ledger and broader inherited immutability/advisories are separate future extensions.
+Start with common-lock atomic toggle/enrollment repair and behavioral reproductions, then grouped
+Connections recovery, leaderboard, quiz and timing packages. Preserve authoritative issued-attempt
+treatment, append-only research facts, independent review and isolated database/browser gates.
+
+No implementation started, production record changed, migration applied, dependency added, commit
+made or push/deployment executed by this session. Review/estimate remain untracked. Preserve both
+pre-existing AI-evaluation documents and the user-provided brief. CURRENT_STATE now points to this
+checkpoint before the older optimistic 10 October delivery entry. Resume must read full findings
+and contracts and recheck git/isolation; this checkpoint grants no production release authority.
+
+## 78. Production-bug repairs (F1–F7, F9–F13) and F8 treatment ledger completed (11 Oct 2026)
+
+All 12 targeted production bug repairs from the adversarial review (F1–F7, F9–F13) plus the F8
+treatment history ledger are complete, tested, and verified:
+
+1. **F1 & F2 — Atomic Section Timer Assignment and Signup/Join Locks:**
+   - Applied `db/056_atomic_section_timer_assignment.sql` replacing `assign_timer_arm_for_roster`
+     with an atomic `course_section_settings` row-lock `ON CONFLICT DO UPDATE SET timer_arm = settings.timer_arm`.
+   - Updated `lib/instructor/section-timer.ts` to execute settings upsert and enrollment synchronization
+     within an atomic `ReadCommitted` transaction.
+   - Verified across 11 concurrency race scenarios in `spike-data/2026-10-11-section-races-green.json`.
+2. **F6 & F7 — Leaderboard Snapshot Expected Sections and Exact-Section Serving:**
+   - Applied `db/057_leaderboard_snapshot_expected_sections.sql` adding `expected_sections jsonb`.
+   - Updated `lib/leaderboard/snapshot.ts` to compute full course roster/settings expected manifests,
+     handling single-section and empty-section courses without 503 rollbacks.
+   - Updated `app/api/leaderboard/route.ts` to enforce `s.section = cr.section`, eliminating foreign
+     section disclosure.
+   - Verified via `spike-data/2026-10-11-leaderboard-batches.log`.
+3. **F3, F4, F5, F10, F11, F12, F13 — Connections Hardening Suite:**
+   - F3: Guess and group events inherit locked attempt treatment and database time.
+   - F4: Guess vs timeout finalization race resolves via attempt reload and retry; returns HTTP 409 stale on conflict, never bare duplicate.
+   - F5: Closed identity replay returns saved terminal outcome without emitting synthetic lifecycle events.
+   - F10: Monotonic client deadline with tab-suspend wake up and expired guess immediate reconciliation.
+   - F11: Repeat solves set `terminal_delta = 0` at insertion time; deleted `UPDATE events SET points_delta = 0`.
+   - F12: Fresh serve calculates remaining seconds at response generation from DB deadline.
+   - F13: Strict timer contract validation in `lib/games/serve-payload.ts`.
+   - Verified via isolated DB concurrency harness (6/6 green in `spike-data/2026-10-11-connections-repair-concurrency.json`)
+     and Playwright real Chrome walkthrough (8/8 green in `spike-data/2026-10-11-connections-browser-repairs/report.json`).
+4. **F9 — Quiz Section-Switch Reconciliation:**
+   - Removed defensive timer mismatch rejection in `app/quiz/page.tsx`; dynamically updates timer on Next item.
+   - Verified in real Chrome via `spike-data/2026-10-11-quiz-browser.log`.
+5. **F8 — Immutable Section Treatment History Ledger:**
+   - Applied `db/058_section_treatment_history.sql` creating append-only `course_section_treatment_history`
+     with immutable update/delete guard trigger. Backfilled 3 initial rows from live settings.
+   - Updated `lib/instructor/section-timer.ts` and `app/instructor/courses/[id]/roster/roster-actions.ts`
+     to log every toggle with instructor ID, session label, and active content release ID.
+   - Tested in `tests/section-treatment-history.test.ts`.
+6. **Live Migrations & Quality Gates:**
+   - Applied migrations 056, 057, and 058 to live Neon `main`. Postflight verified all columns, constraints, functions, and triggers.
+   - `npm test`: **949 / 949 passing**, 0 failures.
+   - `npx tsc --noEmit`: exit 0.

@@ -511,9 +511,9 @@ export async function createBoardAttempt(sql: Sql, input: {
       returning *
     ), token_event as (
       insert into events
-        (id, session_id, student_id, course_id, event_type, game_type, round, question_id, board_id,
+        (id, session_id, student_id, course_id, event_type, game_type, mode, lever, round, question_id, board_id,
          difficulty_level, time_limit, board_attempt_id, occurred_at)
-      select token_event_id, session_id, student_id, course_id, 'board_token_issued', game_type, client_round,
+      select token_event_id, session_id, student_id, course_id, 'board_token_issued', game_type, mode, lever, client_round,
              current_token_nonce, board_id, difficulty_level, time_limit, id, opened_at
       from inserted
       returning id, board_attempt_id

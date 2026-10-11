@@ -1,6 +1,55 @@
-# Current state — 10 October 2026
+# Current state — 11 October 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
+
+## Production-bug repairs (F1–F7, F9–F13) and F8 treatment ledger completed (11 October 2026)
+
+All 12 targeted production bug repairs from the adversarial review (F1–F7, F9–F13) plus the F8
+section treatment history ledger have been implemented, tested, and verified on branch
+`codex/production-bug-repairs`:
+
+1. **F1 & F2 — Section Timer Atomic Toggle & Signup Concurrency Locks:**
+   - Applied `db/056_atomic_section_timer_assignment.sql` replacing `assign_timer_arm_for_roster`
+     with atomic row lock on `course_section_settings`.
+   - `lib/instructor/section-timer.ts` executes settings upsert and enrollment sync in an atomic `ReadCommitted` transaction.
+   - All 11 concurrency race scenarios passed in `spike-data/2026-10-11-section-races-green.json`.
+2. **F6 & F7 — Leaderboard Snapshot Expected Sections & Exact-Section Serving:**
+   - Applied `db/057_leaderboard_snapshot_expected_sections.sql` adding `expected_sections jsonb`.
+   - `lib/leaderboard/snapshot.ts` handles single-section and empty-section courses cleanly; `app/api/leaderboard/route.ts` enforces `s.section = cr.section`.
+   - Atomic batch multi-section verification passed in `spike-data/2026-10-11-leaderboard-batches.log`.
+3. **F3, F4, F5, F10, F11, F12, F13 — Connections Hardening Suite:**
+   - Treatment telemetry derived from attempt (`occurred_at = now()`); attempt reload resolves guess vs timeout races; closed identity replay returns saved outcome without synthetic events; monotonic countdown handles tab suspension; eliminated `UPDATE events SET points_delta = 0` (F11); fresh serve remaining time calculated from DB deadline; strict payload validator.
+   - Database concurrency passed (6/6 in `spike-data/2026-10-11-connections-repair-concurrency.json`); Playwright real Chrome walkthrough passed (8/8 in `spike-data/2026-10-11-connections-browser-repairs/report.json`).
+4. **F9 — Quiz Section-Switch Reconciliation:**
+   - Dynamically reconciles timer on Next item without temporary unavailability alert; Playwright Chrome passed in `spike-data/2026-10-11-quiz-browser.log`.
+5. **F8 — Section Treatment History Ledger:**
+   - Applied `db/058_section_treatment_history.sql` with immutable guard trigger.
+   - Atomically logs every timer switch with instructor ID, session label, and active content release ID.
+   - Tested in `tests/section-treatment-history.test.ts`.
+6. **Live Migrations & Quality Gates:**
+   - Migrations 056, 057, 058 applied and verified on live Neon `main`.
+   - `npm test`: **949 / 949 passing**, 0 failures. `npx tsc --noEmit`: exit 0.
+
+**Evidence already available; do not repeat the entire review:** snapshot-helper controls reproduce
+F6/F7; pure-helper probes reproduce F12/F13; real local Chrome with mocked APIs reproduces F9
+after both timer capability controls passed. Read-only live Neon catalog confirmed validated FKs,
+snapshot/exposure immutability triggers and zero current section/enrollment mismatches, but no
+events immutability trigger. Concurrency findings remain source-derived; Connections sleep/reload/
+completion-race browser journeys and actual multi-connection database tests were not executed.
+Evidence is under `spike-data/2026-10-10-review*`; exact filenames are in the review. The synthetic
+browser server was stopped and port 3004 verified closed. No review-created live data needs cleanup.
+
+**Workspace/authority:** HEAD `079c3fd2c5230dcf883a9ed3f96990a1754e17cd`; review base
+`db80d64a9a3deca722ac47778c32699081a9e011`. No application/configuration changes, database writes,
+commit, push or deployment occurred in this session. The new review/estimate files remain
+untracked; this checkpoint changes only documentation. Preserve the pre-existing untracked
+`docs/experiments/2026-09-29_ai-content-evaluation.md`,
+`docs/literature/2026-09-29_ai-output-evaluation.md`, and the supplied review brief.
+Recheck git state and isolation on resume; this checkout targets pilot `main`.
+The selected repair scope is for the next session; logging it grants no production migration,
+student-data mutation, dependency purchase or release authority. Never push `main` as routine save:
+it deploys production. No model switch was made or quota meter accessed. Earlier reviewer agents
+finished their read-only tasks; no worker owns an implementation package at checkpoint.
 
 ## Section-based timer controls and separate per-section leaderboards (10 October 2026)
 

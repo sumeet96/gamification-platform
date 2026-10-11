@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import { readConnectionsCompletion } from '@/lib/games/connections-completion'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { readBoardToken } from '@/lib/auth/board-token'
 import { parseSafeInt32 } from '@/lib/game/safe-int32'
 import {
-  evaluateGuess, guessHash, scoreBoard, isMistakeBudgetExhausted, deriveTerminalReason,
+  evaluateGuess, guessHash, isMistakeBudgetExhausted, deriveTerminalReason,
   type ConnectionsBoard, type TerminalReason,
 } from '@/lib/games/connections'
 import { isAttemptExpired, isAttemptTerminalExpired, loadBoundBoardAttempt, type ConnectionsAttemptScoringSnapshot } from '@/lib/games/board-attempt'
@@ -71,47 +72,6 @@ async function boardProgress(
 
 const TERMINAL_REASONS = ['solved', 'budget', 'abandoned'] as const
 
-async function replayConnectionsCompletion(
-  sql: NonNullable<ReturnType<typeof getSql>>,
-  attemptId: string,
-  points: ConnectionsAttemptScoringSnapshot['points'],
-  studentId: string,
-  courseId: string,
-  boardId: string,
-) {
-  const rows = (await sql`
-    select groups_solved, mistakes_made, terminal_reason
-      from events
-     where board_attempt_id = ${attemptId} and event_type = 'board_complete' and game_type = 'connections'
-     limit 1
-  `) as Array<{ groups_solved: number | null; mistakes_made: number | null; terminal_reason: string | null }>
-  const stored = rows[0]
-  if (!stored || !stored.terminal_reason || !(TERMINAL_REASONS as readonly string[]).includes(stored.terminal_reason)) return null
-  const groupsSolved = stored.groups_solved ?? 0
-  const mistakes = stored.mistakes_made ?? 0
-  const scored = scoreBoard(groupsSolved, mistakes, points, stored.terminal_reason as TerminalReason)
-  const priorSolves = (await sql`
-    select 1 from events
-    where student_id = ${studentId}
-      and course_id = ${courseId}
-      and board_id = ${boardId}
-      and game_type = 'connections'
-      and event_type = 'board_complete'
-      and terminal_reason = 'solved'
-      and (board_attempt_id is null or board_attempt_id <> ${attemptId})
-    limit 1
-  `) as Array<{ '?column?': number }>
-  const previouslySolved = priorSolves.length > 0
-  if (previouslySolved) {
-    scored.net = 0
-    scored.accrual = 0
-    scored.bonus = 0
-    scored.mistakeCost = 0
-    scored.floor = 0
-  }
-  return { groupsSolved, mistakes, previouslySolved, ...scored }
-}
-
 // Claim, score and close one attempt in a single statement. The claim is the
 // first referenced CTE: no terminal row can be written after another request
 // has already closed this attempt.
@@ -120,6 +80,7 @@ export async function finalizeConnectionsAttempt(sql: NonNullable<ReturnType<typ
   progressVersion: number
   terminalSource?: 'client' | 'pagehide' | 'expiry'
   behavior?: { complete?: unknown; deselectCount?: unknown; shuffleCount?: unknown; timeTakenMs?: unknown }
+  previouslySolved?: boolean
 }) {
   // Optional client observations never decide scoring or closure. Missing or
   // malformed observations stay unknown; do not lose the terminal event for them.
@@ -162,10 +123,18 @@ export async function finalizeConnectionsAttempt(sql: NonNullable<ReturnType<typ
       from claimed c
     ), facts as (
       select p.*,
-        case when terminal_reason='solved' and mistakes=0 then (scoring_snapshot->'points'->>'perfectBonus')::int else 0 end
-          + mistakes * ((scoring_snapshot->'points'->>'mistakePenalty')::int)
-          + case when terminal_reason='budget' and groups <= ((scoring_snapshot->'points'->>'floorAtOrBelow')::int)
-              then ((scoring_snapshot->'points'->>'floorPenalty')::int) else 0 end as terminal_delta,
+        case when $11::boolean or exists (
+          select 1 from events old where old.student_id=p.student_id and old.course_id=p.course_id
+            and old.board_id=p.board_id and old.game_type='connections'
+            and old.event_type='board_complete' and old.terminal_reason='solved'
+            and (old.board_attempt_id is null or old.board_attempt_id <> p.id)
+            and old.occurred_at <= p.opened_at
+        ) then 0 else
+          case when terminal_reason='solved' and mistakes=0 then (scoring_snapshot->'points'->>'perfectBonus')::int else 0 end
+            + mistakes * ((scoring_snapshot->'points'->>'mistakePenalty')::int)
+            + case when terminal_reason='budget' and groups <= ((scoring_snapshot->'points'->>'floorAtOrBelow')::int)
+                then ((scoring_snapshot->'points'->>'floorPenalty')::int) else 0 end
+        end as terminal_delta,
         (select coalesce(sum(e.points_delta),0) from events e
           where e.student_id=p.student_id and e.course_id=p.course_id and e.session_id=p.session_id
             and e.round=p.client_round and e.game_type='connections') as prior_net,
@@ -184,13 +153,13 @@ export async function finalizeConnectionsAttempt(sql: NonNullable<ReturnType<typ
         case when prior_net+terminal_delta between -2147483648 and 2147483647 then (prior_net+terminal_delta)::int else null end
       from facts returning id,board_attempt_id
     ), stopped as (
-      insert into events (id,session_id,student_id,course_id,event_type,game_type,round,terminal_reason,board_attempt_id,occurred_at)
-      select p.round_stop_event_id,p.session_id,p.student_id,p.course_id,'round_stop','connections',p.client_round,'abandoned',p.id,p.terminal_at from progress p
+      insert into events (id,session_id,student_id,course_id,event_type,game_type,mode,lever,time_limit,round,terminal_reason,board_attempt_id,occurred_at)
+      select p.round_stop_event_id,p.session_id,p.student_id,p.course_id,'round_stop','connections',p.mode,p.lever,p.time_limit,p.client_round,'abandoned',p.id,p.terminal_at from progress p
       where p.terminal_reason='abandoned' returning id,board_attempt_id
     )
     select c.id, c.round_stop_event_id is not null as round_stopped from claimed c join complete x on x.board_attempt_id=c.id left join stopped s on s.board_attempt_id=c.id
   `, [input.attemptId,input.studentId,input.courseId,input.nonce,randomUUID(),input.terminalSource ?? 'client',input.progressVersion,
-    observedInt(behavior?.deselectCount),observedInt(behavior?.shuffleCount),observedInt(behavior?.timeTakenMs)])
+    observedInt(behavior?.deselectCount),observedInt(behavior?.shuffleCount),observedInt(behavior?.timeTakenMs),Boolean(input.previouslySolved)])
 }
 
 export async function POST(req: Request) {
@@ -303,10 +272,10 @@ export async function POST(req: Request) {
   const points = snapshot.points
   if (attempt.state !== 'open') {
     if (kind !== 'complete') return Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
-    const replay = await replayConnectionsCompletion(sql, attempt.id, points, student.id, courseId, tokenPayload.boardId)
+    const replay = await readConnectionsCompletion(sql, attempt.id, points)
     return replay
-      ? Response.json({ ok: true, duplicate: true, roundStopped: attempt.roundStopEventId !== null, ...replay })
-      : Response.json({ ok: false, error: 'board attempt already finalised', duplicate: true }, { status: 409 })
+      ? Response.json({ ok: true, duplicate: true, ...replay })
+      : Response.json({ ok: false, error: 'committed result unavailable', stale: true }, { status: 409 })
   }
   if (isAttemptExpired(attempt) || (kind === 'guess' && isAttemptTerminalExpired(attempt))) {
     return Response.json({ ok: false, error: 'board attempt expired', expired: true }, { status: 409 })
@@ -394,20 +363,20 @@ export async function POST(req: Request) {
               < ((c.scoring_snapshot->'points'->>'maxMistakes')::int)
       ), guessed as (
         insert into events
-          (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
+          (session_id, student_id, course_id, event_type, game_type, mode, lever, time_limit, round,
            question_id, board_id, guess_hash, submitted_text, is_correct, points_delta,
-           is_forced, one_away, negative_applied, adapt_granularity, time_taken_ms, board_attempt_id)
-        select session_id,student_id,course_id,'guess_submitted','connections',null,'none',client_round,
-               current_token_nonce,board_id,$5,$6,$7,null,$8,$9,$10,'board',$11::int,id
+           is_forced, one_away, negative_applied, adapt_granularity, time_taken_ms, board_attempt_id, occurred_at)
+        select session_id,student_id,course_id,'guess_submitted','connections',mode,lever,time_limit,client_round,
+               current_token_nonce,board_id,$5,$6,$7,null,$8,$9,$10,'board',$11::int,id,now()
         from eligible
         on conflict (question_id, guess_hash) where event_type='guess_submitted' do nothing
-        returning id,session_id,student_id,course_id,round,question_id,board_id,board_attempt_id
+        returning id,session_id,student_id,course_id,mode,lever,time_limit,round,question_id,board_id,board_attempt_id
       ), solved as (
         insert into events
-          (session_id, student_id, course_id, event_type, game_type, mode, lever, round,
-           question_id, board_id, group_ordinal, is_forced, points_delta, adapt_granularity, board_attempt_id)
-        select e.session_id,e.student_id,e.course_id,'group_solved','connections',null,'none',e.round,
-               e.question_id,e.board_id,$12::int,$8,$13::int,'board',e.board_attempt_id
+          (session_id, student_id, course_id, event_type, game_type, mode, lever, time_limit, round,
+           question_id, board_id, group_ordinal, is_forced, points_delta, adapt_granularity, board_attempt_id, occurred_at)
+        select e.session_id,e.student_id,e.course_id,'group_solved','connections',e.mode,e.lever,e.time_limit,e.round,
+               e.question_id,e.board_id,$12::int,$8,$13::int,'board',e.board_attempt_id,now()
         from guessed e where $7::boolean
         on conflict (question_id, group_ordinal) where event_type='group_solved' do nothing
         returning board_attempt_id
@@ -540,7 +509,6 @@ export async function POST(req: Request) {
     )
   }
 
-  const scored = scoreBoard(groupsSolved, mistakes, points, terminalReason)
 
   // Dedupe on the nonce via the SAME index match's board_complete rows use
   // (db/007's events_board_nonce_uidx, on question_id where event_type =
@@ -553,6 +521,19 @@ export async function POST(req: Request) {
   // Summing points_delta over (group_solved, board_complete) for this nonce
   // equals scoreBoard().net exactly -- asserted in
   // tests/connections.test.ts.
+  const priorSolves = (await sql`
+    select 1 from events
+    where student_id = ${student.id}
+      and course_id = ${courseId}
+      and board_id = ${tokenPayload.boardId}
+      and game_type = 'connections'
+      and event_type = 'board_complete'
+      and terminal_reason = 'solved'
+      and (board_attempt_id is null or board_attempt_id <> ${attempt.id})
+    limit 1
+  `) as Array<{ '?column?': number }>
+  const previouslySolved = priorSolves.length > 0
+
   let commit: { outcome: 'inserted' | 'conflict' | 'error'; roundStopped?: boolean }
   try {
     let finalized = await finalizeConnectionsAttempt(sql, {
@@ -560,6 +541,7 @@ export async function POST(req: Request) {
       progressVersion: attempt.currentProgressVersion,
       terminalSource: 'client',
       behavior: { complete: body.observations_complete, deselectCount: body.deselect_count, shuffleCount: body.shuffle_count, timeTakenMs: body.time_taken_ms },
+      previouslySolved,
     })
     if (finalized.length === 0 && attempt.deadlineAt !== null) {
       finalized = await finalizeConnectionsAttempt(sql, {
@@ -567,6 +549,7 @@ export async function POST(req: Request) {
         progressVersion: attempt.currentProgressVersion,
         terminalSource: 'expiry',
         behavior: { complete: body.observations_complete, deselectCount: body.deselect_count, shuffleCount: body.shuffle_count, timeTakenMs: body.time_taken_ms },
+        previouslySolved,
       })
     }
     commit = { outcome: finalized.length > 0 ? 'inserted' : 'conflict', roundStopped: finalized[0]?.round_stopped === true }
@@ -586,86 +569,63 @@ export async function POST(req: Request) {
     // response exactly), so the client can proceed as if this request had
     // succeeded the first time.
     try {
-      const stored = (await sql`
-        select groups_solved, mistakes_made, terminal_reason
-        from events
-        where question_id = ${tokenPayload.nonce} and event_type = 'board_complete'
-        limit 1
-      `) as Array<{ groups_solved: number | null; mistakes_made: number | null; terminal_reason: string | null }>
-      if (stored.length > 0 && stored[0].terminal_reason) {
-        const storedGroupsSolved = stored[0].groups_solved ?? 0
-        const storedMistakes = stored[0].mistakes_made ?? 0
-        const storedScored = scoreBoard(
-          storedGroupsSolved,
-          storedMistakes,
-          points,
-          stored[0].terminal_reason as TerminalReason
-        )
-        const priorSolves = (await sql`
-          select 1 from events
-          where student_id = ${student.id}
-            and course_id = ${courseId}
-            and board_id = ${tokenPayload.boardId}
-            and game_type = 'connections'
-            and event_type = 'board_complete'
-            and terminal_reason = 'solved'
-            and (board_attempt_id is null or board_attempt_id <> ${attempt.id})
-          limit 1
-        `) as Array<{ '?column?': number }>
-        const previouslySolved = priorSolves.length > 0
-        if (previouslySolved) {
-          storedScored.net = 0
-          storedScored.accrual = 0
-          storedScored.bonus = 0
-          storedScored.mistakeCost = 0
-          storedScored.floor = 0
+      const stored = await readConnectionsCompletion(sql, attempt.id, points)
+      if (stored) return Response.json({ ok: true, duplicate: true, ...stored })
+
+      // F4 fix: If no board_complete exists yet, a concurrent guess may have incremented
+      // current_progress_version. Reload attempt state under the token binding and retry finalization.
+      const reloaded = await loadBoundBoardAttempt(sql, {
+        attemptId: attempt.id,
+        studentId: student.id,
+        courseId,
+        gameType: 'connections',
+        nonce: tokenPayload.nonce,
+        boardId: tokenPayload.boardId,
+        itemIds: tokenPayload.itemIds,
+      })
+      if (reloaded && reloaded.state === 'open' && reloaded.currentProgressVersion > attempt.currentProgressVersion) {
+        let retryFinalized = await finalizeConnectionsAttempt(sql, {
+          attemptId: reloaded.id,
+          studentId: student.id,
+          courseId,
+          nonce: tokenPayload.nonce,
+          progressVersion: reloaded.currentProgressVersion,
+          terminalSource: 'client',
+          behavior: { complete: body.observations_complete, deselectCount: body.deselect_count, shuffleCount: body.shuffle_count, timeTakenMs: body.time_taken_ms },
+          previouslySolved,
+        })
+        if (retryFinalized.length === 0 && reloaded.deadlineAt !== null) {
+          retryFinalized = await finalizeConnectionsAttempt(sql, {
+            attemptId: reloaded.id,
+            studentId: student.id,
+            courseId,
+            nonce: tokenPayload.nonce,
+            progressVersion: reloaded.currentProgressVersion,
+            terminalSource: 'expiry',
+            behavior: { complete: body.observations_complete, deselectCount: body.deselect_count, shuffleCount: body.shuffle_count, timeTakenMs: body.time_taken_ms },
+            previouslySolved,
+          })
         }
-        return Response.json(
-          { ok: false, error: 'already completed', duplicate: true, roundStopped: attempt.roundStopEventId !== null, groupsSolved: storedGroupsSolved, mistakes: storedMistakes, previouslySolved, ...storedScored },
-          { status: 409 }
-        )
+        if (retryFinalized.length > 0) {
+          const committed = await readConnectionsCompletion(sql, reloaded.id, points)
+          if (committed) return Response.json({ ok: true, ...committed })
+        }
       }
+
+      // Re-check stored in case competing request finalized it during retry
+      const secondStored = await readConnectionsCompletion(sql, attempt.id, points)
+      if (secondStored) return Response.json({ ok: true, duplicate: true, ...secondStored })
     } catch (err) {
       console.error('connections/submit: stored-completion lookup failed', err)
     }
-    // Lookup failed or found nothing (should not happen given the conflict
-    // this branch is inside) -- fall back to the bare rejection rather than
-    // fabricate a result.
-    return Response.json({ ok: false, error: 'already completed', duplicate: true }, { status: 409 })
+    // F4: Do NOT return a bare duplicate: true when no board_complete row exists. Return stale: true.
+    return Response.json({ ok: false, error: 'attempt state changed concurrently; please retry', stale: true }, { status: 409 })
   }
   if (commit.outcome === 'error') {
     return Response.json({ ok: false, error: 'failed to record board completion' }, { status: 500 })
   }
 
-  const priorSolves = (await sql`
-    select 1 from events
-    where student_id = ${student.id}
-      and course_id = ${courseId}
-      and board_id = ${tokenPayload.boardId}
-      and game_type = 'connections'
-      and event_type = 'board_complete'
-      and terminal_reason = 'solved'
-      and (board_attempt_id is null or board_attempt_id <> ${attempt.id})
-    limit 1
-  `) as Array<{ '?column?': number }>
-  const previouslySolved = priorSolves.length > 0
-
-  if (previouslySolved) {
-    try {
-      await sql`
-        update events
-        set points_delta = 0
-        where board_attempt_id = ${attempt.id} and game_type = 'connections'
-      `
-    } catch (err) {
-      console.error('connections/submit: zeroing replay events failed', err)
-    }
-    scored.net = 0
-    scored.accrual = 0
-    scored.bonus = 0
-    scored.mistakeCost = 0
-    scored.floor = 0
-  }
-
-  return Response.json({ ok: true, roundStopped: commit.roundStopped === true, groupsSolved, mistakes, previouslySolved, ...scored })
+  const committed = await readConnectionsCompletion(sql, attempt.id, points)
+  if (!committed) return Response.json({ ok: false, error: 'committed result unavailable', stale: true }, { status: 409 })
+  return Response.json({ ok: true, ...committed })
 }

@@ -78,10 +78,41 @@ test('board payloads reject duplicate identities and incomplete crossword geomet
     boardToken: 'signed',
     progressVersion: 0,
     mistakes: 0,
+    observationsComplete: true,
+    lever: 'none',
+    remainingTimeSeconds: null,
+    deadlineAtEpochMs: null,
+    measuredAtEpochMs: null,
+    processingTimeMs: null,
     solvedGroups: [],
     tiles: Array.from({ length: 16 }, (_, index) => ({ contentItemId: `c${index}`, text: `Tile ${index}` })),
   }
   assert.equal(isConnectionsServePayload(connections), true)
+  const timedConnections = {
+    ...connections,
+    lever: 'time',
+    remainingTimeSeconds: 45,
+    deadlineAtEpochMs: 190_000,
+    measuredAtEpochMs: 145_000,
+    processingTimeMs: 500,
+  }
+  assert.equal(isConnectionsServePayload(timedConnections), true)
+  assert.equal(isConnectionsServePayload({ ...connections, lever: 'time', remainingTimeSeconds: -1 }), false)
+  assert.equal(isConnectionsServePayload({ ...connections, lever: 'time', remainingTimeSeconds: null }), false)
+  assert.equal(isConnectionsServePayload({ ...connections, lever: 'none', remainingTimeSeconds: 45 }), false)
+  assert.equal(isConnectionsServePayload({ ...connections, lever: 'invalid_lever' }), false)
+  assert.equal(isConnectionsServePayload({ ...connections, lever: undefined }), false)
+  assert.equal(isConnectionsServePayload({ ...connections, remainingTimeSeconds: undefined }), false)
+  assert.equal(isConnectionsServePayload({ ...connections, deadlineAtEpochMs: undefined }), false)
+  assert.equal(isConnectionsServePayload({ ...connections, measuredAtEpochMs: undefined }), false)
+  assert.equal(isConnectionsServePayload({ ...connections, processingTimeMs: undefined }), false)
+  assert.equal(isConnectionsServePayload({ ...timedConnections, deadlineAtEpochMs: undefined }), false)
+  assert.equal(isConnectionsServePayload({ ...timedConnections, measuredAtEpochMs: Number.NaN }), false)
+  assert.equal(isConnectionsServePayload({ ...timedConnections, deadlineAtEpochMs: Number.POSITIVE_INFINITY }), false)
+  assert.equal(isConnectionsServePayload({ ...timedConnections, processingTimeMs: Number.NaN }), false)
+  assert.equal(isConnectionsServePayload({ ...timedConnections, processingTimeMs: -1 }), false)
+  assert.equal(isConnectionsServePayload({ ...timedConnections, remainingTimeSeconds: 1 }), false)
+  assert.equal(isConnectionsServePayload({ ...connections, observationsComplete: undefined }), false)
   assert.equal(isConnectionsServePayload({
     ...connections,
     tiles: [...connections.tiles.slice(0, 15), { contentItemId: 'c0', text: 'Duplicate id' }],
@@ -126,7 +157,9 @@ test('all five serving routes preserve typed course failures and explicit infras
     // Board routes replay/expire an attempt first; a subsequent fresh-board
     // availability read is separately retryable for each game.
     'app/api/match/board/route.ts': 8,
-    'app/api/connections/board/route.ts': 9,
+    // Replay/fresh timer measurement and closed-result reconstruction each
+    // fail closed independently after the common attempt lookup.
+    'app/api/connections/board/route.ts': 13,
     'app/api/crossword/board/route.ts': 11,
   }
 

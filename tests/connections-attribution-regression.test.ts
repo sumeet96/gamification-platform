@@ -27,12 +27,12 @@ test('Connections guess/group_solved attribution comes from the locked attempt, 
   assert.match(mutation, /from board_attempts a[\s\S]*?for update/, 'the mutation must lock its authoritative attempt')
   assert.match(
     mutation,
-    /select session_id,student_id,course_id,'guess_submitted','connections',null,'none',client_round,/,
+    /select session_id,student_id,course_id,'guess_submitted','connections',mode,lever,time_limit,client_round,/,
     'a forged body.round must not alter persisted guess_submitted identity, course, or round'
   )
   assert.match(
     mutation,
-    /returning id,session_id,student_id,course_id,round,question_id,board_id,board_attempt_id/,
+    /returning id,session_id,student_id,course_id,mode,lever,time_limit,round,question_id,board_id,board_attempt_id/,
     'group_solved must inherit the guess row that was written from the locked attempt'
   )
   assert.doesNotMatch(

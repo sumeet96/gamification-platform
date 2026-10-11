@@ -75,8 +75,30 @@ export function isConnectionsServePayload(value: unknown): boolean {
   if (!hasBoardAttemptLifecycle(value)) return false
   if (!isNonEmptyString(value.boardId) || !isNonEmptyString(value.boardToken)) return false
   if (!isIntegerInRange(value.progressVersion, 0, Number.MAX_SAFE_INTEGER)
-    || !isIntegerInRange(value.mistakes, 0, Number.MAX_SAFE_INTEGER) || !Array.isArray(value.solvedGroups)) return false
+    || !isIntegerInRange(value.mistakes, 0, Number.MAX_SAFE_INTEGER)
+    || typeof value.observationsComplete !== 'boolean'
+    || !Array.isArray(value.solvedGroups)) return false
   if (!Array.isArray(value.tiles) || value.tiles.length !== 16) return false
+
+  if (value.lever !== 'time' && value.lever !== 'none') return false
+  if (value.lever === 'time') {
+    if (!isIntegerInRange(value.remainingTimeSeconds, 0, Number.MAX_SAFE_INTEGER)) return false
+    if (!isIntegerInRange(value.deadlineAtEpochMs, 0, Number.MAX_SAFE_INTEGER)
+      || !isIntegerInRange(value.measuredAtEpochMs, 0, Number.MAX_SAFE_INTEGER)) return false
+    if (typeof value.processingTimeMs !== 'number'
+      || !Number.isFinite(value.processingTimeMs)
+      || value.processingTimeMs < 0) return false
+    const measuredRemainingSeconds = Math.max(
+      0,
+      Math.ceil((value.deadlineAtEpochMs - value.measuredAtEpochMs) / 1000),
+    )
+    if (value.remainingTimeSeconds !== measuredRemainingSeconds) return false
+  } else {
+    if (value.remainingTimeSeconds !== null
+      || value.deadlineAtEpochMs !== null
+      || value.measuredAtEpochMs !== null
+      || value.processingTimeMs !== null) return false
+  }
 
   const itemIds: string[] = []
   for (const tile of value.tiles) {

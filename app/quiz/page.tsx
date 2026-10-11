@@ -7,7 +7,7 @@ import { useGame } from '@/lib/game/game-context'
 import { QUESTIONS, pickQuestion, type Question } from '@/lib/game/questions'
 import {
   roundLength, quizGameId, QUIZ_OWNER_ID,
-  initialLeverState, resolveLever, advanceLeverState, type LeverState,
+  initialLeverState, resolveLever, advanceLeverState, type LeverState, type Lever,
   START_DIFFICULTY, TIME_BASE,
 } from '@/lib/game/engine'
 import { classifyServeResponse } from '@/lib/games/serve-response'
@@ -33,7 +33,7 @@ async function requestQuizServe(itemId: string, gameType: string, sessionId: str
     const data = await response.json() as { ok?: boolean; serveNonce?: unknown; timeLimit?: unknown; remainingTimeSeconds?: unknown; question?: unknown; error?: unknown }
     if (response.status === 409 && data.error === 'recently-served') return { kind: 'recent' }
     if (!response.ok || !data.ok || (data.serveNonce !== null && typeof data.serveNonce !== 'string')
-      || (data.timeLimit !== null && (typeof data.timeLimit !== 'number' || !Number.isFinite(data.timeLimit)))) {
+      || (data.timeLimit !== null && (typeof data.timeLimit !== 'number' || !Number.isFinite(data.timeLimit) || data.timeLimit <= 0))) {
       return { kind: 'temporary' }
     }
     const recovered = data.question
@@ -45,7 +45,8 @@ async function requestQuizServe(itemId: string, gameType: string, sessionId: str
       return { kind: 'temporary' }
     }
     const remaining = data.remainingTimeSeconds === undefined ? data.timeLimit : data.remainingTimeSeconds
-    if (remaining !== null && (typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0)) {
+    if ((data.timeLimit === null) !== (remaining === null)
+      || (remaining !== null && (typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0))) {
       return { kind: 'temporary' }
     }
     return { kind: 'ready', nonce: data.serveNonce, timeLimit: data.timeLimit,
@@ -79,6 +80,9 @@ export default function Quiz() {
   const [q, setQ] = useState<Question | null>(null)
   const [serveNonce, setServeNonce] = useState<string | null>(null)
   const [serveReady, setServeReady] = useState(false)
+  // Each issued anchor owns its timer, including recovery after a section
+  // switch. Keep setup config stable so adopting an item cannot restart round.
+  const [itemLever, setItemLever] = useState<Lever | null>(null)
   const [index, setIndex] = useState(0)
   // Both difficulty and streak are now a single `LeverState` (lib/game/engine.ts),
   // read and advanced only through resolveLever/advanceLeverState -- see the
@@ -119,6 +123,7 @@ export default function Quiz() {
   const usedRef = useRef<Set<string>>(new Set())
   const qStartRef = useRef(0)
   const limitRef = useRef<number | null>(null) // current question's time limit (time mode)
+  const roundLeverRef = useRef<Lever | null>(null)
   const configRef = useRef(config)
   configRef.current = config
   // FIX 3: a ref-based commit guard, not the `submitting` state. The timer
@@ -134,16 +139,6 @@ export default function Quiz() {
   // root cause.
   const commitGuardRef = useRef(false)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const prefetchedNextRef = useRef<{
-    nq: { question: Question; difficultyHonored: boolean }
-    served: QuizServe
-    timeLimit: number
-  } | null>(null)
-  const prefetchPromiseRef = useRef<Promise<{
-    nq: { question: Question; difficultyHonored: boolean }
-    served: QuizServe
-    timeLimit: number
-  } | null> | null>(null)
 
   // `roundLength(mode)` is the NOMINAL round size (20 normal / 10 rapid), but the round actually
   // ends when the pool runs out: pickQuestion (lib/game/questions.ts) returns null once usedRef
@@ -153,7 +148,8 @@ export default function Quiz() {
   // served. This is display only: scoring is per-answer and server-side, so `total` is not a
   // security value and nothing here can widen the pool or alter a score.
   const total = config ? Math.min(roundLength(config.mode), pool.length) : 0
-  const isTime = config?.lever === 'time'
+  const activeConfig = config && itemLever !== null ? { ...config, lever: itemLever } : config
+  const isTime = activeConfig?.lever === 'time'
   const roundNo = session.roundsPlayed + 1
 
   // Fetch the question pool (AI-generated from Neon, else seed) and initialise the round.
@@ -217,11 +213,6 @@ export default function Quiz() {
           first = { question: firstServe.question, difficultyHonored: false }
           usedRef.current.add(first.question.id)
         }
-        if (firstServe.kind === 'ready' && firstServe.nonce !== null
-          && (firstServe.timeLimit !== null) !== (config.lever === 'time')) {
-          setPoolError('temporary')
-          return
-        }
         if (firstServe.kind === 'ready' && firstServe.timeLimit !== null
           && firstServe.visibleSeconds === 0) {
           setPoolError('temporary')
@@ -237,7 +228,11 @@ export default function Quiz() {
       // convention (db/schema.sql), not a re-decision of which lever is active.
       const servedStartLimit = firstServe.nonce !== null && firstServe.timeLimit !== null
         ? firstServe.timeLimit : startLimit
-      limitRef.current = config.lever === 'time' ? servedStartLimit : null
+      const firstLever = firstServe.nonce === null ? config.lever
+        : firstServe.timeLimit === null ? 'none' : 'time'
+      setItemLever(firstLever)
+      roundLeverRef.current = firstLever
+      limitRef.current = firstLever === 'time' ? servedStartLimit : null
       setPool(firstServe.question && !p.some((item) => item.id === firstServe.question?.id)
         ? [firstServe.question, ...p] : p)
       setLeverState(startState)
@@ -254,7 +249,7 @@ export default function Quiz() {
       setPreviouslyAnswered(false)
       setTimeLeft(firstServe.visibleSeconds ?? servedStartLimit)
       qStartRef.current = Date.now()
-      emit({ event_type: 'round_start', game_type: quizGameId(config.mode), mode: config.mode, lever: config.lever, round: roundNo, difficulty_level: startDiff })
+      emit({ event_type: 'round_start', game_type: quizGameId(config.mode), mode: config.mode, lever: firstLever, round: roundNo, difficulty_level: startDiff })
     })()
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -295,7 +290,7 @@ export default function Quiz() {
           selected,
           game_type: quizGameId(config.mode),
           mode: config.mode,
-          lever: config.lever,
+          lever: activeConfig?.lever ?? config.lever,
           round: roundNo,
           difficulty_level: leverState.difficulty,
           time_limit: limitRef.current,
@@ -325,53 +320,14 @@ export default function Quiz() {
       }))
       // Change 1: difficulty AND streak advance together through the resolver's
       // partner function, instead of a separate setStreak + conditional setDifficulty.
-      setLeverState((prev) => advanceLeverState(config, prev, correct))
+      setLeverState((prev) => advanceLeverState(activeConfig ?? config, prev, correct))
       setCorrectIndex(typeof data.correctIndex === 'number' ? data.correctIndex : null)
       setLastDelta(delta)
       setPreviouslyAnswered(Boolean(data.previouslyAnswered))
       setFeedback(correct ? 'correct' : 'wrong')
 
-      // Background prefetch for next question while student reviews feedback banner (untimed mode only, to preserve timer window)
-      const nextIndex = index + 1
-      if (nextIndex < total && config.lever !== 'time') {
-        const nextLeverState = advanceLeverState(config, leverState, correct)
-        const { difficulty: targetDiff, timeLimit: nextTimeLimit } = resolveLever(config, nextLeverState)
-        prefetchedNextRef.current = null
-        const promise = (async () => {
-          let candidate = pickQuestion(pool, targetDiff, usedRef.current)
-          let servedItem: QuizServe | null = null
-          while (candidate) {
-            usedRef.current.add(candidate.question.id)
-            servedItem = await requestQuizServe(candidate.question.id, quizGameId(config.mode), sessionId, roundNo)
-            if (servedItem.kind === 'ready' && servedItem.question) {
-              usedRef.current.delete(candidate.question.id)
-              candidate = { question: servedItem.question, difficultyHonored: false }
-              usedRef.current.add(candidate.question.id)
-            }
-            if (servedItem.kind === 'ready' && servedItem.nonce !== null
-              && (servedItem.timeLimit !== null) !== (config.lever === 'time')) {
-              return null
-            }
-            if (servedItem.kind === 'ready' && servedItem.timeLimit !== null && servedItem.visibleSeconds === 0) {
-              return null
-            }
-            if (servedItem.kind === 'ready') break
-            if (servedItem.kind === 'temporary') {
-              usedRef.current.delete(candidate.question.id)
-              return null
-            }
-            candidate = pickQuestion(pool, targetDiff, usedRef.current)
-          }
-          if (!candidate || servedItem?.kind !== 'ready') return null
-          return { nq: candidate, served: servedItem, timeLimit: nextTimeLimit }
-        })()
-        prefetchPromiseRef.current = promise
-        promise.then((res) => {
-          prefetchedNextRef.current = res
-        }).catch(() => {
-          prefetchedNextRef.current = null
-        })
-      }
+      // Issue the next anchor only on Next. Its current section may be timed
+      // even when this item was untimed; prefetch would spend that unseen timer.
     } catch (err) {
       console.error('quiz: /api/answer request failed', err)
     } finally {
@@ -382,7 +338,7 @@ export default function Quiz() {
 
   // Timer (time-pressure mode). Timeout = wrong answer.
   useEffect(() => {
-    if (!config || config.lever !== 'time' || feedback !== 'none' || !q || !serveReady) return
+    if (!config || !isTime || feedback !== 'none' || !q || !serveReady) return
     const iv = setInterval(() => {
       // Belt-and-suspenders on top of the ref guard inside commit(): if a
       // manual answer is already in flight, never queue a fabricated timeout
@@ -399,7 +355,7 @@ export default function Quiz() {
       if (timerRef.current === iv) timerRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config, feedback, q, serveReady])
+  }, [config, isTime, feedback, q, serveReady])
 
   function handleAnswer(i: number) {
     if (feedback !== 'none' || commitGuardRef.current || !q || !serveReady) return
@@ -414,38 +370,9 @@ export default function Quiz() {
     setNextLoading(true)
     setNextError(false)
 
-    // Consume prefetch if ready or in-flight
-    let prefetched = prefetchedNextRef.current
-    if (!prefetched && prefetchPromiseRef.current) {
-      prefetched = await prefetchPromiseRef.current
-    }
-    prefetchedNextRef.current = null
-    prefetchPromiseRef.current = null
-
-    if (prefetched && prefetched.served.kind === 'ready') {
-      const { nq, served, timeLimit } = prefetched
-      const servedTimeLimit = served.nonce !== null && served.timeLimit !== null
-        ? served.timeLimit : timeLimit
-      limitRef.current = isTime ? servedTimeLimit : null
-      setQ(nq.question)
-      setServeNonce(served.nonce)
-      setServeReady(true)
-      setDifficultyHonored(nq.difficultyHonored)
-      setIndex(nextIndex)
-      setPicked(null)
-      setFeedback('none')
-      setCorrectIndex(null)
-      setLastDelta(0)
-      setPreviouslyAnswered(false)
-      setTimeLeft(served.visibleSeconds ?? servedTimeLimit)
-      qStartRef.current = Date.now()
-      setNextLoading(false)
-      return
-    }
-
     // Change 1: next question's difficulty + time limit both come from the
     // resolver, not a re-implemented `config.lever === 'adaptive' ? ... : ...`.
-    const { difficulty: targetDiff, timeLimit } = resolveLever(config, leverState)
+    const { difficulty: targetDiff, timeLimit } = resolveLever(activeConfig ?? config, leverState)
     let nq = pickQuestion(pool, targetDiff, usedRef.current)
     let served: QuizServe | null = null
     while (nq) {
@@ -455,12 +382,6 @@ export default function Quiz() {
         usedRef.current.delete(nq.question.id)
         nq = { question: served.question, difficultyHonored: false }
         usedRef.current.add(nq.question.id)
-      }
-      if (served.kind === 'ready' && served.nonce !== null
-        && (served.timeLimit !== null) !== (config.lever === 'time')) {
-        setNextError(true)
-        setNextLoading(false)
-        return
       }
       if (served.kind === 'ready' && served.timeLimit !== null && served.visibleSeconds === 0) {
         setNextError(true)
@@ -480,7 +401,10 @@ export default function Quiz() {
     // time_limit null-out is the same logging convention as the round-start site above.
     const servedTimeLimit = served.nonce !== null && served.timeLimit !== null
       ? served.timeLimit : timeLimit
-    limitRef.current = isTime ? servedTimeLimit : null
+    const nextLever = served.nonce === null ? config.lever
+      : served.timeLimit === null ? 'none' : 'time'
+    setItemLever(nextLever)
+    limitRef.current = nextLever === 'time' ? servedTimeLimit : null
     setQ(nq.question)
     setServeNonce(served.nonce)
     setServeReady(true)
@@ -501,7 +425,9 @@ export default function Quiz() {
     recordRound({
       net: round.net, potential: round.potential, correct: round.correct, wrong: round.wrong,
       answered: round.answered, peakDifficulty: round.peakDifficulty, bestTimeMs: round.bestTimeMs,
-      lever: config.lever, mode: config.mode, round: roundNo,
+      // A local round summary uses its starting condition. Treatment analysis
+      // uses each server anchor/event when a section changes between items.
+      lever: roundLeverRef.current ?? config.lever, mode: config.mode, round: roundNo,
     })
     router.push('/results')
   }
@@ -513,7 +439,7 @@ export default function Quiz() {
     // for the already-committed counterpart, which reads it off lastRound instead.
     // Mid-round exit -> abandonRound (lib/game/game-context.tsx), not a bare emit --
     // this is the abandonment case, not a decline-after-offer.
-    abandonRound(roundNo, { game_type: config ? quizGameId(config.mode) : null, mode: config?.mode ?? null, lever: config?.lever ?? null })
+    abandonRound(roundNo, { game_type: config ? quizGameId(config.mode) : null, mode: config?.mode ?? null, lever: activeConfig?.lever ?? null })
     router.push('/')
   }
 

@@ -12,13 +12,24 @@ const code = stripTypeScriptTypes("import { randomUUID } from 'node:crypto';\n" 
 const finalizerModule = import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'))
 const input = { attemptId: 'a', studentId: 's', courseId: '8', nonce: 'n', progressVersion: 0 }
 
-async function bound(behavior: Record<string, unknown> | undefined, terminalSource = 'client') {
+async function bound(behavior: Record<string, unknown> | undefined, terminalSource = 'client', previouslySolved?: boolean) {
   let result: unknown[] = []
   const { finalizeConnectionsAttempt } = await finalizerModule
   await finalizeConnectionsAttempt({ query: async (_sql: string, values: unknown[]) => { result = values; return [] } },
-    { ...input, behavior, terminalSource })
-  return result.slice(7)
+    { ...input, behavior, terminalSource, previouslySolved })
+  return result.slice(7, 10)
 }
+
+test('previouslySolved passes boolean through parameter 11 to zero terminal points at birth', async () => {
+  let result: unknown[] = []
+  const { finalizeConnectionsAttempt } = await finalizerModule
+  await finalizeConnectionsAttempt({ query: async (_sql: string, values: unknown[]) => { result = values; return [] } },
+    { ...input, previouslySolved: true })
+  assert.equal(result[10], true)
+  await finalizeConnectionsAttempt({ query: async (_sql: string, values: unknown[]) => { result = values; return [] } },
+    { ...input, previouslySolved: false })
+  assert.equal(result[10], false)
+})
 
 test('actual finalizer preserves optional nonnegative int32 observations, including zero', async () => {
   assert.deepEqual(await bound({ complete: true, deselectCount: 3, shuffleCount: 0, timeTakenMs: 2147483647 }), [3, 0, 2147483647])

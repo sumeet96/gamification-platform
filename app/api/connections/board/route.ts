@@ -1,4 +1,7 @@
 import { randomInt } from 'node:crypto'
+import { performance } from 'node:perf_hooks'
+import type { NeonQueryFunction } from '@neondatabase/serverless'
+import { readConnectionsCompletion } from '@/lib/games/connections-completion'
 import { getSql } from '@/lib/db/client'
 import { getCurrentStudent, getCurrentStudentArmResult, resolveCurrentStudentCourseId } from '@/lib/auth/current-student'
 import { issueBoardToken } from '@/lib/auth/board-token'
@@ -6,10 +9,63 @@ import { shuffleBoardTiles, CONNECTIONS_TIME_LIMIT, type ConnectionsTile } from 
 import { selectConnectionsBoard, type EligibleConnectionsBoard } from '@/lib/games/connections-board-select'
 import { getGame, type PartitionBoardPoints } from '@/lib/games/registry'
 import { serviceUnavailable } from '@/lib/http/service-unavailable'
-import { createBoardAttempt, isAttemptTerminalExpired, isBoardOrdinal, loadCurrentBoardAttempt } from '@/lib/games/board-attempt'
+import { createBoardAttempt, isAttemptTerminalExpired, isBoardOrdinal, loadCurrentBoardAttempt, readBoardAttemptScoringSnapshot } from '@/lib/games/board-attempt'
 import { expireBoardAttempt } from '@/lib/games/expire-board-attempt'
 import { gameUnavailable, getCourseGameAvailability } from '@/lib/content/game-availability'
 import { resolveArmLever } from '@/lib/game/experimental-arm'
+
+interface ConnectionsServeClock {
+  remainingTimeSeconds: number | null
+  deadlineAtEpochMs: number | null
+  measuredAtEpochMs: number | null
+  processingTimeMs: number | null
+}
+
+async function readConnectionsServeClock(
+  sql: NeonQueryFunction<false, false>,
+  attemptId: string,
+  lever: unknown,
+  requestStartedAt: number,
+): Promise<ConnectionsServeClock> {
+  const rows = await sql`
+    with measurement as materialized (
+      select clock_timestamp() as measured_at
+    )
+    select
+      case when a.deadline_at is null then null
+        else floor(extract(epoch from a.deadline_at) * 1000)::double precision
+      end as deadline_at_epoch_ms,
+      floor(extract(epoch from m.measured_at) * 1000)::double precision as measured_at_epoch_ms
+    from board_attempts a
+    cross join measurement m
+    where a.id = ${attemptId}
+  ` as Array<{ deadline_at_epoch_ms: number | null; measured_at_epoch_ms: number }>
+  if (rows.length !== 1) throw new Error('Connections attempt clock was not found')
+
+  const deadlineAtEpochMs = rows[0].deadline_at_epoch_ms
+  const measuredAtEpochMs = rows[0].measured_at_epoch_ms
+  // Include the clock query so latency before its measurement is not charged
+  // twice. Its return transit is unmeasurable here; DB still gates scoring.
+  const processingTimeMs = Math.max(0, performance.now() - requestStartedAt)
+  if (lever === 'none') {
+    if (deadlineAtEpochMs !== null) throw new Error('Untimed Connections attempt has a deadline')
+    return { remainingTimeSeconds: null, deadlineAtEpochMs: null, measuredAtEpochMs: null, processingTimeMs: null }
+  }
+  if (lever !== 'time'
+    || typeof deadlineAtEpochMs !== 'number'
+    || !Number.isSafeInteger(deadlineAtEpochMs)
+    || typeof measuredAtEpochMs !== 'number'
+    || !Number.isSafeInteger(measuredAtEpochMs)) {
+    throw new Error('Timed Connections attempt has an invalid clock')
+  }
+
+  return {
+    remainingTimeSeconds: Math.max(0, Math.ceil((deadlineAtEpochMs - measuredAtEpochMs) / 1000)),
+    deadlineAtEpochMs,
+    measuredAtEpochMs,
+    processingTimeMs,
+  }
+}
 
 // GET /api/connections/board -- serves one Connections board (package A5).
 // Mirrors app/api/match/board/route.ts's structure closely: least-recently-
@@ -38,6 +94,7 @@ import { resolveArmLever } from '@/lib/game/experimental-arm'
 // if it did (§6 of the brief).
 
 export async function GET(req: Request) {
+  const requestStartedAt = performance.now()
   const student = await getCurrentStudent()
   if (!student) return Response.json({ ok: false, error: 'not signed in' }, { status: 401 })
 
@@ -132,13 +189,46 @@ export async function GET(req: Request) {
       limit 1
     `) as Array<{ '?column?': number }>
     const isPracticeMode = priorSolves.length > 0
-    const clock = await sql`select case when deadline_at is null then null else greatest(0, ceil(extract(epoch from (deadline_at - now())))::int) end as remaining_seconds from board_attempts where id=${openAttempt.id}` as Array<{ remaining_seconds: number | null }>
+    let serveClock: ConnectionsServeClock
+    try {
+      serveClock = await readConnectionsServeClock(sql, openAttempt.id, openAttempt.lever, requestStartedAt)
+    } catch (error) {
+      console.error('connections/board: failed to measure replay deadline', { attemptId: openAttempt.id, error })
+      return serviceUnavailable()
+    }
     return Response.json({ ok: true, tiles, boardToken, difficultyHonored: false, boardId: snapshot.boardId,
       progressVersion: openAttempt.currentProgressVersion, solvedGroups, mistakes, observationsComplete: false,
-      remainingTimeSeconds: clock[0]?.remaining_seconds ?? null, lever: openAttempt.lever,
+      remainingTimeSeconds: serveClock.remainingTimeSeconds, lever: openAttempt.lever,
+      deadlineAtEpochMs: serveClock.deadlineAtEpochMs, measuredAtEpochMs: serveClock.measuredAtEpochMs,
+      processingTimeMs: serveClock.processingTimeMs,
       attemptSessionId: openAttempt.sessionId, clientRound: openAttempt.clientRound,
       boardOrdinal: openAttempt.boardOrdinal, createdByRequest: false, isPracticeMode })
   }
+
+  // An exact closed identity is a replay, including closure during selection.
+  async function closedIdentityResponse(): Promise<Response | null> {
+    const rows = await sql!`
+      select id, session_id, client_round, board_ordinal, scoring_snapshot
+      from board_attempts
+      where student_id=${student!.id} and course_id=${courseId}
+        and session_id=${sessionId} and game_type='connections'
+        and client_round=${round} and board_ordinal=${boardOrdinal} and state='closed'
+      limit 1
+    ` as Array<{ id: string; session_id: string; client_round: number; board_ordinal: number; scoring_snapshot: unknown }>
+    const closed = rows[0]
+    if (!closed) return null
+    const snapshot = readBoardAttemptScoringSnapshot(closed.scoring_snapshot)
+    if (!snapshot || snapshot.gameType !== 'connections') return serviceUnavailable()
+    const result = await readConnectionsCompletion(sql!, closed.id, snapshot.points)
+    if (!result) return serviceUnavailable()
+    return Response.json({
+      ok: true, closed: true, attemptSessionId: closed.session_id,
+      clientRound: closed.client_round, boardOrdinal: closed.board_ordinal,
+      ...result,
+    })
+  }
+  const closedResponse = await closedIdentityResponse()
+  if (closedResponse) return closedResponse
 
   const availability = await getCourseGameAvailability(sql, courseId)
   if (!availability) return serviceUnavailable()
@@ -346,6 +436,8 @@ export async function GET(req: Request) {
     },
   })
   if (!attempt || attempt.scoringSnapshot.gameType !== 'connections') {
+    const racedClosed = await closedIdentityResponse()
+    if (racedClosed) return racedClosed
     return Response.json({ ok: false, error: 'failed to create board attempt' }, { status: 409 })
   }
   const snapshot = attempt.scoringSnapshot
@@ -375,6 +467,14 @@ export async function GET(req: Request) {
   `) as Array<{ '?column?': number }>
   const isPracticeMode = priorSolves.length > 0
 
+  let serveClock: ConnectionsServeClock
+  try {
+    serveClock = await readConnectionsServeClock(sql, attempt.id, attempt.lever, requestStartedAt)
+  } catch (error) {
+    console.error('connections/board: failed to measure fresh deadline', { attemptId: attempt.id, error })
+    return serviceUnavailable()
+  }
+
   return Response.json({
     ok: true,
     tiles: servedTiles,
@@ -389,8 +489,11 @@ export async function GET(req: Request) {
     boardId: snapshot.boardId,
     progressVersion: attempt.currentProgressVersion,
     observationsComplete: attempt.createdByRequest,
-    remainingTimeSeconds: attempt.timeLimit,
+    remainingTimeSeconds: serveClock.remainingTimeSeconds,
     lever: attempt.lever,
+    deadlineAtEpochMs: serveClock.deadlineAtEpochMs,
+    measuredAtEpochMs: serveClock.measuredAtEpochMs,
+    processingTimeMs: serveClock.processingTimeMs,
     attemptSessionId: attempt.sessionId,
     clientRound: attempt.clientRound,
     boardOrdinal: attempt.boardOrdinal,

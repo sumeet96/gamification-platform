@@ -13,7 +13,8 @@ export type SnapshotResult = { enabled: false } | {
   enabled: true; id: string; arm: 'time-tight' | 'time-off'; section: string | null; standings: RankedEntry[]; capturedAt: string
 }
 interface StoredSnapshot {
-  id: string; section: string | null; experimental_arm: string; standings: RankedEntry[]; captured_at: Date | string; capture_snapshot: string | null
+  id: string; section: string | null; experimental_arm: string; standings: RankedEntry[]; captured_at: Date | string
+  capture_snapshot: string | null; expected_sections?: unknown
 }
 interface ScoreRow extends LeaderboardScoreEvent { arm: 'time-tight' | 'time-off'; section?: string | null }
 interface RosterRow { arm: 'time-tight' | 'time-off'; section?: string | null; studentId: string; firstName: string }
@@ -22,9 +23,34 @@ async function rows<Row>(client: SnapshotClient, text: string, values: unknown[]
   return (await client.query(text, values)).rows as unknown as Row[]
 }
 
-function savedResult(saved: StoredSnapshot[], targetSection: string | null, arm: 'time-tight' | 'time-off'): SnapshotResult {
-  if (saved.length < 2) {
-    throw new Error('Leaderboard snapshot pair lacks shared capture provenance')
+function sameStrings(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index])
+}
+
+function sameStringSet(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every(value => right.includes(value))
+}
+
+function storedSectionManifest(value: unknown): string[] {
+  if (!Array.isArray(value)
+    || value.some(section => typeof section !== 'string' || section.trim() === '')) {
+    throw new Error('Leaderboard section batch has an invalid expected-section manifest')
+  }
+  const manifest = value as string[]
+  if (new Set(manifest).size !== manifest.length) {
+    throw new Error('Leaderboard section batch has an invalid expected-section manifest')
+  }
+  return manifest
+}
+
+function savedResult(
+  saved: StoredSnapshot[],
+  targetSection: string | null,
+  arm: 'time-tight' | 'time-off',
+  currentExpectedSections: string[],
+): SnapshotResult {
+  if (saved.length === 0) {
+    throw new Error('Leaderboard snapshot batch is empty')
   }
   const firstSnapshot = saved[0].capture_snapshot
   const firstCapturedAt = saved[0].captured_at
@@ -39,17 +65,45 @@ function savedResult(saved: StoredSnapshot[], targetSection: string | null, arm:
     }
   }
 
-  // Match target by section first if student has a section; fallback to arm
-  let target = targetSection ? saved.find(row => row.section === targetSection) : undefined
-  if (!target) {
+  const nullSectionRows = saved.filter(row => row.section === null)
+  let target: StoredSnapshot | undefined
+  if (nullSectionRows.length === saved.length) {
+    // Legacy arm-only snapshots are valid only in an explicitly unsectioned
+    // context. A current sectioned course must never fall back to them.
+    const arms = saved.map(row => row.experimental_arm).sort()
+    if (targetSection !== null || currentExpectedSections.length !== 0
+      || saved.length !== 2 || !sameStrings(arms, ['time-off', 'time-tight'])
+      || saved.some(row => row.expected_sections != null)) {
+      throw new Error('Leaderboard legacy snapshot batch is incomplete or obsolete')
+    }
     target = saved.find(row => row.experimental_arm === arm)
+  } else {
+    if (nullSectionRows.length > 0 || targetSection === null) {
+      throw new Error('Leaderboard section batch is incomplete or obsolete')
+    }
+    const firstManifest = storedSectionManifest(saved[0].expected_sections)
+    if (!sameStringSet(firstManifest, currentExpectedSections)) {
+      throw new Error('Leaderboard section batch is incomplete or obsolete')
+    }
+    for (const row of saved) {
+      if (!sameStrings(storedSectionManifest(row.expected_sections), firstManifest)
+        || (row.experimental_arm !== 'time-tight' && row.experimental_arm !== 'time-off')) {
+        throw new Error('Leaderboard section batch is incomplete or obsolete')
+      }
+    }
+    const savedSections = saved.map(row => row.section as string)
+    if (!sameStringSet(savedSections, firstManifest)
+      || new Set(savedSections).size !== savedSections.length) {
+      throw new Error('Leaderboard section batch is incomplete or obsolete')
+    }
+    target = saved.find(row => row.section === targetSection)
   }
   if (!target) {
-    target = saved[0]
+    throw new Error('Leaderboard snapshot is unavailable for the requested section')
   }
 
-  return { enabled: true, id: target.id, arm: (target.experimental_arm === 'time-off' ? 'time-off' : 'time-tight'),
-    section: target.section ?? targetSection, standings: target.standings,
+  return { enabled: true, id: target.id, arm: target.experimental_arm as 'time-tight' | 'time-off',
+    section: target.section, standings: target.standings,
     capturedAt: new Date(target.captured_at).toISOString() }
 }
 
@@ -95,12 +149,23 @@ export async function captureLeaderboardSnapshot(client: SnapshotClient, context
       }
       const arm = gate.experimental_arm as 'time-tight' | 'time-off'
       const studentSection = gate.section ?? null
+      const expectedSectionRows = await rows<{ section: string }>(client, `
+        select section from (
+          select distinct section from course_roster
+          where course_id = $1 and section is not null and btrim(section) <> ''
+          union
+          select distinct section from course_section_settings
+          where course_id = $1 and btrim(section) <> ''
+        ) expected
+        order by section
+      `, [courseId])
+      const expectedSections = expectedSectionRows.map(row => row.section)
       const existing = await rows<StoredSnapshot>(client, `
-        select id, section, experimental_arm, standings, captured_at::text, capture_snapshot
+        select id, section, experimental_arm, standings, captured_at::text, capture_snapshot, expected_sections
         from leaderboard_snapshots where course_id = $1 and boundary_at = $2 and scoring_version = $3
       `, [courseId, boundaryIso, LEADERBOARD_SCORING_VERSION])
       if (existing.length > 0) {
-        const result = savedResult(existing, studentSection, arm)
+        const result = savedResult(existing, studentSection, arm, expectedSections)
         await client.query('commit')
         return result
       }
@@ -139,18 +204,14 @@ export async function captureLeaderboardSnapshot(client: SnapshotClient, context
 
       const sectionSettings = await rows<{ section: string; timer_arm: string }>(client, `
         select section, timer_arm from course_section_settings where course_id = $1
-      `, [courseId]).catch(() => [] as { section: string; timer_arm: string }[])
+      `, [courseId])
       const armBySection = new Map(sectionSettings.map(s => [s.section, s.timer_arm]))
 
-      const distinctSections = Array.from(new Set(
-        roster.map(r => r.section).filter((s): s is string => typeof s === 'string' && s.trim() !== '')
-      )).sort()
-
       let saved: StoredSnapshot[]
-      if (distinctSections.length > 0) {
+      if (expectedSections.length > 0) {
         // Partitioned by section
         const inserts: Array<{ id: string; section: string; arm: string; standings: RankedEntry[] }> = []
-        for (const sec of distinctSections) {
+        for (const sec of expectedSections) {
           const secArm = (armBySection.get(sec) ?? (sec === 'Section B' ? 'time-off' : 'time-tight')) as 'time-tight' | 'time-off'
           const secScores = scoreLeaderboardEvents(events.filter(row => row.section === sec))
           const secRoster = roster.filter(row => row.section === sec && secScores.has(row.studentId))
@@ -169,7 +230,7 @@ export async function captureLeaderboardSnapshot(client: SnapshotClient, context
         const placeholders: string[] = []
         let p = 1
         for (const item of inserts) {
-          placeholders.push(`($${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++}::jsonb,$${p++},$${p++},$${p++})`)
+          placeholders.push(`($${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++}::jsonb,$${p++},$${p++},$${p++},$${p++}::jsonb)`)
           values.push(
             item.id,
             courseId,
@@ -181,14 +242,15 @@ export async function captureLeaderboardSnapshot(client: SnapshotClient, context
             JSON.stringify(item.standings),
             item.standings.length,
             capture.capturedAt,
-            capture.captureSnapshot
+            capture.captureSnapshot,
+            JSON.stringify(expectedSections)
           )
         }
         saved = await rows<StoredSnapshot>(client, `
           insert into leaderboard_snapshots
-            (id,course_id,section,experimental_arm,boundary_at,cutoff_at,scoring_version,standings,entry_count,captured_at,capture_snapshot)
+            (id,course_id,section,experimental_arm,boundary_at,cutoff_at,scoring_version,standings,entry_count,captured_at,capture_snapshot,expected_sections)
           values ${placeholders.join(', ')}
-          returning id,section,experimental_arm,standings,captured_at::text,capture_snapshot
+          returning id,section,experimental_arm,standings,captured_at::text,capture_snapshot,expected_sections
         `, values)
       } else {
         // Fallback for fixtures / unsectioned environments
@@ -201,15 +263,15 @@ export async function captureLeaderboardSnapshot(client: SnapshotClient, context
         const tight = standingsFor('time-tight'), off = standingsFor('time-off')
         saved = await rows<StoredSnapshot>(client, `
           insert into leaderboard_snapshots
-            (id,course_id,section,experimental_arm,boundary_at,cutoff_at,scoring_version,standings,entry_count,captured_at,capture_snapshot)
-          values ($1,$2,null,'time-tight',$3,$3,$4,$5::jsonb,$6,$7,$8),
-                 ($9,$2,null,'time-off',$3,$3,$4,$10::jsonb,$11,$7,$8)
-          returning id,section,experimental_arm,standings,captured_at::text,capture_snapshot
+            (id,course_id,section,experimental_arm,boundary_at,cutoff_at,scoring_version,standings,entry_count,captured_at,capture_snapshot,expected_sections)
+          values ($1,$2,null,'time-tight',$3,$3,$4,$5::jsonb,$6,$7,$8,null),
+                 ($9,$2,null,'time-off',$3,$3,$4,$10::jsonb,$11,$7,$8,null)
+          returning id,section,experimental_arm,standings,captured_at::text,capture_snapshot,expected_sections
         `, [`lbs_${randomUUID()}`,courseId,boundaryIso,LEADERBOARD_SCORING_VERSION,JSON.stringify(tight),tight.length,
           capture.capturedAt,capture.captureSnapshot,`lbs_${randomUUID()}`,JSON.stringify(off),off.length])
       }
 
-      const result = savedResult(saved, studentSection, arm)
+      const result = savedResult(saved, studentSection, arm, expectedSections)
       await client.query('commit')
       return result
     } catch (error) {
