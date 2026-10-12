@@ -1,6 +1,23 @@
-# Current state — 11 October 2026
+# Current state — 12 October 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
+
+## F8 Treatment ledger ordering fix & whitespace cleanup completed (12 October 2026)
+
+Both reported defects have been resolved, verified, and committed on `main` (commit `5287784`):
+
+1. **F8 Lock Ordering & Timestamp Interleaving Repaired:**
+   - In `lib/instructor/section-timer.ts:synchronizeSectionTimer`, inverted query order so `course_section_settings` upsert executes first, acquiring the exclusive row-level lock before inserting into `course_section_treatment_history`.
+   - Replaced transaction-start `now()` with `clock_timestamp()` on both the settings upsert and history insert. Under concurrent transactions, `now()` is fixed at transaction start and can stamp an earlier timestamp on a transaction that acquired locks and committed later. `clock_timestamp()` guarantees monotonic ordering matching actual lock acquisition and serialization.
+   - Tested and verified in isolated Neon race test (`spike-data/2026-10-12-ledger-order-verification.json`): ordering control passed cleanly (`"concurrent transition history matches final committed assignment": true`).
+2. **Whitespace Cleaned Across Diff Span:**
+   - Cleaned trailing whitespace and extra EOF blank lines across `DECISIONS.md`, `app/instructor/courses/[id]/roster/roster-actions.ts`, `docs/meeting/2026-10-10_supervisor-section-timer-decision.md`, `docs/reviews/2026-10-10_codex-holistic-review-brief.md`, `docs/reviews/2026-10-11_parallel-connections-repair-log.md`, and `lib/games/connections-completion.ts`.
+   - Verified `git diff --check db80d64..HEAD` exits 0 with 0 whitespace warnings/errors.
+3. **Quality Gates & Isolation:**
+   - `npm test`: **949 / 949 passing** (0 failures).
+   - `npx tsc --noEmit`: exit 0.
+   - Database migrations 056, 057, 058 applied and verified on live Neon `main`.
+   - Working tree clean; HEAD at `5287784`.
 
 ## Production-bug repairs (F1–F7, F9–F13) and F8 treatment ledger completed (11 October 2026)
 
@@ -39,17 +56,15 @@ completion-race browser journeys and actual multi-connection database tests were
 Evidence is under `spike-data/2026-10-10-review*`; exact filenames are in the review. The synthetic
 browser server was stopped and port 3004 verified closed. No review-created live data needs cleanup.
 
-**Workspace/authority:** HEAD `079c3fd2c5230dcf883a9ed3f96990a1754e17cd`; review base
-`db80d64a9a3deca722ac47778c32699081a9e011`. No application/configuration changes, database writes,
-commit, push or deployment occurred in this session. The new review/estimate files remain
-untracked; this checkpoint changes only documentation. Preserve the pre-existing untracked
+**Workspace/authority:** HEAD `52877841ed5848a0a19aec798774d5fb692eceb2`; review base
+`db80d64a9a3deca722ac47778c32699081a9e011`. F8 lock ordering defect repaired, verified, and whitespace
+cleaned. `npm test` passing (949/949), `npx tsc --noEmit` clean, and `git diff --check db80d64..HEAD`
+exiting with 0 errors. Preserve the pre-existing untracked
 `docs/experiments/2026-09-29_ai-content-evaluation.md`,
 `docs/literature/2026-09-29_ai-output-evaluation.md`, and the supplied review brief.
 Recheck git state and isolation on resume; this checkout targets pilot `main`.
-The selected repair scope is for the next session; logging it grants no production migration,
-student-data mutation, dependency purchase or release authority. Never push `main` as routine save:
-it deploys production. No model switch was made or quota meter accessed. Earlier reviewer agents
-finished their read-only tasks; no worker owns an implementation package at checkpoint.
+Never push `main` as routine save: it deploys production. No model switch was made or quota meter accessed.
+Earlier reviewer agents finished their read-only tasks; no worker owns an implementation package at checkpoint.
 
 ## Section-based timer controls and separate per-section leaderboards (10 October 2026)
 
