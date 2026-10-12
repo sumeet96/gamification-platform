@@ -238,4 +238,3 @@ export async function updateSectionTimerSetting(
     return { success: false, error: 'Failed to update section timer setting.' }
   }
 }
-

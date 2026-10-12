@@ -6,10 +6,9 @@ export interface SectionTimerSyncOptions {
 }
 
 /** The setting row is the shared lock used by enrollment assignment (db/056).
- * READ COMMITTED gives synchronization a fresh view after a waiting upsert,
- * including any enrollment whose assignment held that row until commit.
- * Migration db/058 appends an immutable transition record to
- * course_section_treatment_history to preserve full provenance across sessions (F8). */
+ * Acquiring this lock first ensures concurrent toggles serialize on the section row
+ * before appending treatment history, and clock_timestamp() ensures effective_from
+ * reflects true commit ordering rather than transaction-start time (F8). */
 export async function synchronizeSectionTimer(
   sql: NeonQueryFunction<false, false>,
   courseId: number,
@@ -19,19 +18,19 @@ export async function synchronizeSectionTimer(
 ) {
   await sql.transaction([
     sql`
+      insert into course_section_settings (course_id, section, timer_arm, updated_at)
+      values (${courseId}, ${section}, ${timerArm}, clock_timestamp())
+      on conflict (course_id, section) do update
+      set timer_arm = excluded.timer_arm, updated_at = clock_timestamp()
+    `,
+    sql`
       insert into course_section_treatment_history (
         course_id, section, timer_arm, changed_by, session_label,
         active_content_release_id, effective_from
       )
       select ${courseId}, ${section}, ${timerArm}, ${options?.instructorId ?? null},
-             ${options?.sessionLabel ?? null}, c.active_content_release_id, now()
+             ${options?.sessionLabel ?? null}, c.active_content_release_id, clock_timestamp()
       from courses c where c.id = ${courseId}
-    `,
-    sql`
-      insert into course_section_settings (course_id, section, timer_arm, updated_at)
-      values (${courseId}, ${section}, ${timerArm}, now())
-      on conflict (course_id, section) do update
-      set timer_arm = excluded.timer_arm, updated_at = now()
     `,
     sql`
       update course_enrollments ce

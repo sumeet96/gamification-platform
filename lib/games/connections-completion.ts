@@ -42,4 +42,3 @@ export async function readConnectionsCompletion(sql: NeonQueryFunction<false, fa
     terminalReason: row.terminal_reason, timedOut: row.timed_out,
     roundStopped: row.round_stopped, previouslySolved, ...scored }
 }
-

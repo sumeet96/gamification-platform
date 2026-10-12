@@ -1,15 +1,15 @@
 # Codex Holistic Review Brief: Section-Based Timer Arms, Dedicated Section Leaderboards, and Connections 45s Timer
 
-**Date:** 10 October 2026  
-**Target Reviewer:** OpenAI Codex (Primary Reviewer per `AGENTS.md` and `docs/architecture/agent-handoff-contract.md`)  
-**Repository Branch:** `main` (commit range `db80d64..HEAD`, currently 3 local commits ahead of `origin/main`)  
+**Date:** 10 October 2026
+**Target Reviewer:** OpenAI Codex (Primary Reviewer per `AGENTS.md` and `docs/architecture/agent-handoff-contract.md`)
+**Repository Branch:** `main` (commit range `db80d64..HEAD`, currently 3 local commits ahead of `origin/main`)
 **Scope of Changes:** Full diff across 23 files (+1,063 lines, -212 lines) covering Section-Based Timer Controls, Dedicated Per-Section Leaderboards (`v6`), and Connections 45-Second Timer Enforcement.
 
 ---
 
 ## 1. Objective and Scope of Review
 
-This review packet is prepared for an adversarial, holistic review of all schema, backend, API, and frontend changes implemented in the recent sessions. 
+This review packet is prepared for an adversarial, holistic review of all schema, backend, API, and frontend changes implemented in the recent sessions.
 
 ### Core Objectives for Codex:
 1. **Adversarial Code & Logic Audit:** Verify that no scoring holes, replay vulnerabilities, client-spoofing vectors, or race conditions were introduced.

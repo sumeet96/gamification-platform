@@ -1,8 +1,8 @@
 # Supervisor Decision: Section-Based Timer Arms and Separate Section Leaderboards (10 October 2026)
 
-**Participants:** Prof. Harshit Singh (Supervisor), Sumeet Mohanty (Researcher / User)  
-**Channel:** WhatsApp  
-**Date:** 10 October 2026  
+**Participants:** Prof. Harshit Singh (Supervisor), Sumeet Mohanty (Researcher / User)
+**Channel:** WhatsApp
+**Date:** 10 October 2026
 **Context:** Following testing of the student login experience where the supervisor observed different timer behaviors across student accounts (some timed with countdown badges, some untimed), the supervisor directed that random individual assignment within the same physical classroom section creates spillover/cross-talk and confusion. The supervisor instructed that timer conditions must be split cleanly across non-interacting groups (the two class sections: Section A and Section B) with instructor portal controls, and confirmed dedicated separate leaderboards per section.
 
 ---

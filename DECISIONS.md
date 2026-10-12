@@ -719,4 +719,3 @@ The minimum of one timer-sensitive game is a study-integrity guard: a release wi
   * Setup screen displays the 45-second Speed Challenge card when the student's assigned arm is `time-tight`.
   * Header renders a live Clock badge with countdown and pulse when under 10 seconds.
   * If the clock reaches zero, the board auto-completes as `terminal_reason: 'abandoned'` with `{ timedOut: true }`, awarding zero leaderboard points (consistent with the invariant that only solved Connections boards contribute to standings) and rendering a clear "Time ran out!" board outcome.
-

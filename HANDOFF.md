@@ -4328,3 +4328,26 @@ treatment history ledger are complete, tested, and verified:
    - Applied migrations 056, 057, and 058 to live Neon `main`. Postflight verified all columns, constraints, functions, and triggers.
    - `npm test`: **949 / 949 passing**, 0 failures.
    - `npx tsc --noEmit`: exit 0.
+
+## 79. F8 lock ordering fix and repository whitespace cleanup (12 Oct 2026)
+
+1. **F8 Lock Ordering and Timestamp Repair:**
+   - In `lib/instructor/section-timer.ts`: swapped transaction statement order so that the
+     `course_section_settings` upsert executes first, acquiring the exclusive row-level lock
+     before `course_section_treatment_history` is inserted.
+   - Stamped both queries with `clock_timestamp()` instead of transaction-start `now()`,
+     ensuring that concurrent switch interleavings serialize strictly and that `effective_from`
+     always matches the final committed setting.
+   - Verified via `spike-data/2026-10-12-ledger-order-verification.mjs` against isolated schema:
+     ordering control passed cleanly (`latest_history_arm === timer_arm`).
+2. **Whitespace Cleanup:**
+   - Removed trailing whitespace and extra EOF newlines across 6 files (`DECISIONS.md`,
+     `app/instructor/courses/[id]/roster/roster-actions.ts`,
+     `docs/meeting/2026-10-10_supervisor-section-timer-decision.md`,
+     `docs/reviews/2026-10-10_codex-holistic-review-brief.md`,
+     `docs/reviews/2026-10-11_parallel-connections-repair-log.md`,
+     `lib/games/connections-completion.ts`).
+   - Verified: `git diff --check db80d64` exits 0 with no errors.
+3. **Quality Gates:**
+   - `npm test`: **949 / 949 passing**, 0 failures.
+   - `npx tsc --noEmit`: exit 0.

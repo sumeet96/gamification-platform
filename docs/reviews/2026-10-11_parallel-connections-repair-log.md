@@ -94,4 +94,3 @@ Entries are appended in order. Each says what changed, how it was verified, and 
 1. **Section snapshot batches & exact-section serving (F6, F7):** Continue work on `db/057_leaderboard_snapshot_expected_sections.sql`, `lib/leaderboard/snapshot.ts`, `tests/section-leaderboard-partition.test.ts`, and `tests/leaderboard-atomic-snapshot.test.ts`.
 2. **Quiz condition reconciliation (F9):** Continue work on `app/quiz/page.tsx` and `scripts/verify-quiz-section-switch.mjs`.
 3. **Full integration review:** Once F6, F7, and F9 are complete, run the entire test suite and isolated DB race checks before staging files by name.
-
