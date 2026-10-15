@@ -1,6 +1,14 @@
-# Current state — 15 October 2026
+# Current state — 16 October 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
+
+## Deployment confirmed (16 October 2026, latest)
+
+The instructor dashboard package is live at `https://gamification-platform-six.vercel.app`. Application commit `091c636ca9619263fbddcd22116a31aae09626f6` was pushed to `main`; Vercel deployment `dpl_8asrdMKVKJxJ6EbKN65wm16sKJ7g` is **READY** and owns the production alias. A fresh 16 October check confirmed the remote commit and deployment, login HTTP200, three JavaScript assets HTTP200/JavaScript, anonymous authentication HTTP401 and the protected performance page redirecting to login. The read-only database postflight reconfirmed migration060's course lock, generation guards, active-pointer trigger and retention trigger. No code repair was needed on this completion pass.
+
+Verification boundary: all ten authenticated dashboard/report/export/archive flows passed on the isolated production build with synthetic data. A live authenticated instructor walkthrough was not completed: the local signing key is rejected by production, Vercel does not export its sensitive signing secret, and no existing authenticated browser session was available. The login redirect from that attempt is recorded as a verification-session limitation, not a passed instructor walkthrough. No live report saves, archiving actions or research events were produced by those checks. The test server on port3015 was stopped; the temporary Vercel environment export was removed. The isolated Neon verification branch is retained.
+
+Release evidence: `docs/reviews/2026-10-15_instructor-release-verification.md`. Exact deployment metadata and final checks: `spike-data/instructor-release-verify/deployment.json`, `production-health.json` and `postflight-final.log`. The documentation completion commit contains no application changes.
 
 ## Instructor dashboard release (15 October 2026, latest)
 
