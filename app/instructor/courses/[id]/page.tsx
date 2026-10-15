@@ -2,7 +2,7 @@ import { redirect } from 'next/navigation'
 import { getSql } from '@/lib/db/client'
 import { getCurrentInstructor } from '@/lib/auth/current-instructor'
 import GlassPanel from '@/components/GlassPanel'
-import { ChevronLeft, Upload, Search, Users, Layers } from 'lucide-react'
+import { ChevronLeft, Upload, Search, Users, Layers, BarChart3 } from 'lucide-react'
 import Link from 'next/link'
 import ReviewQueue from './review-queue'
 import PdfUploader from './pdf-uploader'
@@ -253,6 +253,13 @@ export default async function CourseManagementPage({
           >
             <Layers className="w-4 h-4 text-emerald-400" />
             Connections
+          </Link>
+          <Link
+            href={`/instructor/courses/${course.id}/performance`}
+            className="flex items-center gap-2 rounded-lg border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-200 transition-colors hover:bg-slate-800/50"
+          >
+            <BarChart3 className="w-4 h-4 text-emerald-400" />
+            Student Performance
           </Link>
         </div>
 

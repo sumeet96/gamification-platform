@@ -11,6 +11,21 @@ type PublishedGameStatus = 'ready' | 'blocked'
 // activity. The two quiz modes stay separate for serving yet one conceptual
 // game for this publication rule.
 const TIMER_SENSITIVE_GAMES: readonly ReleaseGame[] = ['quiz-normal', 'quiz-rapid', 'match', 'choose-word', 'crossword']
+const ARCHIVABLE_RELEASE_STATUSES = new Set(['review', 'ready', 'failed', 'retired'])
+
+export function canArchiveRelease(input: {
+  status: string
+  isActive: boolean
+  isArchived: boolean
+  hasPendingRun: boolean
+  hasActiveLease: boolean
+}): boolean {
+  return !input.isActive
+    && !input.isArchived
+    && ARCHIVABLE_RELEASE_STATUSES.has(input.status)
+    && !input.hasPendingRun
+    && !input.hasActiveLease
+}
 
 function iso(value: string | Date | null): string | null {
   return value ? new Date(value).toISOString() : null
@@ -322,9 +337,25 @@ export async function getCourseReleaseOverview(courseId: number, instructorId: s
     group by s.id order by s.created_at desc
   `
   const releaseRows = await sql`
-    select r.id, r.status, r.created_at as "createdAt", r.published_at as "publishedAt", r.selected_source_ids as "selectedSourceIds",
+    select r.id, r.status, r.created_at as "createdAt", r.published_at as "publishedAt",
+      r.deleted_at as "archivedAt", r.selected_source_ids as "selectedSourceIds",
       count(ci.id)::int as "generatedCount",
-      count(ci.id) filter (where ci.reviewed_at is not null and ci.retired_at is null)::int as "reviewedCount"
+      count(ci.id) filter (where ci.reviewed_at is not null and ci.retired_at is null)::int as "reviewedCount",
+      exists (
+        select 1 from content_generation_runs gr
+        where gr.release_id = r.id and gr.course_id = r.course_id
+          and gr.status in ('queued', 'running')
+      ) as "hasPendingRun",
+      exists (
+        select 1
+        from course_generation_leases l
+        join content_generation_runs gr
+          on gr.id = l.generation_run_id
+         and gr.course_id = l.course_id
+         and gr.lease_token = l.lease_token
+        where gr.release_id = r.id and gr.course_id = r.course_id
+          and l.released_at is null and l.expires_at >= now()
+      ) as "hasActiveLease"
     from content_releases r left join content_items ci on ci.content_release_id = r.id
     where r.course_id = ${courseId}
     group by r.id order by r.created_at desc
@@ -358,8 +389,28 @@ export async function getCourseReleaseOverview(courseId: number, instructorId: s
       return [game, status]
     }))
     const isPublishableCandidate = isPartialPublicationCandidate(gameStatuses, Array.isArray(row.selectedSourceIds) ? row.selectedSourceIds.length : 0)
+    // Old visibility markers must never bury the currently serving release or
+    // a resumed job. Keep them in the working list until the work is terminal.
+    const isArchived = row.archivedAt != null
+      && releaseId !== course.active_content_release_id
+      && !Boolean(row.hasPendingRun) && !Boolean(row.hasActiveLease)
+      && !['candidate', 'generating'].includes(String(row.status))
+    const canReactivate = isPublished && releaseId !== course.active_content_release_id && hasValidPublishedManifest
+    const canArchive = canArchiveRelease({
+      status: String(row.status),
+      isActive: releaseId === course.active_content_release_id,
+      isArchived,
+      hasPendingRun: Boolean(row.hasPendingRun),
+      hasActiveLease: Boolean(row.hasActiveLease),
+    })
     return {
       id: releaseId, status: String(row.status), createdAt: iso(row.createdAt as Date | string | null),
+      publishedAt: iso(row.publishedAt as Date | string | null),
+      archivedAt: iso(row.archivedAt as Date | string | null),
+      isArchived,
+      canReactivate,
+      canArchive,
+      hasPendingGeneration: Boolean(row.hasPendingRun) || Boolean(row.hasActiveLease),
       selectedSourceIds: row.selectedSourceIds as string[],
       yieldByGame: RELEASE_GAMES.map((game) => ({ game,
         generated: Number(gameMap.get(game)?.generated_count ?? 0),
@@ -389,4 +440,23 @@ export async function publishContentRelease(courseId: number, releaseId: string)
   `
   if (!row || row.id !== releaseId) throw new Error('Publication conditions changed; refresh and retry')
   return { releaseId }
+}
+
+/** Reactivates a previously published release atomically. */
+export async function reactivateContentRelease(courseId: number, releaseId: string) {
+  const sql = await assertCourseOwner(courseId)
+  const [row] = await sql`
+    select reactivate_content_release(${courseId}, ${releaseId}) as id
+  `
+  if (!row || row.id !== releaseId) throw new Error('Reactivation failed; refresh and retry')
+  return { releaseId }
+}
+
+/** Archives or restores an inactive release without deleting its content or history. */
+export async function setContentReleaseArchived(courseId: number, releaseId: string, archived: boolean) {
+  const sql = await assertCourseOwner(courseId)
+  const [row] = await sql`
+    select soft_delete_content_release(${courseId}, ${releaseId}, ${!archived}) as success
+  `
+  return { success: Boolean(row?.success) }
 }

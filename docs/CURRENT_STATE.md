@@ -1,6 +1,69 @@
-# Current state — 12 October 2026
+# Current state — 15 October 2026
 
 > Read `AGENTS.md` first, then this. Nothing below assumes memory of a prior conversation.
+
+## Instructor dashboard release (15 October 2026, latest)
+
+The user requested getting the instructor dashboard package live. Normal isolated production build, separate TypeScript, permanent class/student browser save/reload/exact-HTML/idempotency checks, CSV111-row reconciliation, foreign-owner denial and real Archive/Restore now pass on synthetic data. Archive/reactivation and publication races passed on independent database connections. The final archive security review passed. Additive060 also guards every actual active-pointer change against an archived target, closing an archive-first publication gap.
+
+Final report review prompted corrections for class selection anomalies, student selected-basis practice counts and board-only dashboard metrics; these repairs now pass final independent source review, **1,136 tests**, TypeScript and the normal production build. Final Chrome rerun passed **10 flows** across Quiz, Connections, Crossword, Match and Choose Word. **Migration060 is applied on production main**, catalog-verified with archive locking, active-pointer guard, retention enabled and zero archived active releases. No production application rows were changed by the migration.
+
+The user authorized getting the package live. App releases use the git-connected Vercel project and `main`. Exact release SHA, deployment state and production alias are recorded in `spike-data/instructor-release-verify/deployment.json`; use that or current Vercel status to confirm the deployed revision. See `docs/reviews/2026-10-15_instructor-release-verification.md`; earlier no-build/no-save/no-concurrency/no-migration statements below describe their historical pass only.
+
+## Earlier presentation checkpoint (15 October 2026; superseded by release verification above)
+
+The user rejected the report wording, duplicated accuracy cards/gauge and statistical clutter. Newly prepared reports now use the shorter class/student practice layout in `lib/instructor/factual-report-narrative.ts` and `report-html.ts`: two distinct metrics, actual questions to revisit, student-specific selections, and simple bars instead of IQR/median SVG overlays. Small responding groups appear individually. Mean/SD/IQR, audit details and irrelevant timer/point prose leave the main report. Full signed provenance remains in collapsed details and a compact print footer. Existing saved report HTML remains unchanged; prepare a new report to see this layout.
+
+Release cleanup is now Archive / Restore; the app no longer exposes permanent purge. Source repairs add terminal/run/lease checks and course-then-release locking, retain no-delete protections and align canonical schema. Read-only live preflight confirms 059's objects already exist but the installed archive function has no row lock. **Migration `db/060_release_archive_safety.sql` is prepared and NOT APPLIED.** Verify/apply it through the normal release process before deploying the new controls. Live migration/concurrency testing remains outstanding.
+
+Latest checks: **1,135 tests passed**, TypeScript clean; real Chrome previews/actual student preparation, 390px fit and archive-only overview passed with writes blocked. PDF checks preserve provenance; current sample is class two pages, student one page. Exact-save SQL passed again with synthetic temporary tables and rollback. Read `docs/reviews/2026-10-15_report-8020-and-archive-verification.md` and `docs/instructor-dashboard-redesign/80-20-metrics-and-reports.md`. No deployment, permanent application-data write, migration application, dependency addition or model call occurred.
+
+## Instructor dashboard T01–T14 repair checkpoint (15 October 2026)
+
+The user requested implementation of the remaining defects from `docs/reviews/2026-10-14_instructor-dashboard-recheck-2.md`. The repair is implemented in the current working tree on `feat/instructor-performance-and-release-lifecycle`, base HEAD `68a6639`; dashboard files remain largely untracked alongside prior package work. No commit, push or deployment was performed. Preserve unrelated release-lifecycle edits.
+
+- Shared owned-course SQL snapshot plus `lib/instructor/performance-evidence.ts` now supply learning summary, students, questions, histogram, exports and signed report evidence. Exact game modes, format-family first/repeat histories, Match submitted-pair filtering, explicit exclusions and null rates replace divergent calculations.
+- Full factual reports are prepared and signed before preview. Saving preserves the reviewed HTML/metrics with an atomic owner-bound/idempotent statement; there is no automatic Gemini call or metric refresh during saving. Retrieval checks current course ownership in one query. Existing historical reports remain supported.
+- Current timer settings are context; actual event exposure is reported separately. The October 10 section-control decision remains authoritative. No study design, scoring, event-writing or student-serving behavior changed.
+- Graphs remain central: simplified histogram with continuous bins, aligned answer-choice bars, descriptive sections, game lifecycle counts and qualified full-range activity trend. Apply/Reset, full filter catalogs, explicit release scope, dialog accessibility and mobile wrapping are repaired.
+- Verification: `npm test` **1,124/1,124 passed**, `npx tsc --noEmit` exit 0. Actual SQL SELECTs and Chrome/CSV controls reconcile Course 12 first Quiz 30 evaluated/12 correct/40%. Mobile document/viewport: 390/390. Real student preparation opened its full preview. Actual report save SQL passed with synthetic session-local temporary tables and rollback; no permanent report/course/student rows changed. No migration, dependency addition or model provider call occurred.
+- Independent read-only review found additional defects that were repaired; its final follow-up rerun hit the account usage limit. Final parent checks are recorded distinctly. A full browser Save-to-permanent-stored-page journey was not performed.
+
+Read `docs/reviews/2026-10-15_instructor-dashboard-repair-verification.md` and the latest section of `docs/instructor-dashboard-redesign/implementation-log.md` for exact changes, evidence and limits. Earlier dashboard status text below is historical and contains superseded claims about Gemini generation, diagnostic language, population counts and verification.
+
+## Historical original package notes (13 October 2026; superseded by the repairs above)
+
+Features requested by Professor Harshit Singh for practical usage have been built and verified on local feature branch `feat/instructor-performance-and-release-lifecycle` (base commit `5287784`):
+
+1. **Release Lifecycle & UI Decluttering:**
+   - **Archive bucket**: Inactive terminal releases can be archived and restored. `deleted_at` is the historical column name; the operation does not delete content or events.
+   - **Atomic Reactivation**: `reactivate_content_release` un-retires a target published release, verifies the six terminal statuses, and atomically swaps `courses.active_content_release_id` without generating new content.
+   - **Retention**: The proposed permanent purge was removed from the app and fresh schema. Releases and research history remain retained under the existing no-delete trigger.
+   - **Guards**: Active release cannot be soft-deleted or purged.
+
+2. **Dedicated Performance Analytics Dashboard:**
+   - **Route**: Accessible at `/instructor/courses/[id]/performance` (nav button on course overview).
+   - **Metrics**: Cohort KPIs, dynamic section breakdown (evaluating `time-tight` vs `time-off` settings), distractor misconception radar (first-attempt accuracy, trap distractor analysis, options distribution), and student gradebook with search/filter.
+   - **CSV Export**: RFC 4180 streaming endpoint at `/instructor/courses/[id]/performance/export`.
+
+3. **On-Demand Diagnostic Report Cards:**
+   - On-demand modal generation for whole cohort, specific section, or individual student.
+   - Calls Google Gemini using compact pre-aggregated JSON (<800 tokens) with zero Chinese endpoints (`AGENTS.md`).
+   - Graceful deterministic synthesis fallback if Gemini API is unavailable.
+   - Constructive framing around student cognitive friction and curriculum concepts.
+   - Cached in `instructor_diagnostic_reports` and viewable at `/instructor/courses/[id]/reports/[reportId]`.
+
+4. **Status & Quality Gates:**
+   - Migration `db/059_performance_and_release_lifecycle.sql` created and verified.
+   - Full test suite: **994 / 994 tests passing across 106 test files** (100% green, 0 failures, 0 regressions).
+   - Verified test suites:
+     - `tests/student-performance.test.ts` (9/9 pass): RFC 4180 CSV escaping, gradebook row fields and calculations, instructor authorization, distractor misconception radar queries, dynamic section timer partitioning.
+     - `tests/diagnostic-reports.test.ts` (10/10 pass): deterministic cohort and student report card narrative generation, printable standalone HTML rendering with embedded CSS, metrics summary cards, report retrieval authorization, and schema definition.
+     - `tests/release-lifecycle.test.ts` (8/8 pass): soft-delete, restore, atomic reactivation (`reactivate_content_release`), draft candidate purge protection, and UI decluttering contract.
+     - `tests/adversarial-probes.test.ts` (18/18 pass): independent forensic audit testing edge-case injection, unauthorized release reactivation, and event non-deletion immutability.
+   - TypeScript: `npx tsc --noEmit` exits with code 0.
+   - Branch isolation: `node --env-file=.env.local scripts/check-isolation.mjs` exits with code 0.
+   - Strictly local execution; zero deployment to production Vercel or Neon.
 
 ## F8 Treatment ledger ordering fix & whitespace cleanup completed (12 October 2026)
 
