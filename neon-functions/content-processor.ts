@@ -31,7 +31,7 @@ import {
 // GEMINI_MODEL, CONTENTPROCESSOR_TOKEN) plus the platform-injected DATABASE_URL/AWS_* vars. No
 // module under scripts/lib/ may call loadEnv() at import time -- only CLI entrypoints do -- and
 // createClient itself only ever reads process.env directly, never touches fs.
-import { createClient } from '../scripts/lib/llm-client.mjs'
+import { createClient, resolveGeminiModel } from '../scripts/lib/llm-client.mjs'
 
 // The one shape a `page` value must have to reach the DB or the validator: a positive integer
 // that fits Postgres `int4`. Gemini is prompted for a page number but nothing enforces its type,
@@ -336,7 +336,7 @@ async function buildSelectedCrosswordStage(context: ReleaseGenerationContext): P
   const rowsById = new Map<string, any>(rows.map((row: any) => [row.id, row]))
   const sourceById = new Map<string, string>(rows.map((row: any) => [row.id, row.source_id]))
   const subject = String(rows[0].subject)
-  const client = createClient('gemini', { model: process.env.GEMINI_MODEL })
+  const client = createClient('gemini', { model: resolveGeminiModel() })
   const prepared: Array<{ board: any; entries: any[]; kept: number }> = []
   const skipped: Array<{ index: number; reason: string }> = []
   for (let index = 0; index < boards.length; index++) {
@@ -587,13 +587,9 @@ async function processSource(sourceId: string, release?: ReleaseGenerationContex
   await heartbeatReleaseStage(release, 'MCQ generation')
 
   // 4. Generate MCQs
-  // Model id is pinned here rather than read from env because this function is
-  // deployed separately from the app and does not share its environment.
-  // VERIFY THIS ID IN GOOGLE AI STUDIO before relying on a batch: product names
-  // and API ids differ, a wrong id fails at request time, and upload-actions.ts
-  // deliberately swallows the trigger error -- so a bad id looks like an upload
-  // that succeeded and then sat in 'processing' forever.
-  const model = genAI.getGenerativeModel({ model: 'gemini-3.7-flash' })
+  // Resolves GEMINI_MODEL if configured, otherwise Google's rolling `gemini-flash-latest` alias
+  // so every pipeline stage tracks the latest Flash release without hardcoding a version number.
+  const model = genAI.getGenerativeModel({ model: resolveGeminiModel() })
   
   const mcqPrompt = `
     Analyze this presentation and generate 5 multiple choice questions.
@@ -1152,7 +1148,7 @@ async function buildCrosswordStage(sourceId: string, leaseId: string | null, opt
   }[] = []
   const dryRunPerBoard: { boardIndex: number; sizeComposed: number; resolvedEntries: number; collisions: number; excluded: number }[] = []
 
-  const client = dryRun ? null : createClient('gemini', { model: process.env.GEMINI_MODEL })
+  const client = dryRun ? null : createClient('gemini', { model: resolveGeminiModel() })
 
   for (let i = 0; i < composedBoards.length; i++) {
     const composed = composedBoards[i]
@@ -1610,7 +1606,7 @@ async function buildConnectionsStage(
     }
   }
 
-  const client = createClient('gemini', { model: process.env.GEMINI_MODEL })
+  const client = createClient('gemini', { model: resolveGeminiModel() })
   const prompt = buildProposalPrompt({ subject, terms })
   const { data } = await client.generateJSON({ ref: null, prompt, schema: PROPOSAL_SCHEMA })
   const proposedGroups: any[] = data.groups ?? []

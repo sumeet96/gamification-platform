@@ -19,14 +19,11 @@ export default defineConfig({
           // The function's own credential rotates independently of student sessions.
           CONTENTPROCESSOR_TOKEN: process.env.CONTENTPROCESSOR_TOKEN!,
           GEMINI_API_KEY: process.env.GEMINI_API_KEY!,
-          // createClient('gemini', ...) (scripts/lib/llm-client.mjs) hard-errors without a model --
-          // the model is configuration, never a script edit (CLAUDE.md). /boards' crossword clue
-          // minting and Connections proposal both route through createClient as of increment 5, so
-          // this must be declared alongside the two secrets above. Deliberately NOT DATABASE_URL or
-          // the AWS_* vars -- the platform injects those (deploy output: "Utilized services:
-          // Postgres, Object Storage, Functions") and the two entries above were deliberately only
-          // the secrets the platform does not provide.
-          GEMINI_MODEL: process.env.GEMINI_MODEL!,
+          // Optional override; defaults to Google's rolling `gemini-flash-latest` alias so
+          // all generation stages (MCQs, glossary/terms, crossword clues, Connections proposals)
+          // automatically track the latest Flash release unless explicitly pinned. Deliberately
+          // NOT DATABASE_URL or the AWS_* vars -- the platform injects those.
+          GEMINI_MODEL: process.env.GEMINI_MODEL?.trim() || "gemini-flash-latest",
         },
       },
     },

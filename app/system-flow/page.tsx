@@ -126,9 +126,9 @@ const STEP_DETAILS: Record<string, StepDetail> = {
     subtitle: 'Extraction of MCQs, Vocabulary, Connections, and Crosswords',
     category: 'pipeline',
     executiveSummary:
-      'The pipeline calls Google Gemini Flash API using rigorously calibrated prompt templates. It extracts 25–30 multiple-choice questions with Bloom cognitive tags, 30 terms with precise definitions, pre-authored Connections boards (4 semantic clusters of 4 terms), and dense Crossword grids.',
+      'The pipeline calls the Google Gemini API using rigorously calibrated prompt templates. It extracts 25–30 multiple-choice questions with Bloom cognitive tags, 30 terms with precise definitions, pre-authored Connections boards (4 semantic clusters of 4 terms), and dense Crossword grids.',
     technicalDetails: [
-      'API: Google Gemini API (gemini-3.8-flash via GEMINI_MODEL)',
+      'API: Google Gemini API (configurable via GEMINI_MODEL; defaults to gemini-flash-latest)',
       'MCQs: Generates stem, 4 options, 1 correct index, explanation, and Blooms level',
       'Connections: Clusters 16 terms into 4 thematic groups with cross-category distractor checks',
       'Crossword: Combinatorial grid layout solver (18x22) placing intersecting terms into Across/Down coordinates',
@@ -448,7 +448,7 @@ export default function SystemFlowPage() {
         data: {
           step: 4,
           title: '4. AI Multi-Game Minter',
-          subtitle: 'Gemini 3.8 Flash: MCQs & Boards',
+          subtitle: 'Gemini API: MCQs & Boards',
           category: 'pipeline',
           icon: 'Sparkles',
         },

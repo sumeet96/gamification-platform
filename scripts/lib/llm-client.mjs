@@ -84,6 +84,23 @@ export function toGeminiSchema(node, path = '(root)') {
   return out
 }
 
+/** Rolling Google AI Studio alias that tracks the latest Flash release automatically. */
+export const DEFAULT_GEMINI_MODEL = 'gemini-flash-latest'
+
+/**
+ * Resolve the Gemini API model identifier.
+ * Precedence: explicit argument > `process.env.GEMINI_MODEL` > `gemini-flash-latest`.
+ *
+ * @param {string} [explicitModel]
+ * @returns {string}
+ */
+export function resolveGeminiModel(explicitModel) {
+  const fromArg = typeof explicitModel === 'string' ? explicitModel.trim() : ''
+  if (fromArg) return fromArg
+  const fromEnv = typeof process.env.GEMINI_MODEL === 'string' ? process.env.GEMINI_MODEL.trim() : ''
+  return fromEnv || DEFAULT_GEMINI_MODEL
+}
+
 const PROVIDERS = {
   openai: {
     defaultModel: 'gpt-5-mini',
@@ -135,7 +152,7 @@ const PROVIDERS = {
   },
 
   gemini: {
-    defaultModel: process.env.GEMINI_MODEL,
+    defaultModel: () => resolveGeminiModel(),
     keyVar: 'GEMINI_API_KEY',
     // Inline base64 rather than the Files API: one deck is a few MB, well inside the request
     // limit, and it removes a 48-hour file lifetime from the failure surface.
@@ -179,10 +196,10 @@ export function createClient(provider, { model, temperature = 0.7 } = {}) {
   if (!spec) throw new Error(`Unknown provider "${provider}". Known: ${Object.keys(PROVIDERS).join(', ')}`)
   const key = process.env[spec.keyVar]
   if (!key) throw new Error(`Missing ${spec.keyVar} — set it in .env.local or the shell.`)
-  const resolved = model || spec.defaultModel
-  // CLAUDE.md: the model is configuration, never a script-edit. gemini-2.0-flash was shut down on
-  // 1 Jun 2026 and the old stub still fell back to it, so a missing model must be a hard error.
-  if (!resolved) throw new Error(`No model for "${provider}". Set GEMINI_MODEL in .env.local or pass --model.`)
+  const explicit = typeof model === 'string' ? model.trim() : ''
+  const defaultModel = typeof spec.defaultModel === 'function' ? spec.defaultModel() : spec.defaultModel
+  const resolved = explicit || defaultModel
+  if (!resolved) throw new Error(`No model for "${provider}". Pass --model or configure a default.`)
 
   return {
     provider,
