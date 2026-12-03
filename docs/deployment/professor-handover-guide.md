@@ -2,22 +2,27 @@
 
 **Live Platform URL:** `https://gamification-platform-six.vercel.app`  
 **GitHub Repository:** `https://github.com/sumeet96/gamification-platform`  
+**Neon Organization ID:** `org-green-unit-12137291`  
 **Neon Project ID:** `withered-lab-66603855` (branch: `main`)
 
-This guide covers everything needed to operate the platform independently: plugging in your own paid Google Gemini API key, viewing or rotating every admin secret, and running a course end to end.
+This guide covers everything needed to operate the platform independently without sharing anyone's login password: plugging in your own paid Google Gemini API key, viewing or rotating every admin secret, and running a course end to end.
 
 ---
 
-## 1. One-Time Access Handover (Required Before You Start)
+## 1. One-Time Access Handover (Zero Shared Passwords)
 
-Before you can rotate keys or deploy changes independently, the current maintainer must grant you access to three accounts (you already own the fourth):
+You never need the maintainer's login email or password for any service. Access is set up per platform as follows:
 
-| Service | Access Needed | What It Controls |
+| Service | How Access Is Granted (Free) | What It Controls |
 |---|---|---|
-| **Google AI Studio** (`aistudio.google.com`) | **Your own Google account** (billing enabled) | Your paid `GEMINI_API_KEY`, monthly spending cap, and usage dashboard. |
-| **Neon** (`console.neon.tech`) | **Collaborator / Admin** on project `withered-lab-66603855` | Postgres database (courses, rosters, research `events`), private `lectures` PDF storage, and the AI Compute Function that calls Gemini. |
-| **Vercel** (`vercel.com`) | **Member / Owner** on project `gamification-platform` | Web app hosting and all web-app secrets (`PROFESSOR_INVITE_SECRET`, `SESSION_SECRET`, `CONTENTPROCESSOR_TOKEN`, `CRON_SECRET`). |
-| **GitHub** (`github.com`) | **Collaborator** on `sumeet96/gamification-platform` | Pulling code to deploy the Neon Compute Function and pushing any future edits. |
+| **Google AI Studio** (`aistudio.google.com`) | **Your own Google account** (billing enabled). | Your paid `GEMINI_API_KEY`, monthly spending cap, and usage dashboard. |
+| **Neon** (`console.neon.tech`) | Maintainer opens **Neon Console → Organization (`org-green-unit-12137291`) → People → Invite member** and invites **your email** as **Collaborator** (with **Editor** permission on `withered-lab-66603855`) or **Admin**. *(Neon's Free Plan includes unlimited team members.)* | Postgres database (courses, rosters, research `events`), private `lectures` PDF storage, and deploying the AI Compute Function with your own `GEMINI_API_KEY` using **your own** Neon account. |
+| **GitHub** (`github.com`) | Fork `sumeet96/gamification-platform` (or receive Collaborator access). | Pulling code to deploy the Neon Compute Function and deploying the web app. |
+| **Vercel** (`vercel.com`) | **Note:** Vercel's **Hobby (Free)** plan does **not** allow adding team members (collaborators require paid Vercel Pro). Choose one of the two `$0` setups below. | Web app hosting and web-app secrets (`PROFESSOR_INVITE_SECRET`, `SESSION_SECRET`, `CONTENTPROCESSOR_TOKEN`, `CRON_SECRET`). |
+
+### Choosing Your `$0` Vercel Setup
+- **Option 1 — Easiest (Shared Neon, Existing Vercel URL):** Keep the web app running on `https://gamification-platform-six.vercel.app`. You independently control `GEMINI_API_KEY`, `GEMINI_MODEL`, and the database via your own Neon invite; you only contact the maintainer on the rare occasion you want `PROFESSOR_INVITE_SECRET` changed.
+- **Option 2 — 100% Independent Admin Control ($0):** Create **your own free Vercel Hobby account**, import your fork of the GitHub repo, and paste the Neon variables (`DATABASE_URL`, `CONTENTPROCESSOR_URL`, `CONTENTPROCESSOR_TOKEN`, `AWS_*`) plus **your own** freshly generated `PROFESSOR_INVITE_SECRET`, `SESSION_SECRET`, and `CRON_SECRET`. You get your own live URL and direct control over every Vercel and Neon secret while sharing the exact same Neon database and compute function.
 
 **Important architecture note:** The Next.js web app on Vercel makes **zero** Gemini API calls (gameplay, scoring, leaderboards, CSV exports, and diagnostic report cards are 100% database-driven and free of LLM charges). **100% of Gemini billing happens inside the Neon Compute Function** (`neon-functions/content-processor.ts`) and only runs when you click **Generate** on a content release.
 
@@ -58,17 +63,17 @@ CONTENTPROCESSOR_TOKEN=<current-token-from-Vercel-or-new-rotated-token>
 ### Step 3 — Deploy Your Key to the Neon Compute Function
 Updating `.env.local` or Vercel does **not** update the live AI pipeline—the key is bound to the Neon Compute Function when you deploy it via `neon.ts`.
 
-1. Log in to Neon CLI (opens browser once):
+1. Accept the Neon Organization invite email first and create your own free Neon account, then log in to Neon CLI using **your own Neon account** (opens browser once):
    ```bash
    npx neonctl auth
    ```
-2. Verify `.neon` in the repo root targets branch `main` and project `withered-lab-66603855`:
+2. Verify isolation targets branch `main` and project `withered-lab-66603855`:
    ```bash
    node --env-file=.env.local scripts/check-isolation.mjs
    ```
 3. Deploy the Compute Function with your `.env.local` values:
    ```bash
-   node --env-file=.env.local -e "require('child_process').spawnSync('npx neonctl deploy --project-id withered-lab-66603855', { env: process.env, stdio: 'inherit', shell: true })"
+   node --env-file=.env.local -e "require('child_process').spawnSync('npx neonctl deploy --project-id withered-lab-66603855 --org-id org-green-unit-12137291', { env: process.env, stdio: 'inherit', shell: true })"
    ```
 4. **Post-deploy check:** `neonctl deploy` refreshes some local entries in `.env.local`. Confirm `DATABASE_URL` in `.env.local` still uses the **pooled** Neon URL (contains `-pooler` in the hostname) if you plan to run the app locally.
 
